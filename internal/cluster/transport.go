@@ -22,6 +22,8 @@ type Frame struct {
 	Props  []byte
 	QoS    uint8
 	Retain bool
+	// ExpiryUnixMs 在跨节点排队与投递时保持同一过期截止时间；0 表示不过期。
+	ExpiryUnixMs int64
 	// Targets 可选：发送侧已确定的目标 clientId。为空时由接收侧按本地订阅匹配。
 	Targets []string
 	// Share 与 Filter 非空时，这一帧是投给某个**共享订阅组**的

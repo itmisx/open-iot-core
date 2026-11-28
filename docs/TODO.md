@@ -3168,3 +3168,71 @@ QoS 1 压 10 万零丢弃（p50 14.9 ms）、扇出 10 万条/秒、建连 7840 
 	    mutex、固定 term 与递增计数器，`Append()` 不收命令。改名为 revision
 	    分配器可以，但**别顺手拆掉那条边界**：ARCH-057 刻意让单机也走一条日志，
 	    目的是单机与集群共享 apply 路径，注释里那句「不跳过日志直接改视图」要留。
+
+## MQTT broker 协议评审修复（2026-11-28）
+
+- [x] MQTT-138 至 MQTT-142、TST-243、REG-120：已实现并通过定向协议回归、最终 `make gate`（整体覆盖率 85.8%）、200 种子 × 5000 步模拟、设备 SDK 18/18（含保活超时）与三进程集群验收。验收另定位并修复策略扫描嵌套读死锁、旧连接 Save 越过 Clean Start Delete 复活会话的既有缺陷。高频重复模拟与深扫同时运行曾触发本机 TCP 地址分配失败，停止额外高频测试后完整深扫通过。新增用例在 `internal/broker/protocol_regression_test.go`；会话去重访问由 `internal/session/inbound.go` 的锁保护。持久 QoS 2 新增两次写入及崩溃窗口、混合旧节点的消息过期边界已写入 PRD。
+
+## 协议评审第二轮：限速口子、去重表上限、索引锁上的共识（2026-11-28）
+
+- [x] MQTT-143、QTA-112、QTA-113、TST-244：入站 QoS 2 的去重判定移到三道
+      限速之后（此前反复重发同一报文可绕开 `publish_rate_per_conn`、
+      `throughput_per_conn` 与 `inbound_publish_rate`），并把一直没有读取方的
+      `inbound_inflight`（QTA-020）接到去重表上。额度的四个归还点（PUBREL、
+      非持久断开、clean start 顶掉活连接、以错误码结束握手）与「恢复按差额
+      补占」各有判据，三条用例分别退回旧实现验过。
+- [x] MQTT-144、TST-245：会话落盘不再压在 clientId 分片的索引读锁上，排序
+      改由每条连接自己的会话写入门给出，等待挪到 register 之后。此前锁内那
+      一段在集群下是一轮共识（非持久会话还要加一次可能跨节点的
+      `Owners.Release`），而排队的写者会连带挡住投递热路径的 `b.lookup`。
+      判据直接量那把锁，而不只量功能。
+- 验证：`make gate` 全绿（整体覆盖率 85.8%），`make sim` 200 种子 × 5000 步
+      通过。`internal/quota` 的 QTA-020 注释跟着改了语义（它约束的是入站
+      QoS 2，不是 QoS 1）。
+
+## 协议评审第三轮：补发挤掉线、过期剩余时间的第二份实现（2026-11-29）
+
+- [x] MQTT-145、MQTT-146、TST-246：两条补发路径（`flushQueued` 与
+      `promoteQueued`）各装一道闸，避免离线队列把刚重连的订阅者按慢订阅者
+      驱逐（MQTT-035）。停止条件按「谁来解开它」分类：确认解开的两条可以
+      安全停下，出站队列积压只在在途表非空时才算停止条件——否则停下来就是
+      停死，而那是门禁的 cover 那一轮抓到的（同一份代码 `-race` 那轮是绿的，
+      它是竞态而非确定分支）。新增 `session.Runtime.InflightLen`。
+- [x] 消息过期的剩余时间收成一个函数（`messageExpiryRemaining`）：此前普通
+      投递与 retained 投递各写一份，前者还带着一段 `secs == 0 时置 0` 的死
+      代码而注释写得像在做事。过期判定同时移出 V5 分支——一条已过期的消息
+      对 3.1.1 订阅者同样不该投，此前靠三处调用方各自先查一遍兜着。行为与
+      MQTT-071 一致（剩余不足 1000 毫秒归 0，这是刻意的，不是整除的副作用），
+      判据是 `TestMessageExpiryRemaining`。
+- [x] `adoptLive` 的 `ReplaceInbound` 不再 `_ =` 丢错误，与同段另外三处
+      `Replace*` 对齐（CLU-129 的教训）。
+- [x] 重发 PUBREC 的原因码为什么不沿用首次那一个，写在调用处：要沿用就得
+      把码跟报文标识一起记进去，而那张表在持久会话下是复制状态。
+- [x] 注释补齐：`reserveSendSlot` 的 nil map 时机、`resumePendingInflight`
+      为什么不调 `NoteRetry`（它补发的是「该发的终于发了」而非超时重投，
+      记成重试会让 `armRetry` 的退避白跳一级）、模拟深扫那段残留会话 dump
+      的用途与它为什么刻意不跳过非持久会话。
+- 评审里另有两条经核查**不成立**，记下来免得再查一遍：普通投递与离线补发
+      **本来就**递减过期剩余时间（`deliver` 里那段是已提交代码，不是这一轮
+      才加的），所以不存在「只有 retained 生效」；共享订阅的 mesh 过期
+      **已有**判据，`TestMeshDropsExpiredBeforeOnlineDelivery` 是
+      `shared ∈ {false,true}` 的子测试表。
+- [x] MQTT-147、TST-247：`session.InflightMsg.SentUnixMs` 与
+      `InflightMsg`/`QueuedMsg` 的 `Origin`、`Seq` 按「退值不退字段」退场
+      （停写 + `omitempty` + 注释改实话）。**不能直接删**：会话记录用严格
+      解码，删字段会让已落盘记录全部解不出，而 broker 把读不出持久会话当成
+      拒绝连接——升级之后持有持久会话的设备会被锁在门外。顺带摘掉
+      `Runtime.NoteRetry` 的死参数（它只用来写那个字段）与
+      `redeliverInflight` 里为它而算的一次 `Now()`。`Origin`/`Seq` 在会话
+      状态里**一次也没被写过**，而注释声称"消息顺序由 (Origin, Seq) 确定"。
+- 未收口的一条观察：2026-11-29 的一次 `make gate` 在 cover 那一步红在
+      `internal/server` 的 `TestConsoleMQTTRoundTrip`（30.12s，等于读超时）。
+      此后**七轮**与门禁同形的全包 cover（`-coverpkg=./cmd/...,./internal/...`
+      跑全部包）、单条用例 6 轮 `-count` 加 3 轮 `-cover`、以及 HEAD 上
+      20 轮都没有复现。机理上也接不上这一轮的改动：控制台发布走
+      `Broker.PublishConsole` 直接进 `b.route`，不经 `handlePublish`（入站
+      QoS 2 的去重与配额都在那里），用例里的设备发布是 QoS 0，而设备那条
+      连接是全新 clientId，既不碰补发闸也不碰会话写入门。**按 TST-234 的
+      教训不当作抖动放过**：它更像那条用例自己的 30 秒读超时在门禁并发跑
+      全部包时被挤掉，需要的是给它一个比"读超时"更有信息的失败判据，
+      记在此处待办。

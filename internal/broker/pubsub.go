@@ -35,6 +35,8 @@ func (c *conn) handleSubscribe(sp *packet.Subscribe) error {
 
 	for _, f := range sp.Filters {
 		filter := string(f.Filter)
+		share, inner := splitShared(filter)
+		existed := c.rt.HasSubscription(inner, share)
 		rc := c.grantSubscription(ctx, filter, f)
 		ack.Codes = append(ack.Codes, rc)
 		if rc.IsError() {
@@ -50,12 +52,17 @@ func (c *conn) handleSubscribe(sp *packet.Subscribe) error {
 		sub := router.Subscription{
 			ClientID:       c.clientID(),
 			Filter:         filter,
-			QoS:            uint8(f.QoS),
+			QoS:            uint8(rc),
 			NoLocal:        f.NoLocal,
 			RetainAsPub:    f.RetainAsPublished,
 			RetainHandling: f.RetainHandling,
 			ID:             f.ID,
 			Persistent:     c.rt.State().ExpiryInterval > 0,
+		}
+		// 逐条安装，使同一 SUBSCRIBE 中后续重复过滤器看到已占用的额度。
+		c.recordSubscription(sub)
+		if sub.RetainHandling == 1 && existed {
+			sub.RetainHandling = 2
 		}
 		granted = append(granted, sub)
 	}
@@ -75,9 +82,6 @@ func (c *conn) handleSubscribe(sp *packet.Subscribe) error {
 	//
 	// retained 仍在 SUBACK 之后下发（客户端须先知道订阅已被接受），而它与
 	// SUBACK 走同一条连接队列，所以线上顺序由入队顺序保证。
-	for _, sub := range granted {
-		c.recordSubscription(sub)
-	}
 	if err := c.send(ack); err != nil {
 		return err
 	}
@@ -248,6 +252,22 @@ func (c *conn) handlePublish(pp *packet.Publish) error {
 		return c.rejectPublish(pp, reason.QuotaExceeded)
 	}
 
+	// 已接收的 QoS 2 PUBLISH 只重发 PUBREC；不能重复路由或执行平台请求。
+	//
+	// 这一判定排在上面三道限速**之后**。排在之前的话，客户端只要反复
+	// 重发同一个 QoS 2 报文就能把它们全部绕开——每次只付一次表扫描和
+	// 一个 PUBREC，而 publish_rate_per_conn、throughput_per_conn 与全局
+	// 的 inbound_publish_rate 三处都没有记录，限速形同不存在。重发按
+	// 一次入站报文计费是对的：它确实占了解码、扫描与一次发包。
+	//
+	// 原因码**不沿用首次那一个**（首次可能是 NoMatchingSubscribers）：本次
+	// 没有重新路由，无从知道现在还有没有订阅者，而重发的 PUBREC 只需要推
+	// 进握手。要沿用就得把那个码跟报文标识一起记下来，而那张表在持久会话
+	// 下是复制状态——为一个纯信息性的码给每条记录加一个字节不值得。
+	if pp.QoS == packet.QoS2 && c.rt.HasInbound(pp.PacketID) {
+		return c.send(&packet.Ack{Kind: packet.PUBREC, PacketID: pp.PacketID})
+	}
+
 	name := string(pp.Topic)
 	if err := topic.ValidateName(pp.Topic, c.b.opt.Limits); err != nil {
 		c.close(reason.TopicNameInvalid, cluster.EvictAdministrative)
@@ -286,6 +306,31 @@ func (c *conn) handlePublish(pp *packet.Publish) error {
 		c.b.opt.Router.Retained().Set(name, msg, c.b.opt.Router.NextVersion())
 	}
 
+	if pp.QoS == packet.QoS2 {
+		// 入站未确认表必须有上限（QTA-020）。没有上限时，一个只发
+		// PUBLISH 不发 PUBREL 的客户端能把这张表无限撑大，而两处代价
+		// 都在热路径上：HasInbound 是会话锁内的线性扫描，而持久会话
+		// 每收一条就把整份状态——含越来越长的那张表——提进一次复制
+		// 日志，累计 O(N²) 字节。
+		if !c.b.opt.Limiter.Acquire(quota.InboundInflight, c.clientID(), 1) {
+			c.emitQuota(quota.InboundInflight, c.clientID())
+			return c.rejectPublish(pp, reason.QuotaExceeded)
+		}
+		added, err := c.rt.AddInbound(c.epoch, pp.PacketID)
+		if err != nil || !added {
+			// added 为假意味着表里已经有这个标识，上面的去重判定本该
+			// 拦住它。额度与记录一一对应，这一份必须还回去。
+			c.releaseInboundQuota(1)
+			return err
+		}
+		// 持久会话在确认之前保存去重状态，换节点恢复也不能再执行一次。
+		if err := c.saveInbound(); err != nil {
+			c.rt.RemoveInbound(c.epoch, pp.PacketID)
+			c.releaseInboundQuota(1)
+			c.close(reason.ServerUnavailable, cluster.EvictAdministrative)
+			return err
+		}
+	}
 	delivered := c.b.route(c, msg, pp)
 
 	// 保留主题服务在正常路由之后介入。
@@ -371,6 +416,10 @@ func (c *conn) rejectPublish(pp *packet.Publish, rc reason.Code) error {
 	case packet.QoS1:
 		return c.send(&packet.Ack{Kind: packet.PUBACK, PacketID: pp.PacketID, Code: rc})
 	case packet.QoS2:
+		// 已经登记过的去重记录要在这里撤掉，理由见 dropInbound。
+		// 走到这里只有一种情形：一条**重发**被上面的限速拦下——首次
+		// 被拒时还没有登记，这一步是空操作。
+		c.dropInbound(pp.PacketID)
 		return c.send(&packet.Ack{Kind: packet.PUBREC, PacketID: pp.PacketID, Code: rc})
 	}
 	return nil
@@ -431,16 +480,17 @@ func (b *Broker) forwardShared(tg router.Target, msg *router.Message) int {
 		return 0
 	}
 	frame := cluster.Frame{
-		Version: cluster.FrameVersion,
-		Origin:  b.opt.Node,
-		Seq:     b.meshSeq.Add(1),
-		Topic:   msg.Topic,
-		Payload: msg.Payload,
-		Props:   msg.Props,
-		QoS:     msg.QoS,
-		Retain:  msg.Retain,
-		Share:   tg.Share,
-		Filter:  tg.Filter,
+		Version:      cluster.FrameVersion,
+		Origin:       b.opt.Node,
+		Seq:          b.meshSeq.Add(1),
+		Topic:        msg.Topic,
+		Payload:      msg.Payload,
+		Props:        msg.Props,
+		QoS:          msg.QoS,
+		Retain:       msg.Retain,
+		ExpiryUnixMs: msg.ExpiryUnixMs,
+		Share:        tg.Share,
+		Filter:       tg.Filter,
 	}
 	if err := b.opt.Mesh.Forward(context.Background(),
 		[]cluster.NodeID{tg.Node}, []cluster.Frame{frame}); err != nil {
@@ -469,14 +519,15 @@ func (b *Broker) forward(remote []cluster.NodeID, msg *router.Message) int {
 		return 0
 	}
 	frame := cluster.Frame{
-		Version: cluster.FrameVersion,
-		Origin:  b.opt.Node,
-		Seq:     b.meshSeq.Add(1),
-		Topic:   msg.Topic,
-		Payload: msg.Payload,
-		Props:   msg.Props,
-		QoS:     msg.QoS,
-		Retain:  msg.Retain,
+		Version:      cluster.FrameVersion,
+		Origin:       b.opt.Node,
+		Seq:          b.meshSeq.Add(1),
+		Topic:        msg.Topic,
+		Payload:      msg.Payload,
+		Props:        msg.Props,
+		QoS:          msg.QoS,
+		Retain:       msg.Retain,
+		ExpiryUnixMs: msg.ExpiryUnixMs,
 	}
 	if err := b.opt.Mesh.Forward(context.Background(), remote, []cluster.Frame{frame}); err != nil {
 		b.opt.Bus.Emit(&events.Event{
@@ -514,6 +565,7 @@ func (b *Broker) DeliverRemote(from cluster.NodeID, batch []cluster.Frame) {
 		msg := &router.Message{
 			Topic: f.Topic, Payload: f.Payload, Props: f.Props,
 			QoS: f.QoS, Retain: f.Retain, StoredAtUnixMs: b.opt.Now(),
+			ExpiryUnixMs: f.ExpiryUnixMs,
 		}
 		if f.Share != "" {
 			// 这一帧是投给某个共享订阅组的（MQTT-116）：发布侧已经选定
@@ -543,6 +595,9 @@ func (b *Broker) DeliverRemote(from cluster.NodeID, batch []cluster.Frame) {
 
 // deliverTo 把消息投给一个本地订阅者。
 func (b *Broker) deliverTo(ref router.SubRef, msg *router.Message) bool {
+	if msg.ExpiryUnixMs != 0 && b.opt.Now() >= msg.ExpiryUnixMs {
+		return false
+	}
 	target := b.lookup(ref.ClientID)
 	// 已经进入关闭流程的连接**不算在线**（MQTT-135）。
 	//
@@ -638,6 +693,26 @@ func (b *Broker) enqueueOffline(ref router.SubRef, msg *router.Message) bool {
 	}) == nil
 }
 
+// messageExpiryRemaining 算出一条消息还剩多少秒可活，并报告它是否还活着。
+//
+// 出站须递减剩余时间，**剩余不足 1000 毫秒归 0**（MQTT-071）。归 0 是刻意
+// 的，不是整除的副作用：规范要求填「收到的值减去等待时间」，而不足一秒的
+// 那一截没有可填的刻度。这里写成一个函数而不是在两条投递路径上各写一遍
+// ——同一条规则两份实现就是第二个真相，而它们迟早会分叉（普通投递那份
+// 原先还带着一段 `secs == 0 时置 0` 的死代码，注释写得像是在做事）。
+//
+// expiryUnixMs 为 0 表示不过期，此时 secs 无意义，调用方据 msg 自己判断。
+func messageExpiryRemaining(expiryUnixMs, nowUnixMs int64) (secs uint32, alive bool) {
+	if expiryUnixMs == 0 {
+		return 0, true
+	}
+	remain := expiryUnixMs - nowUnixMs
+	if remain <= 0 {
+		return 0, false
+	}
+	return uint32(remain / 1000), true
+}
+
 // deliver 把一条消息写给本连接。
 func (c *conn) deliver(msg *router.Message, ref router.SubRef, subIDs []uint32) {
 	qos := minU8(msg.QoS, ref.QoS)
@@ -650,6 +725,14 @@ func (c *conn) deliver(msg *router.Message, ref router.SubRef, subIDs []uint32) 
 	if ref.RetainAsPub {
 		out.Retain = msg.Retain
 	}
+	// 过期判定在版本之外：一条已过期的消息对 3.1.1 订阅者同样不该投，
+	// 它只是没有可填的属性。此前这一段整个在 V5 分支里，靠调用方各自
+	// 先查一遍兜着（deliverTo、promoteQueued、flushQueued 三处都查），
+	// 而"靠调用方记得查"不是一条能长期成立的约定。
+	secs, alive := messageExpiryRemaining(msg.ExpiryUnixMs, c.b.opt.Now())
+	if !alive {
+		return
+	}
 	if c.ver == packet.V5 {
 		applyForwardProps(&out.Props, msg.Props)
 		for _, id := range subIDs {
@@ -657,16 +740,6 @@ func (c *conn) deliver(msg *router.Message, ref router.SubRef, subIDs []uint32) 
 			out.Props.Set(packet.PropSubscriptionID)
 		}
 		if msg.ExpiryUnixMs != 0 {
-			// 出站须递减剩余时间（PRD MQTT-071）。
-			remain := msg.ExpiryUnixMs - c.b.opt.Now()
-			if remain <= 0 {
-				return // 已过期，不投递
-			}
-			secs := uint32(remain / 1000)
-			if remain%1000 != 0 && secs == 0 {
-				// 剩余不足 1 秒时置 0，与规范一致。
-				secs = 0
-			}
 			out.Props.MessageExpiry = secs
 			out.Props.Set(packet.PropMessageExpiry)
 		}
@@ -684,6 +757,10 @@ func (c *conn) deliver(msg *router.Message, ref router.SubRef, subIDs []uint32) 
 // 与普通投递的唯一区别是 RETAIN 标志必须置位，使客户端能区分
 // 「订阅时收到的历史状态」与「刚刚发生的事件」。
 func (c *conn) deliverRetained(msg *router.Message, ref router.SubRef) {
+	secs, alive := messageExpiryRemaining(msg.ExpiryUnixMs, c.b.opt.Now())
+	if !alive {
+		return
+	}
 	qos := minU8(msg.QoS, ref.QoS)
 	out := &packet.Publish{
 		Topic:   []byte(msg.Topic),
@@ -694,6 +771,10 @@ func (c *conn) deliverRetained(msg *router.Message, ref router.SubRef) {
 	var subIDs []uint32
 	if c.ver == packet.V5 {
 		applyForwardProps(&out.Props, msg.Props)
+		if msg.ExpiryUnixMs != 0 {
+			out.Props.MessageExpiry = secs
+			out.Props.Set(packet.PropMessageExpiry)
+		}
 		if ref.ID != 0 {
 			subIDs = []uint32{ref.ID}
 			out.Props.SubscriptionIDs = subIDs
@@ -711,6 +792,10 @@ func (c *conn) handleAck(a *packet.Ack) error {
 		c.ackInflight(a.PacketID)
 		return nil
 	case packet.PUBREC:
+		if a.Code.IsError() {
+			c.ackInflight(a.PacketID)
+			return nil
+		}
 		// 出站 QoS 2 的第一段确认，回 PUBREL。此后的重试发的是 PUBREL，
 		// 不是再来一条 PUBLISH。
 		if c.rt.MarkInflight(c.epoch, a.PacketID, session.AwaitPubcomp) {
@@ -718,7 +803,19 @@ func (c *conn) handleAck(a *packet.Ack) error {
 		}
 		return c.send(&packet.Ack{Kind: packet.PUBREL, PacketID: a.PacketID})
 	case packet.PUBREL:
-		// 入站 QoS 2 的第二段，回 PUBCOMP。
+		// PUBREL 表示发送方已收到 PUBREC；先删除持久去重记录再回 PUBCOMP，
+		// 此后同一 Packet ID 可以用于新的 PUBLISH。
+		if c.rt.RemoveInbound(c.epoch, a.PacketID) {
+			if err := c.saveInbound(); err != nil {
+				// 回滚要连额度一起：Add 真的加回去了才算还持有那一份。
+				if added, _ := c.rt.AddInbound(c.epoch, a.PacketID); !added {
+					c.releaseInboundQuota(1)
+				}
+				c.close(reason.ServerUnavailable, cluster.EvictAdministrative)
+				return err
+			}
+			c.releaseInboundQuota(1)
+		}
 		return c.send(&packet.Ack{Kind: packet.PUBCOMP, PacketID: a.PacketID})
 	}
 	return nil
@@ -730,7 +827,9 @@ func (c *conn) ackInflight(id uint16) {
 		return
 	}
 	c.clearRetry(id)
+	c.releaseSendSlot(id)
 	c.releaseInflightQuota(1)
+	c.resumePendingInflight()
 	c.promoteQueued()
 }
 

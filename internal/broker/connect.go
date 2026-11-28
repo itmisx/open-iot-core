@@ -72,6 +72,9 @@ func (c *conn) timedSessionWrite(f func() error) error {
 // 最后才抢占所有权（有副作用，会踢掉别人）。
 func (c *conn) handleConnect(ctx context.Context, cp *packet.Connect) error {
 	c.ver = cp.Version
+	if c.ver == packet.V5 && cp.Props.MaximumPacketSize != 0 {
+		c.retryState().peerMaxPacket = cp.Props.MaximumPacketSize
+	}
 	c.connectedAtMs = c.b.opt.Now()
 
 	// 视图陈旧时对新连接 fail-closed，但不断开已有连接。
@@ -210,7 +213,34 @@ func (c *conn) handleConnect(ctx context.Context, cp *packet.Connect) error {
 	}
 	// 过期间隔为 0 意味着这份状态只属于本次连接。这个判定要在运行时
 	// 登记之前落定，否则 DISCONNECT 那条路径会发出一条复制的 Delete。
+	// 这些限制属于本次网络连接，不能沿用持久会话上次协商的值或别名表。
+	st.Props = session.Props{}
+	if c.ver == packet.V5 {
+		st.Props = session.Props{
+			ReceiveMaximum:    cp.Props.ReceiveMaximum,
+			MaximumPacketSize: cp.Props.MaximumPacketSize,
+			TopicAliasMaximum: cp.Props.TopicAliasMaximum,
+			RequestProblem:    cp.Props.RequestProblem != 0,
+			RequestResponse:   cp.Props.RequestResponse != 0,
+		}
+	}
 	c.persistSession = st.ExpiryInterval > 0
+	c.rt = session.NewRuntime(st, c.nc, c.b.opt.OutboundBuffer)
+	c.rt.SetOnClose(func(cluster.EvictReason) { _ = c.nc.Close() })
+
+	c.keepAliveMs = c.effectiveKeepAliveMs(cp.KeepAlive)
+
+	// 登记索引并同步断开被抢占的旧连接。
+	//
+	// 本地抢占必须在这里同步处理，不能依赖所有权的驱逐通知：
+	// 通知是异步的，等它到达时索引已经指向新连接，按 clientId 就再也
+	// 找不到旧连接了。驱逐通知仍然有用——它覆盖新连接落在另一个节点
+	// 以及运维主动踢出这两种情形。
+	prev, adopted := c.b.register(c)
+	// 先切换索引，再删除旧持久记录。索引切换之后旧连接的会话写入一律
+	// 被拒（enterSessionWrite 判定失败），还在途的那一次由下面的
+	// drainSessionWrites 等到落定。反过来先 Delete，会被仍在退出的旧
+	// 连接 Save 复活（MQTT-142）。
 	// 非持久会话顶掉一条旧的持久记录时，那条记录仍然要删；但全新的
 	// clientId 不该为此付一次写入——集群下它是一轮共识，而压测里
 	// 每条连接都是全新的 clientId（CLU-128）。持久会话的 clean start
@@ -231,22 +261,20 @@ func (c *conn) handleConnect(ctx context.Context, cp *packet.Connect) error {
 		// 这一次失败不拒绝连接：本次会话是连接本地的，没有任何东西
 		// 依赖那条旧记录消失。留下的后果是一条过期记录多活一会儿，
 		// 由会话过期清理收走。失败本身经事件字段上报。
+		//
+		// 删除之前要等被抢占的那条连接把在途会话写入写完。它那次写入
+		// 带的是旧 epoch，而本次连接是非持久的、什么都不写，于是存储
+		// 里的 epoch 仍是旧的——写入围栏放行，Save 落在 Delete 之后就
+		// 把这条已删的记录复活了（MQTT-142）。等待放在这里而不是
+		// register 里面：register 持索引写锁，而那把锁上有投递热路径的
+		// 读者（b.lookup），一轮共识的等待不能压在它上面。
+		if prev != nil && prev != c {
+			prev.drainSessionWrites()
+		}
 		_ = c.timedSessionWrite(func() error {
 			return c.b.opt.Sessions.Delete(ctx, clientID, storedEpoch)
 		})
 	}
-	c.rt = session.NewRuntime(st, c.nc, c.b.opt.OutboundBuffer)
-	c.rt.SetOnClose(func(cluster.EvictReason) { _ = c.nc.Close() })
-
-	c.keepAliveMs = c.effectiveKeepAliveMs(cp.KeepAlive)
-
-	// 登记索引并同步断开被抢占的旧连接。
-	//
-	// 本地抢占必须在这里同步处理，不能依赖所有权的驱逐通知：
-	// 通知是异步的，等它到达时索引已经指向新连接，按 clientId 就再也
-	// 找不到旧连接了。驱逐通知仍然有用——它覆盖新连接落在另一个节点
-	// 以及运维主动踢出这两种情形。
-	prev, adopted := c.b.register(c)
 	releaseConn = false
 
 	// 接管本节点上的同 clientId 连接时，会话的权威是它的运行时而不是存储。
@@ -384,6 +412,7 @@ func (c *conn) handleConnect(ctx context.Context, cp *packet.Connect) error {
 	// 先重投再刷队列：在途的那些已经占着接收窗口，队列里的要等窗口有空位。
 	if present {
 		c.replaySubscriptions(st)
+		c.seedInboundQuota()
 		c.redeliverInflight()
 		c.flushQueued()
 	}
@@ -461,15 +490,6 @@ func (c *conn) restoreSession(ctx context.Context, cp *packet.Connect,
 		Thing:          c.princ.AuthzCtx.Thing,
 		CreatedUnixMs:  c.b.opt.Now(),
 	}
-	if c.ver == packet.V5 {
-		st.Props = session.Props{
-			ReceiveMaximum:    cp.Props.ReceiveMaximum,
-			MaximumPacketSize: cp.Props.MaximumPacketSize,
-			TopicAliasMaximum: cp.Props.TopicAliasMaximum,
-			RequestProblem:    cp.Props.RequestProblem != 0,
-			RequestResponse:   cp.Props.RequestResponse != 0,
-		}
-	}
 	c.applyWill(st, cp)
 	return st, false, storedEpoch, nil
 }
@@ -516,6 +536,10 @@ func (c *conn) adoptLive(prev *conn) bool {
 	// 而提前返回，不会再还一次。
 	if c.rt.State().CleanStart {
 		c.releaseInflightQuota(len(prev.rt.InflightSnapshot()))
+		// 入站去重记录同样随 clean start 丢掉，额度要跟着还（QTA-020）。
+		// 旧连接的 persist 到不了归还那一步：索引已经指向本连接，它的
+		// enterSessionWrite 会判定失败而直接返回。
+		c.releaseInboundQuota(len(prev.rt.InboundSnapshot()))
 		return false
 	}
 	// 正在拆解的连接同样要接：它的运行时**永远**比存储新。
@@ -543,6 +567,16 @@ func (c *conn) adoptLive(prev *conn) bool {
 		return false
 	}
 	if err := c.rt.ReplaceQueued(c.epoch, prev.rt.QueuedSnapshot()); err != nil {
+		return false
+	}
+	// 入站 QoS 2 的去重表同样以运行时为准：不接过来的话，设备在重连后
+	// 重发的那条 PUBLISH 会被当成新消息投第二遍。
+	//
+	// 四处 Replace 查的是同一个 c.epoch 对同一份 state，所以它们要么一起
+	// 成功要么一起失败——真正的闸门是第一处。错误仍然逐处检查而不是
+	// `_ =` 掉：本仓库在 CLU-129 上为"把 epoch 错误丢掉"付过代价，而留
+	// 一处不检查的话，哪天 Replace 的前置条件不再相同就没有人会发现。
+	if err := c.rt.ReplaceInbound(c.epoch, prev.rt.InboundSnapshot()); err != nil {
 		return false
 	}
 	c.seedPacketIDs(inflight)
@@ -692,6 +726,16 @@ func (c *conn) flushQueued() {
 		if m.ExpiryUnixMs != 0 && c.b.opt.Now() >= m.ExpiryUnixMs {
 			// 过期消息在会话恢复后不再投递（PRD MQTT-071）。
 			continue
+		}
+		// 推不动了就把剩下的压进内存队列，由后续确认经 promoteQueued
+		// 接着发——不能一股脑往出站队列里灌，理由与判据都在
+		// queueDrainBlocked。压回内存不会丢：断开时 persist 把那条尾巴
+		// 逐条写回盘上（MQTT-135）。
+		if c.queueDrainBlocked() {
+			for ; i < len(queued); i++ {
+				_ = c.rt.PushQueued(c.epoch, queued[i])
+			}
+			return
 		}
 		c.deliver(&router.Message{
 			Topic:        m.Topic,

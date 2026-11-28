@@ -48,17 +48,25 @@ type InflightMsg struct {
 	Payload  []byte
 	// Props 是已编码的 MQTT 5 属性，原样保存以便重传时逐字节一致。
 	Props []byte
-	// Retries 是已重传次数，用于退避与放弃判定。
+	// Retries 是已重传次数，用于退避（retryDelay）与放弃判定。
 	Retries uint16
-	// SentUnixMs 是最近一次发出的时刻。ExpiryUnixMs 是放弃重试的时刻：
-	// 首次发出后的重试预算与消息过期时刻取较早者，0 表示不放弃。
-	// 两者都只用于超时与过期判定，禁止用于比较消息先后（契约 08）。
-	// 消息顺序由 (Origin, Seq) 确定。
-	SentUnixMs   int64
+	// ExpiryUnixMs 是放弃重试的时刻：首次发出后的重试预算与消息过期时刻
+	// 取较早者，0 表示不放弃。只用于超时与过期判定，禁止用于比较消息
+	// 先后（契约 08）。
 	ExpiryUnixMs int64
-	// Origin 与 Seq 是消息的顺序来源。
-	Origin cluster.NodeID
-	Seq    uint64
+	// 以下三项都**没有读取方，也不再写入**，保留只为让已落盘的记录仍能
+	// 解出来（见本文件末尾那段说明）。不要读它们，也不要「补上」写入。
+	//
+	// SentUnixMs 曾声称是「最近一次发出的时刻」，而重投的时刻判定其实在
+	// AfterFunc 定时器加 retryDelay(Retries) 那条路上，从来没有人读它；
+	// 更要紧的是它连写都不全——resumePendingInflight 发了消息却不记
+	// （那是有意的，见那里的说明），所以它的值本身就是假的。
+	// Origin 与 Seq 曾声称「消息顺序由 (Origin, Seq) 确定」，而会话状态里
+	// 这两项**一次也没被写过**，恒为零值；跨节点顺序是 cluster.Frame 上的
+	// 同名字段在管，与这里无关。
+	SentUnixMs int64          `json:"SentUnixMs,omitempty"`
+	Origin     cluster.NodeID `json:"Origin,omitempty"`
+	Seq        uint64         `json:"Seq,omitempty"`
 }
 
 // QueuedMsg 是一条离线队列中的消息。
@@ -71,8 +79,10 @@ type QueuedMsg struct {
 	// SubIDs 是命中的订阅标识符，投递时须随 PUBLISH 回传。
 	SubIDs       []uint32
 	ExpiryUnixMs int64
-	Origin       cluster.NodeID
-	Seq          uint64
+	// 与 InflightMsg 的同名两项一样：没有读取方、从未被写入，保留只为让
+	// 已落盘的记录仍能解出来。
+	Origin cluster.NodeID `json:"Origin,omitempty"`
+	Seq    uint64         `json:"Seq,omitempty"`
 }
 
 // TopicAlias 是一条主题别名映射。
@@ -209,3 +219,26 @@ func cloneBytes(b []byte) []byte {
 	copy(c, b)
 	return c
 }
+
+// 为什么退场的字段保留而不是删掉
+//
+// 会话记录落盘走 JSON，而 store.decodeSession 用的是
+// DisallowUnknownFields——这是房规（NFR-060a、API-088、REG-101 都是「未知
+// 字段一律报错」），代价是**本结构体的字段只能进、不能出**：删掉一个字段，
+// 已落盘的记录里那个键就变成"未知字段"，于是 Load 报错，而 broker 把读不出
+// 持久会话当成「拒绝连接以免覆盖未知状态」（见 handleConnect）——升级之后
+// 所有持有持久会话的设备被锁在门外，而错误信息指向"读不出持久会话"，不指向
+// "有人删了一个字段"。
+//
+// 所以退场的办法是**退值不退字段**：停止写入、加 omitempty，于是新记录里
+// 不再出现这个键，而旧记录照旧解得出（严格解码只拒绝多出来的键，缺键不拒）。
+// tag 里的键名必须保持与旧记录一致——换一个拼法（`sent_unix_ms` 一类）与删
+// 字段等价，旧记录里那个键又成了未知字段，白绕一圈。只改大小写无妨：
+// encoding/json 匹配键名不区分大小写。
+//
+// 反方向也有一条约束，一并记下：**往本结构体加字段，旧版本的二进制就读不出
+// 新记录**。单节点升级不受影响（只有新二进制读），但混版本集群下每个节点读
+// 自己那份 bbolt，所以滚动升级期间老节点会拒连那些被新节点改写过的会话。
+// 复制那条路径（store/sessionrepl.go）用的是宽容解码，不在此列。
+//
+// 判据是 store 包里那条「legacy 记录仍可解码」的用例。

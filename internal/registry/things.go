@@ -7,6 +7,7 @@ import (
 	"sort"
 	"strings"
 
+	"github.com/itmisx/open-iot-core/internal/authz"
 	"github.com/itmisx/open-iot-core/internal/meta"
 	"github.com/itmisx/open-iot-core/internal/store"
 )
@@ -309,9 +310,20 @@ func (r *Registry) syncAttrSlotsLocked(ctx context.Context) error {
 	// 扫冷层而不是读一张内存映射：策略的权威是冷层记录加热视图里的
 	// 编译结果（见 policyEntryLocked 的说明）。策略的量级是几十到几百，
 	// 而这条路径只在策略变更时走，不在连接路径上。
-	err := store.ScanPrefix(r.kv, store.PrefixPolicy, "", func(parts []string, _ []byte) bool {
-		_, cs, ok := r.policyEntryLocked(parts[0])
-		if !ok || cs == nil {
+	err := store.ScanPrefix(r.kv, store.PrefixPolicy, "", func(_ []string, value []byte) bool {
+		// Scan 已持有 bbolt 读事务，不能再经 policyEntryLocked 开一个：
+		// 并发扩容等待外层读锁，内层读取又被待写锁挡住，会形成死锁。
+		// 编号直接取本次扫描的冷层记录，编译结果仍以热视图为准。
+		var rec policyRecord
+		if decodeJSON(value, &rec) != nil {
+			return true
+		}
+		ps, ok := r.meta.View().PolicySet(meta.PolicySetID(rec.ID))
+		if !ok {
+			return true
+		}
+		cs, _ := ps.Compiled.(*authz.CompiledSet)
+		if cs == nil {
 			return true
 		}
 		for _, a := range cs.AttrRefs() {

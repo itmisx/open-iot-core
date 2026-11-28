@@ -64,7 +64,7 @@ const (
 	ThroughputPerConn            // QTA-017 每连接吞吐
 	SubsPerConn                  // QTA-018 每连接订阅数
 	SubsPerRequest               // QTA-019 单次 SUBSCRIBE 订阅数
-	InboundInflight              // QTA-020 入站未确认 QoS 1
+	InboundInflight              // QTA-020 入站未确认 QoS 2（QTA-112）
 	OutboundInflight             // QTA-021 出站未确认 QoS 1
 	QueuedPerSession             // QTA-111 每会话离线队列长度
 	TopicAliasMax                // QTA-050 topic alias 上限
@@ -125,7 +125,10 @@ var defaults = [numQuotas]Def{
 	// 默认放宽于 AWS 的 50
 	SubsPerConn: {SubsPerConn, "subs_per_conn", ScopeLocal, Count, 200, 0, "QTA-018"},
 	// 默认放宽于 AWS 的 8
-	SubsPerRequest:   {SubsPerRequest, "subs_per_request", ScopeLocal, Size, 64, 0, "QTA-019"},
+	SubsPerRequest: {SubsPerRequest, "subs_per_request", ScopeLocal, Size, 64, 0, "QTA-019"},
+	// 约束的是入站 QoS 2 的去重表（MQTT-138），不是 QoS 1——本实现的
+	// QoS 1 收到即 PUBACK，从来不存在未确认的入站 QoS 1。名字与默认值
+	// 沿用原项：它已经出现在指标与配置覆盖里（QTA-112）。
 	InboundInflight:  {InboundInflight, "inbound_inflight", ScopeLocal, Count, 100, 0, "QTA-020"},
 	OutboundInflight: {OutboundInflight, "outbound_inflight", ScopeLocal, Count, 100, 0, "QTA-021"},
 	// 与 AWS 的「每持久会话排队消息数」对齐。

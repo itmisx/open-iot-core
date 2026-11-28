@@ -641,6 +641,10 @@ func (c *testClient) diagSuffix() string {
 // expectNothing 断言在给定时间内没有报文到达。
 func (c *testClient) expectNothing(d time.Duration) {
 	c.t.Helper()
+	// recv 可能一次读入多帧；先检查其尚未消费的部分，再检查 socket。
+	if c.rlen > 0 {
+		c.t.Fatalf("不应收到任何报文，客户端缓冲区却还有 %d 字节", c.rlen)
+	}
 	if err := c.nc.SetReadDeadline(time.Now().Add(d)); err != nil {
 		c.t.Fatal(err)
 	}

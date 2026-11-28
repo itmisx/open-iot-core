@@ -1,6 +1,7 @@
 package store
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -487,4 +488,57 @@ func itoa(i int) string {
 		i /= 10
 	}
 	return string(b)
+}
+
+// TestSessionLegacyFieldsStillDecode 钉住「退场的字段只退值、不退字段」。
+//
+// 会话记录用严格解码（decodeSession 的 DisallowUnknownFields，与 NFR-060a
+// 同一原则），所以本结构体的字段**只能进不能出**：把 SentUnixMs 这类已经
+// 没有读取方的字段直接删掉，已落盘的记录里那个键就成了未知字段，Load 随之
+// 报错，而 broker 把读不出持久会话当成「拒绝连接以免覆盖未知状态」——升级
+// 之后所有持有持久会话的设备被锁在门外，而错误信息指向"读不出持久会话"，
+// 不指向"有人删了一个字段"。
+//
+// 所以这里用的是**手写的字面量旧记录**，不是 json.Marshal 当前结构体：后者
+// 会随结构体一起变，字段删了它也跟着不写那个键，于是什么都证明不了。键名
+// 逐字写死也是有意的——tag 里改个拼写就等于删字段（旧键又成了未知字段）。
+func TestSessionLegacyFieldsStillDecode(t *testing.T) {
+	// 这份负载模仿加 omitempty 之前的程序写出来的记录：在途与离线队列各
+	// 一条，都带着 SentUnixMs / Origin / Seq 三个键。
+	const legacy = `{"V":1,"State":{` +
+		`"ClientID":"dev-legacy","Epoch":0,"ExpiryInterval":3600,` +
+		`"Inflight":[{"PacketID":7,"QoS":1,"State":0,"Topic":"a/b",` +
+		`"Payload":"aGk=","Retries":1,"ExpiryUnixMs":0,` +
+		`"SentUnixMs":1700000000000,"Origin":"node-1","Seq":99}],` +
+		`"Queued":[{"QoS":1,"Topic":"c/d","Payload":"cQ==",` +
+		`"ExpiryUnixMs":0,"Origin":"node-1","Seq":100}]}}`
+	st, err := decodeSession([]byte(legacy))
+	if err != nil {
+		t.Fatalf("旧记录解不出来了——字段只能进不能出，见 session.State 的说明: %v", err)
+	}
+	if st.ClientID != "dev-legacy" || len(st.Inflight) != 1 || len(st.Queued) != 1 {
+		t.Fatalf("旧记录解出来的内容不对: %+v", st)
+	}
+	// 还活着的那几项必须照旧解出来：这条用例是为退场字段写的，不能顺手
+	// 把真正在用的字段一起放过去。
+	if st.Inflight[0].PacketID != 7 || st.Inflight[0].Retries != 1 ||
+		st.Inflight[0].Topic != "a/b" {
+		t.Fatalf("在途记录解码错误: %+v", st.Inflight[0])
+	}
+
+	// 反过来：现在写出去的记录里**不应该**再出现这三个键（已停写 + omitempty）。
+	// 它们一旦重新出现，就说明有人把写入"补"回来了，而没有人读它。
+	fresh, err := json.Marshal(&sessionRecord{V: sessionRecordVersion, State: &session.State{
+		ClientID: "dev-fresh", ExpiryInterval: 3600,
+		Inflight: []session.InflightMsg{{PacketID: 7, QoS: 1, Topic: "a/b"}},
+		Queued:   []session.QueuedMsg{{QoS: 1, Topic: "c/d"}},
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, key := range []string{"SentUnixMs", "Origin", "Seq"} {
+		if bytes.Contains(fresh, []byte(`"`+key+`"`)) {
+			t.Errorf("新记录仍带退场字段 %s：%s", key, fresh)
+		}
+	}
 }

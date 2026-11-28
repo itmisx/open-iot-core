@@ -362,6 +362,16 @@ func (r *Runtime) InflightByID(id uint16) (InflightMsg, bool) {
 	return InflightMsg{}, false
 }
 
+// InflightLen 返回在途未确认的条数。
+//
+// 调用方用它判断「停下来之后还会不会有确认到来」，所以不能用
+// len(InflightSnapshot()) 代替——那是一次深拷贝。
+func (r *Runtime) InflightLen() int {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return len(r.state.Inflight)
+}
+
 // InflightSnapshot 返回在途表的深拷贝。
 func (r *Runtime) InflightSnapshot() []InflightMsg {
 	r.mu.Lock()
@@ -382,8 +392,12 @@ func (r *Runtime) ReplaceInflight(e cluster.Epoch, msgs []InflightMsg) error {
 	return nil
 }
 
-// NoteRetry 记录一次重投：重试次数加一，发送时刻改到 nowUnixMs。
-func (r *Runtime) NoteRetry(e cluster.Epoch, id uint16, nowUnixMs int64) bool {
+// NoteRetry 记录一次重投：重试次数加一，并打上 DUP。
+//
+// 不再收「发送时刻」：那个参数当初只用来写 InflightMsg.SentUnixMs，而那个
+// 字段没有任何读取方（见 state.go 末尾的说明）。三个调用方为它各算一次
+// Now()，算完没人用。
+func (r *Runtime) NoteRetry(e cluster.Epoch, id uint16) bool {
 	if err := r.state.CheckEpoch(e); err != nil {
 		return false
 	}
@@ -392,7 +406,6 @@ func (r *Runtime) NoteRetry(e cluster.Epoch, id uint16, nowUnixMs int64) bool {
 	for i := range r.state.Inflight {
 		if r.state.Inflight[i].PacketID == id {
 			r.state.Inflight[i].Retries++
-			r.state.Inflight[i].SentUnixMs = nowUnixMs
 			r.state.Inflight[i].Dup = true
 			return true
 		}

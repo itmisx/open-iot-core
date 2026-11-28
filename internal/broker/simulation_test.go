@@ -828,6 +828,25 @@ func (s *sim) finish() {
 	}
 
 	if st := s.r.rt.Stats(); st.Subscriptions != persisted {
+		// 两个数不等只说明"漏了几条"，指不出漏在哪一边。所以先把存储里
+		// 每条订阅连同它在路由表里的存在性一起打出来：`inRouter=true` 而
+		// 上面没把它算进 persisted 的，就是那条泄漏的记录。
+		//
+		// 这里刻意**不**跳过 ExpiryInterval == 0 的会话（上面的计数跳了）：
+		// 最常见的那一种泄漏正是存储里留下一条非持久记录而它持有订阅
+		// （CLU-129 那个形状）——跳过它就把要找的东西过滤掉了。
+		for i := 0; i < simDevices; i++ {
+			state, ok, _ := s.r.sess.Load(s.t.Context(), s.device(i))
+			if !ok {
+				continue
+			}
+			for _, sub := range state.Subscriptions {
+				s.t.Logf("残留会话 %s epoch=%d expiry=%d disconnected=%d filter=%s inRouter=%v",
+					state.ClientID, state.Epoch, state.ExpiryInterval,
+					state.DisconnectUnixMs, sub.Filter,
+					s.r.rt.Has(state.ClientID, sub.Filter))
+			}
+		}
 		s.t.Errorf("收尾后路由表有 %d 条订阅，存活会话持有 %d 条（路由泄漏）",
 			st.Subscriptions, persisted)
 	}

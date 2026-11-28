@@ -61,14 +61,21 @@ func (c *conn) trackAndSend(out *packet.Publish, src *router.Message, subIDs []u
 	if c.clientID() != "" && c.b.lookup(c.clientID()) != c {
 		return
 	}
+	out.PacketID = c.allocPacketID()
+	if !c.reserveSendSlot(out.PacketID) {
+		if src != nil {
+			c.pushQueued(src, uint8(out.QoS), subIDs, out.Retain)
+		}
+		return
+	}
 	if !c.b.opt.Limiter.Acquire(quota.OutboundInflight, c.clientID(), 1) {
+		c.releaseSendSlot(out.PacketID)
 		c.b.outboundInflightQueued.Add(1)
 		if src != nil {
 			c.pushQueued(src, uint8(out.QoS), subIDs, out.Retain)
 		}
 		return
 	}
-	out.PacketID = c.allocPacketID()
 	st := session.AwaitPuback
 	if out.QoS == packet.QoS2 {
 		st = session.AwaitPubrec
@@ -84,11 +91,11 @@ func (c *conn) trackAndSend(out *packet.Publish, src *router.Message, subIDs []u
 		Topic:        string(out.Topic),
 		Payload:      out.Payload,
 		Props:        out.Props.AppendTo(nil),
-		SentUnixMs:   c.b.opt.Now(),
 		ExpiryUnixMs: c.inflightDeadline(msgExpiry),
 	}
 	if c.rt == nil || c.rt.AddInflight(c.epoch, m) != nil {
 		c.b.outboundInflightFailed.Add(1)
+		c.releaseSendSlot(out.PacketID)
 		c.releaseInflightQuota(1)
 		return
 	}
@@ -100,7 +107,7 @@ func (c *conn) trackAndSend(out *packet.Publish, src *router.Message, subIDs []u
 	}
 	if err := c.sendForeign(out); err != nil {
 		c.b.outboundEnqueueFailed.Add(1)
-		if errors.Is(err, session.ErrDetached) || (c.clientID() != "" && c.b.lookup(c.clientID()) != c) {
+		if errors.Is(err, errPeerPacketTooLarge) || errors.Is(err, session.ErrDetached) || (c.clientID() != "" && c.b.lookup(c.clientID()) != c) {
 			c.undoInflight(m.PacketID)
 		}
 		return
@@ -148,7 +155,6 @@ func (c *conn) redeliverInflight() {
 	if sendN > len(live) {
 		sendN = len(live)
 	}
-	now := c.b.opt.Now()
 	for i, m := range live {
 		if i >= sendN {
 			// 差额没占上。发出去就没有额度托底，宁可丢掉。
@@ -159,9 +165,13 @@ func (c *conn) redeliverInflight() {
 		if !ok {
 			continue
 		}
+		if !c.reserveSendSlot(cur.PacketID) {
+			c.retryState().pending.Store(true)
+			continue
+		}
 		cur.Dup = true
 		c.resend(cur)
-		_ = c.rt.NoteRetry(c.epoch, cur.PacketID, now)
+		_ = c.rt.NoteRetry(c.epoch, cur.PacketID)
 		c.armRetry(cur.PacketID)
 	}
 }
@@ -174,6 +184,7 @@ func (c *conn) dropExpiredInflight() {
 		}
 		if c.rt.RemoveInflight(c.epoch, m.PacketID) {
 			c.clearRetry(m.PacketID)
+			c.releaseSendSlot(m.PacketID)
 			c.releaseInflightQuota(1)
 		}
 	}
@@ -192,7 +203,9 @@ func (c *conn) resend(m session.InflightMsg) {
 		Payload:  m.Payload,
 	}
 	applyForwardProps(&p.Props, m.Props)
-	_ = c.sendForeign(p)
+	if err := c.sendForeign(p); errors.Is(err, errPeerPacketTooLarge) {
+		c.undoInflight(m.PacketID)
+	}
 }
 
 func (c *conn) onRetry(id uint16) {
@@ -206,12 +219,13 @@ func (c *conn) onRetry(id uint16) {
 	now := c.b.opt.Now()
 	if m.ExpiryUnixMs != 0 && now >= m.ExpiryUnixMs {
 		c.undoInflight(id)
+		c.resumePendingInflight()
 		c.promoteQueued()
 		return
 	}
 	m.Dup = true
 	c.resend(m)
-	_ = c.rt.NoteRetry(c.epoch, id, now)
+	_ = c.rt.NoteRetry(c.epoch, id)
 	c.armRetry(id)
 }
 
@@ -281,6 +295,7 @@ func (c *conn) stopRetries() {
 
 func (c *conn) undoInflight(id uint16) {
 	c.clearRetry(id)
+	c.releaseSendSlot(id)
 	if c.rt != nil && c.rt.RemoveInflight(c.epoch, id) {
 		c.releaseInflightQuota(1)
 	}
@@ -292,6 +307,9 @@ func (c *conn) promoteQueued() {
 		return
 	}
 	for {
+		if c.queueDrainBlocked() {
+			return
+		}
 		m, ok := c.rt.PopQueued(c.epoch)
 		if !ok {
 			return
@@ -307,7 +325,6 @@ func (c *conn) promoteQueued() {
 			Retain:       m.Retain,
 			ExpiryUnixMs: m.ExpiryUnixMs,
 		}, router.SubRef{ClientID: c.clientID(), QoS: m.QoS, RetainAsPub: true}, m.SubIDs)
-		return
 	}
 }
 
@@ -332,13 +349,7 @@ func (c *conn) seedPacketIDs(msgs []session.InflightMsg) {
 }
 
 func (c *conn) outboundHeld() int64 {
-	q, ok := c.b.opt.Limiter.(interface {
-		Current(quota.ID, string) int64
-	})
-	if !ok {
-		return 0
-	}
-	return q.Current(quota.OutboundInflight, c.clientID())
+	return c.heldQuota(quota.OutboundInflight)
 }
 
 func (c *conn) acquireDeficit(n int) int {

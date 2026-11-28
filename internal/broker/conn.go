@@ -99,9 +99,25 @@ type connAux struct {
 var connAuxPool = sync.Pool{New: func() any { return new(connAux) }}
 
 type connRetryState struct {
-	mu           sync.Mutex
-	stops        map[uint16]func() bool
-	nextPacketID atomic.Uint32
+	// flowMu 只保护 sent。它与下面的 mu 互不嵌套：undoInflight 之类
+	// 先后各取一次，没有谁在持有一把时去取另一把。
+	flowMu sync.Mutex
+	// sent 是本次连接已经占用接收窗口的 Packet ID；持久在途记录可能
+	// 比重连后的窗口大，尚未重投的记录不能被丢弃。
+	sent map[uint16]bool
+	// pending 表示还有在途记录因窗口已满而没发出去，等确认腾位置后补发。
+	pending atomic.Bool
+	// sessionWriteMu 是本连接的会话写入门，见 enterSessionWrite。它不
+	// 保护任何状态，只用来给「旧连接的写入」与「新连接登记之后的删除」
+	// 排序（MQTT-142、MQTT-144）。
+	sessionWriteMu sync.Mutex
+	// peerMaxPacket 是客户端声明的 Maximum Packet Size，0 表示未声明。
+	// 它在 CONNECT 里一次写定、此后只读；对其他协程的可见性由 register
+	// 的索引写锁给出（投递方一律先经 b.lookup 才拿到这条连接）。
+	peerMaxPacket uint32
+	mu            sync.Mutex
+	stops         map[uint16]func() bool
+	nextPacketID  atomic.Uint32
 	// extra 与 QoS 重试同属按需、并发可见状态。复用 conn 上已有的原子
 	// sidecar 指针，使普通空闲连接不因罕见 ALPN/WSS 字段涨回 512 B 档。
 	extra *connExtras
@@ -497,7 +513,12 @@ func (c *conn) sendForeign(p packet.Packet) error {
 // enqueue 把已编码的字节放进出站队列并唤醒写出池。
 //
 // bytes 的所有权移交给队列：调用方不得再写它。
+var errPeerPacketTooLarge = errors.New("broker: 报文超过客户端 Maximum Packet Size")
+
 func (c *conn) enqueue(bytes []byte) error {
+	if !c.packetSizeAllowed(len(bytes)) {
+		return errPeerPacketTooLarge
+	}
 	out := session.Outbound{Bytes: bytes}
 	if c.rt == nil {
 		// CONNACK 之前还没有会话运行时，直接写出。
@@ -517,7 +538,7 @@ func (c *conn) enqueue(bytes []byte) error {
 // sendDirect 在没有会话运行时的阶段直接写出（仅用于 CONNACK 失败路径）。
 func (c *conn) sendDirect(p packet.Packet) {
 	buf, err := p.EncodeTo(nil, c.ver)
-	if err != nil {
+	if err != nil || !c.packetSizeAllowed(len(buf)) {
 		return
 	}
 	_, _ = c.nc.Write(buf)
@@ -622,7 +643,7 @@ func (c *conn) evict(rc reason.Code, why cluster.EvictReason) {
 	c.evictWhy.Store(uint32(why) + 1)
 	// 编码到局部缓冲；外部协程不共享连接读协程的任何可变缓冲。
 	if c.ver == packet.V5 && rc != reason.NormalDisconnection {
-		if buf, err := c.disconnectPacket(rc).EncodeTo(nil, c.ver); err == nil {
+		if buf, err := c.disconnectPacket(rc).EncodeTo(nil, c.ver); err == nil && c.packetSizeAllowed(len(buf)) {
 			// contract:allow-time-now 写超时，不参与排序
 			_ = c.nc.SetWriteDeadline(time.Now().Add(time.Second))
 			_, _ = c.nc.Write(buf)
@@ -656,20 +677,28 @@ func (c *conn) persist(nowMs int64) {
 	// 存储层的 epoch 围栏能拦住会话写入，但路由表与所有权没有 epoch——
 	// 若不在此处判断，被抢占的旧连接会把新连接的订阅一并清掉。
 	// 这是集成测试才暴露出的问题：单独看会话层，围栏是完整的。
-	if c.b.lookup(c.clientID()) != c {
+	//
+	// 判定与「占住本连接的会话写入门」在同一次索引读锁里完成，而整段
+	// I/O 在锁外（enterSessionWrite 的说明讲了为什么不能持锁做完）。
+	if !c.enterSessionWrite() {
 		return
 	}
+	defer c.exitSessionWrite()
 
 	ctx := context.Background()
 	st := c.rt.CloneState()
 
 	// 非持久会话只存在于连接的运行时里，断开时不得写一条复制的 Delete：
-	// 存储里可能残留的那条旧记录，已经在 CONNECT 里、本运行时登记之前
+	// 存储里可能残留的那条旧记录，已经在 CONNECT 的索引切换之后
 	// 就删掉了（见 handleConnect）。
 	if !c.persistSession {
 		// 在途额度跟着消息走。清洁会话的消息不会再被重投，
 		// 额度若只在 ACK 时归还，这个 clientId 的接收窗口就空不出来了。
 		c.releaseInflightQuota(len(st.Inflight))
+		// 入站未确认额度同理（QTA-020）：清洁会话的去重记录随连接消失，
+		// PUBREL 不会再来，额度只能在这里归还。持久会话不在此列——它的
+		// 记录留在存储里继续生效，与出站在途是同一条原则。
+		c.releaseInboundQuota(len(st.InboundUnacked))
 		// 全局订阅配额跟着"订阅是否还在路由表里"走，而不是跟着连接走。
 		//
 		// 此前它只在显式 UNSUBSCRIBE 时归还，于是最常见的那条路径——
@@ -768,4 +797,16 @@ func min(a, b int) int {
 		return a
 	}
 	return b
+}
+
+// 在创建 Runtime 之前也要约束拒绝 CONNACK；客户端的上限从 CONNECT
+// 解码后即生效，而关闭路径不能通过直接写 socket 绕开同一限制。
+func (c *conn) packetSizeAllowed(size int) bool {
+	if c.ver != packet.V5 {
+		return true
+	}
+	if s := c.retry.Load(); s != nil && s.peerMaxPacket != 0 {
+		return uint32(size) <= s.peerMaxPacket
+	}
+	return true
 }
