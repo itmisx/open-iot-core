@@ -762,6 +762,24 @@ func (s *Server) startSessionShards(replicas map[cluster.NodeID]uint64) error {
 	return nil
 }
 
+// errNotBound 是装配期后置绑定点共同的「还没绑上」错误。
+//
+// 装配期有两类后置绑定点，行为**必须按类统一**，不能一处一个样：
+//
+//   - **回落本地是正确语义**：`sessionSwitch`、`cluster.SwitchableOwnership`。
+//     复制实现挂上之前，本地那份就是全部真相（单机模式永远如此），所以
+//     回落不是降级，是对的。
+//   - **还没绑上就是错误**：`lateGroup`、`lateMesh`。它们没有"本地等价物"
+//     ——复制组不在就没人能提案，mesh 不在就没有对端可达。这一刻真有人调用
+//     只说明装配顺序错了。
+//
+// 第二类**一律回这个错误，不许静默成功**。`lateMesh.Forward` 原先返回 nil，
+// 于是绑定前的跨节点帧被悄悄丢掉并报成功——而同一个文件里 `OnReceive` 的注释
+// 自己写着「回调丢掉的后果是订阅成功但收不到」，`Forward` 干的是同一件事却
+// 一个字没说。两个调用方（`broker.route` 的远端分支与共享订阅转发）本来就会
+// 把错误发成一条 cluster 事件，所以报错**立刻可见**，而静默成功永远不可见。
+var errNotBound = errors.New("server: 集群装配尚未完成")
+
 // lateGroup 是一个后置绑定的共识组。
 //
 // 它只在装配期间短暂为空。为空时 Propose 明确报错而不是静默丢弃——
@@ -787,7 +805,7 @@ func (l *lateGroup) get() meta.Group {
 func (l *lateGroup) Propose(data []byte) error {
 	g := l.get()
 	if g == nil {
-		return errors.New("server: 复制组还没启动")
+		return fmt.Errorf("%w：复制组还没启动", errNotBound)
 	}
 	return g.Propose(data)
 }
@@ -1846,11 +1864,18 @@ func (m *lateMesh) get() *cluster.MeshTransport {
 	return m.impl
 }
 
+// Forward 在绑定之前**报错**而不是静默成功（见 errNotBound）。
+//
+// 返回 nil 的那一版等于把这批帧丢掉并宣称投出去了：订阅方收不到，发布方
+// 看不到任何异常，指标与事件里也没有痕迹。现在两个调用方会把它发成一条
+// cluster 事件（"转发失败: ..."），而窗口只在装配期，稳态不受影响。
 func (m *lateMesh) Forward(ctx context.Context, to []cluster.NodeID, batch []cluster.Frame) error {
-	if impl := m.get(); impl != nil {
-		return impl.Forward(ctx, to, batch)
+	impl := m.get()
+	if impl == nil {
+		return fmt.Errorf("%w：mesh 还没绑定，%d 个对端的 %d 帧未发出",
+			errNotBound, len(to), len(batch))
 	}
-	return nil
+	return impl.Forward(ctx, to, batch)
 }
 
 // OnReceive 记下回调。绑定之后转交给真正的传输。
@@ -1868,11 +1893,18 @@ func (m *lateMesh) OnReceive(fn func(from cluster.NodeID, batch []cluster.Frame)
 	}
 }
 
+// Query 同样在绑定之前报错。
+//
+// 返回 (nil, nil) 会被扇出层当成「这些节点没有结果」，而 ARCH-041 要求
+// 单节点失败标记为 partial——「没有结果」与「问不到」在管理面上是两件事，
+// 前者会让控制台少显示一批在线连接而不作任何提示。
 func (m *lateMesh) Query(ctx context.Context, to []cluster.NodeID, q cluster.AdminQuery) ([]cluster.AdminResult, error) {
-	if impl := m.get(); impl != nil {
-		return impl.Query(ctx, to, q)
+	impl := m.get()
+	if impl == nil {
+		return nil, fmt.Errorf("%w：mesh 还没绑定，无法查询 %d 个对端",
+			errNotBound, len(to))
 	}
-	return nil, nil
+	return impl.Query(ctx, to, q)
 }
 
 func (m *lateMesh) Self() cluster.NodeID { return m.self }

@@ -49,6 +49,7 @@ ID 的域前缀对应需求文档编号：`ARCH`→02、`CLU`→03、`MQTT`→05
 
 ```
 cmd/openiotd/        CLI：init / serve / cert issue|revoke / config / admin token
+                     （证书两条命令在节点运行时经管理面生效，见第 6 节第 26 条）
 internal/mqtt/       协议编解码、主题匹配（严格档，覆盖率门槛 95%）
 internal/authz/      IoT Policy 求值与策略变量（严格档）
 internal/shadow/     Device Shadow 语义（严格档）
@@ -518,6 +519,46 @@ SAN 与拨号名字不一致时，验的才真是「按 CommonName 认身份」�
     ——那个任务同日已撤出 CI，改为本机手动 `make sim`（TST-242），因为它的红不指向
     刚推的提交，这一次就恰好红在一个与它毫无关系的提交上。
 
+25. **配置面不许有没接线的旋钮**（CLU-195，2026-11-28）。配了必须生效，
+    否则必须**拒绝启动**——`view.resync_interval` 曾有字段、有 30s 默认值、
+    有解析测试、还写在示例配置里，而全仓库没有一行代码读它（周期性全量校验是
+    CLU-017，属 v0.4）。这一类的危害不是少一个功能，而是运维以为某件事在发生：
+    那条键让人以为吊销状态每 30 秒重校验一遍，而即时性眼下全靠推送。同一个
+    形状出现过两次（QTA-109 的配额 `Overrides` 从装配处一路没传过），所以
+    **新增配置键时先确认它有读取方**。
+
+    处置按既有house style：**保留字段并给出说得清的错误**（像
+    `pki.passphrase_file`、`aws_api.keys_file`），不要删字段让 `KnownFields`
+    去报「field not found」；退场的段加 `omitempty`，否则 `config print` 会把
+    它重新摆出来。判据除校验表那一例之外还有 `TestExampleConfigLoads`——
+    **随仓库发布的 `examples/openiotd.yaml` 必须能通过校验**，而它正是改成
+    「配了就拒」之后第一个起不来的东西，两份 README 又都把它当上手起点。
+
+26. **运行期的 CLI 写操作一律经管理面，文件化注册表只负责首次启动前的预置**
+    （PKI-114，2026-11-28）。此前 `cert issue` / `cert revoke` 改的是文件化
+    注册表，而运行中的节点看的是复制的控制面，启动时的导入只补「控制面里还
+    没有的指纹」——于是 `cert revoke` 对一张已进控制面的证书**永远不生效，
+    重启也不生效**，命令只好用十二行提示让人再去调一次管理 API。这是本仓库
+    反复踩的「第二个真相」（同一形状见第 6 节第 6 条的 CLU-072）。
+
+    三条改动时要记住的约束：
+
+    - **只有「拨不通」才回落离线，HTTP 层失败一律报错。** 回落会把令牌配错、
+      权限不足变成「悄悄写进了文件而节点不知道」，也就是又一次两套来源。判据
+      是 `TestRevokeDoesNotFallBackOnHTTPError`。
+    - **`cert revoke` 不回落**：节点没起时报错并指出 `--offline` 这条路，因为
+      离线标记只在「本节点从未启动过」时有意义，而命令无从判断是不是那种情形
+      （判断要读运行中进程独占的那份存储）。`cert issue` 回落，因为那是预置
+      阶段的正常情形——五个验收脚本与 `make demo` 都在 serve 之前签证书。
+    - **两条路径的行为要对齐到细节**：管理面要求证书绑定的设备先存在，而文件
+      化注册表里设备是随证书隐含创建的（导入时补建）。所以经管理面签发前要
+      「设备不存在就补一条」，否则同一条命令在节点起着时报「设备不存在」、
+      没起时成功。文件名与权限走 `server.WriteDeviceFiles` 一处定义。
+
+    令牌与地址不要自己解析：令牌走 `server.ResolveAdminToken`（与服务端同一个
+    函数，优先级只该有一处定义），地址取 `listeners.admin.addr` 并把通配地址
+    换成回环。
+
 ## 7. 实现状态
 
 状态记录截至 2026-10-31。推进顺序见 `docs/TODO.md` 第 5 节，当前边界见
@@ -597,8 +638,10 @@ AUTH-077）。响应形状由 `TestAWSCompatGolden` 钉住（ARCH-056、ARCH-076
 ### 7.4 可观测性与审计
 
 - 管理面与兼容面已生效的写操作写入数据目录下的 `audit.log`（OBS-137 至
-  OBS-139）；命令行 `cert issue` 与 `cert revoke` 成功后追加到同一份文件
-  （OBS-143）。
+  OBS-139）。命令行的 `cert issue` / `cert revoke` 也进同一份文件（OBS-143），
+  但**记录方按走哪条路径不同**（PKI-114）：经管理面那条由服务端记（发起者
+  `admin`），只有离线那条由 CLI 追加（发起者 `cli`）。两边都记会在同一个动作上
+  留下两行，而其中一行的发起者是错的。
 - 控制面追踪可经 `otel` 导出为 OTLP/HTTP JSON（OBS-140 至 OBS-142），默认
   关闭。
 - 设备时间线读取 `events.jsonl`（API-121、OBS-145）。
@@ -670,7 +713,10 @@ leader 发放 epoch，精确订阅不进兴趣表，发送队列满即拒绝，�
 新写入，日志可备份（CLU-061 至 CLU-063）。
 
 单机写入仍走一副本 Raft 组（ARCH-057、ARCH-077，`cluster.SingleReplica`，
-它没有选举可做）。standalone 配置了 `cluster.replication` 会被配置层拒绝
+它没有选举可做）。**那个类型实际上只是个 revision 分配器**——一把锁加一个
+计数器，`Append` 不带参数，没有日志也没有落盘（ARCH-078）：名字是来路，
+不要据它假定「提交了就持久了」，单机的持久性来自冷层自己的 sync。它存在的
+理由是单机与集群共享同一条 apply 路径。standalone 配置了 `cluster.replication` 会被配置层拒绝
 （CLU-070）。
 
 **保留消息跨节点**（MQTT-122 至 MQTT-126、CLU-107、CLU-108，2026-11-19）：

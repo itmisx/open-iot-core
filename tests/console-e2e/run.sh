@@ -61,8 +61,9 @@ say "初始化节点"
 "${BIN}" init --data-dir "${DATA}" --log-level error >/dev/null
 TOKEN=$(cat "${DATA}/admin-token")
 
-# 策略先落成文件再签证书：cert issue 是离线命令，读的是 data dir 下的
-# policies/*.json。只经 Admin API 写进去的话，签发那一步会说策略不存在。
+# 策略先落成文件再签证书：这里的 cert issue 跑在 serve 之前，节点还没起，
+# 所以它走离线路径（PKI-114），读的是 data dir 下的 policies/*.json。
+# 只经 Admin API 写进去的话，签发那一步会说策略不存在。
 cat > "${DATA}/policies/e2e-scoped.json" <<'JSON'
 {
   "Version": "2012-10-17",

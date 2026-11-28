@@ -5,14 +5,23 @@ import (
 	"testing"
 )
 
-// TestSingleReplicaCommitsBeforeApply 验证单机元数据写入走一副本 Raft 组。
+// TestSingleReplicaCommitsBeforeApply 验证单机元数据写入先取号再改视图。
 //
-// 去掉 Append，或者在校验失败时也追加，提交序号就和视图 revision 对不上。
+// 去掉 Append，或者在校验失败时也取号，号就和视图 revision 对不上。
+//
+// 用例名里的「SingleReplica」是那个类型的名字，而它实际上只是一个 revision
+// 分配器（没有日志、不落盘、不收命令，见 ARCH-078）。名字留着是因为 ARCH-057、
+// ARCH-077 与两份基线都按它引用这条判据。
 func TestSingleReplicaCommitsBeforeApply(t *testing.T) {
 	s := NewLocalStore(LocalOptions{})
 	g := s.Group()
-	if g == nil || g.Voters() != 1 || g.Term() != 1 || g.CommitIndex() != 0 {
-		t.Fatalf("组 = voters %d term %d commit %d", g.Voters(), g.Term(), g.CommitIndex())
+	// Voters() 与 Term() 随 ARCH-078 删掉了：两个常量方法，除这一行之外
+	// 没有调用方，而它们是「一副本 Raft 组」这个名字里最容易让人误读的部分。
+	if g == nil {
+		t.Fatal("LocalStore 没有 revision 分配器")
+	}
+	if g.CommitIndex() != 0 {
+		t.Fatalf("起始号 = %d，应为 0", g.CommitIndex())
 	}
 	ctx := context.Background()
 	if _, err := s.Apply(ctx, Command{Kind: CmdSetCert}); err == nil {

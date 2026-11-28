@@ -36,10 +36,12 @@ const (
 //
 // 字段顺序与 03-cluster.md 第 7 节的配置模型一致，便于对照。
 type Config struct {
-	Node      NodeConfig      `yaml:"node"`
-	Cluster   ClusterConfig   `yaml:"cluster"`
-	Meta      MetaConfig      `yaml:"meta"`
-	View      ViewConfig      `yaml:"view"`
+	Node    NodeConfig    `yaml:"node"`
+	Cluster ClusterConfig `yaml:"cluster"`
+	Meta    MetaConfig    `yaml:"meta"`
+	// View 已退场（CLU-195）：段留着只为给出一条说得清的错误，所以零值时
+	// 不打印——否则 `config print` 会把一个没有接线的旋钮重新摆到读者面前。
+	View      ViewConfig      `yaml:"view,omitempty"`
 	Listeners ListenersConfig `yaml:"listeners"`
 	// Broker 是接入层的运行参数。全部留零即取 broker 包的默认值。
 	Broker BrokerConfig `yaml:"broker"`
@@ -205,14 +207,25 @@ type ReplicationConfig struct {
 
 // MetaConfig 是元数据后端。
 type MetaConfig struct {
-	// Backend 目前只支持 embedded。外部 SQL 后端属 v0.4。
+	// Backend 目前只支持 embedded，外部 SQL 后端属 v0.4。
+	//
+	// 它**不再出现在示例配置里**（CLU-195）：只有一种实现的"后端选择"不该提前
+	// 暴露成旋钮——读者会以为有得选。字段留着是为了兼容已经写了
+	// `backend: embedded` 的配置，非法取值仍然拒绝启动。
 	Backend string `yaml:"backend"`
 }
 
 // ViewConfig 是物化视图参数。
 type ViewConfig struct {
-	// ResyncInterval 是周期性全量校验的间隔（PRD CLU-017）。
-	ResyncInterval Duration `yaml:"resync_interval"`
+	// ResyncInterval 曾是周期性全量校验的间隔（CLU-017），而那条需求属 v0.4
+	// ——**现在没有任何代码读它**，所以配上它一律拒绝启动（CLU-195）。
+	//
+	// omitempty：零值时不出现在 `config print` 里。
+	//
+	// 字段保留只为给出一条说得清的错误：删掉字段的话，KnownFields 会报
+	// 「field resync_interval not found」，而那句话不告诉任何人「吊销的即时性
+	// 现在靠的是推送，而不是你配的这个周期」。
+	ResyncInterval Duration `yaml:"resync_interval,omitempty"`
 }
 
 // ListenersConfig 是各监听端点。
@@ -492,7 +505,8 @@ func Default() Config {
 			MaxViewStaleness: 0,
 		},
 		Meta: MetaConfig{Backend: "embedded"},
-		View: ViewConfig{ResyncInterval: Duration(30 * time.Second)},
+		// View 刻意没有默认值：周期性校验还没实现，给它一个 30s 的默认
+		// 等于在 `config print` 里告诉读者"每 30 秒会校验一次"（CLU-195）。
 		Listeners: ListenersConfig{
 			MQTTTLS: TLSListener{
 				Enabled:           true,

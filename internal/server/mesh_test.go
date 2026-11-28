@@ -1,7 +1,6 @@
 package server
 
 import (
-	"context"
 	"encoding/json"
 	"errors"
 	"testing"
@@ -19,26 +18,25 @@ import (
 消息静默消失，而没有任何报错。
 */
 
-// TestLateMeshCarriesCallbackAcrossBind 绑定之前注册的接收回调要被转交。
+// TestLateMeshBeforeBind 绑定之前注册的接收回调要被转交，而且这段时间里
+// 包装本身必须是"可用的"——Self 与 Close 不依赖绑定。
 //
 // broker 在装配期（New）就注册回调，而真正的 mesh 要等复制组起来才有
 // （复制组必须在注册表之后才能起，因为装快照要重建热视图）。丢掉这个
 // 回调的后果是跨节点来的帧永远没人投，而现象与"策略漏了 iot:Receive"
 // 一模一样——排查方向却完全不同。
-func TestLateMeshIsNoopBeforeBind(t *testing.T) {
+//
+// **这条用例原先还断言「转发与查询是空操作但不报错」，那个前提是错的**
+// （CLU-196）。它的理由写着「那段时间里 Route 算出的远端集合恒为空，转发
+// 分支根本不会进入」——如果这句成立，返回什么都无所谓；而如果它哪天不成立，
+// 空操作恰好把唯一的线索吃掉：帧被丢弃并报成功。错误前提掩盖真窗口，这个
+// 仓库刚在 MQTT-135 上吃过一次。转发与查询现在的判据在
+// TestLateBindPointsFailLoudly，按哨兵错误断言。
+func TestLateMeshBeforeBind(t *testing.T) {
 	m := &lateMesh{self: "n1"}
 	m.OnReceive(func(cluster.NodeID, []cluster.Frame) {
 		t.Error("绑定之前不该有帧到达")
 	})
-
-	// 绑定之前：转发与查询都是空操作，但不得报错——那段时间里
-	// Route 算出的远端集合恒为空，转发分支根本不会进入。
-	if err := m.Forward(context.Background(), []cluster.NodeID{"n2"}, []cluster.Frame{{}}); err != nil {
-		t.Errorf("绑定前转发报错: %v", err)
-	}
-	if res, err := m.Query(context.Background(), []cluster.NodeID{"n2"}, cluster.AdminQuery{}); err != nil || res != nil {
-		t.Errorf("绑定前查询 = %v, %v", res, err)
-	}
 	if m.Self() != "n1" {
 		t.Errorf("Self = %q，broker 用它判断这一跳是不是自己", m.Self())
 	}

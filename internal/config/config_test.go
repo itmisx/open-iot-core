@@ -293,6 +293,11 @@ func TestValidationErrorsNameTheField(t *testing.T) {
 			c.Listeners.MQTTTLS.ClientCAFile = "/ca.pem"
 			c.PKI.PassphraseFile = "/etc/openiotd/ca.pass"
 		}, "pki.passphrase_file"},
+		// 没有接线的旋钮要报出来，不能静默接受（CLU-195）。静默接受的后果是
+		// 运维以为吊销状态每 30 秒被重新校验一遍，而那一层根本不存在。
+		{"还配着没实现的周期校验", func(c *Config) {
+			c.View.ResyncInterval = Duration(30 * time.Second)
+		}, "view.resync_interval"},
 		{"追踪没配地址", func(c *Config) { c.OTel.Enabled = true }, "otel.endpoint"},
 		{"追踪地址不是 URL", func(c *Config) {
 			c.OTel.Enabled = true
@@ -557,11 +562,14 @@ func TestDefaultEnablesConsole(t *testing.T) {
 // 使"加了结构体字段却没在 Default() 里初始化"立刻失败。
 func TestEveryConfigSectionHasNonZeroDefault(t *testing.T) {
 	c := Default()
+	// view 不在此列：它是**已退场**的段（CLU-195）。这条用例保护的是
+	// 「有功能的段不要落到零值而被静默跳过」，而退场的段恰恰相反——它不该有
+	// 默认值，配了就得拒。那一半的判据是上面校验表里的 view.resync_interval
+	// 那一条，两条合起来才覆盖「配置面不许有静默无效的旋钮」。
 	sections := map[string]bool{
 		"node":      c.Node.Mode != "",
 		"cluster":   c.Cluster.ShardCount != 0,
 		"meta":      c.Meta.Backend != "",
-		"view":      c.View.ResyncInterval != 0,
 		"listeners": c.Listeners.MQTTTLS.Addr != "",
 		"pki":       c.PKI.DefaultValidity != 0,
 		"iot":       c.IoT.Partition != "",

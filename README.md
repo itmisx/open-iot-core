@@ -316,8 +316,8 @@ RESULTS=docs/baseline/throughput make bench-e2e
 ```
 openiotd init          初始化数据目录、生成 CA 与服务端证书（--if-needed 可反复执行）
 openiotd serve         启动节点
-openiotd cert issue    签发设备证书并登记
-openiotd cert revoke   吊销设备证书
+openiotd cert issue    签发设备证书并登记（节点在运行时经管理面，立即生效）
+openiotd cert revoke   吊销设备证书（须节点在运行；--offline 只用于首次启动前）
 openiotd config print  打印四层叠加后的生效配置
 openiotd config env    列出可用的环境变量
 openiotd admin token   打印管理面令牌（--rotate 生成新的并替换）

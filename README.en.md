@@ -340,8 +340,8 @@ Every ladder rung, the raw JSONL and the measurement protocol are in
 ```
 openiotd init          Initialize the data directory, generate the CA and server certificate (--if-needed is repeatable)
 openiotd serve         Start the node
-openiotd cert issue    Issue and register a device certificate
-openiotd cert revoke   Revoke a device certificate
+openiotd cert issue    Issue and register a device certificate (via the admin API while the node runs; effective at once)
+openiotd cert revoke   Revoke a device certificate (requires a running node; --offline is for pre-first-boot only)
 openiotd config print  Print the effective configuration after all four layers
 openiotd config env    List the available environment variables
 openiotd admin token   Print the admin token (--rotate generates and installs a new one)

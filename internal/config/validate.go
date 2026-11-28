@@ -297,6 +297,19 @@ func (c *Config) validateMeta() error {
 			fmt.Sprintf("取值 %q 暂不支持", c.Meta.Backend),
 			"当前只支持 embedded；外部 SQL 后端属 v0.4")
 	}
+	// 没有接线的旋钮不得静默接受（CLU-195）。
+	//
+	// `view.resync_interval` 有过默认值、有解析测试，而**全仓库没有一行代码
+	// 读它**：周期性全量校验是 CLU-017，属 v0.4。静默接受的后果不是少一个
+	// 功能，而是运维以为"吊销状态每 30 秒会被重新校验一遍"——而吊销的即时性
+	// 眼下完全靠推送（PKI-030）。这与 QTA-109 是同一个形状：配额的
+	// Overrides 从装配处一路没传过，于是配了等于没配，而且不报错。
+	if c.View.ResyncInterval != 0 {
+		return fieldErr("view.resync_interval",
+			"周期性全量校验还没有实现（CLU-017，属 v0.4）",
+			"删掉这个键；吊销的即时性现在靠控制面推送（PKI-030），"+
+				"没有周期性校验这一层")
+	}
 	return nil
 }
 

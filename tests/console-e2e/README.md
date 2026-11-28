@@ -47,8 +47,10 @@ Go 侧的 `TestConsoleCriticalFlows`（TST-126）走的是控制台调用的那�
    文案——18 条里挂了 12 条，而产品完全正常。脚本现在固定 `zh-CN`，
    英文那一半用侧栏的切换按钮验。
 
-2. **预置策略要落成文件再签证书。** `cert issue` 是离线命令，读 data dir
-   下的 `policies/*.json`；只经 Admin API 写进 KV 的话，签发会说策略不存在。
+2. **预置策略要落成文件再签证书。** 这里的 `cert issue` 跑在 serve 之前，
+   节点还没起，所以它走离线路径（PKI-114），读 data dir 下的
+   `policies/*.json`；只经 Admin API 写进 KV 的话，签发会说策略不存在。
+   节点起着时同一条命令改走管理面，那时策略在 KV 里反而是对的。
 
 另外：策略里的资源类型不接受通配（`arn:aws:iot:*:*:*/devices/...` 会被
 判成拒绝），这是 AUTH-023 的保证，不是缺陷。要放行发布就写

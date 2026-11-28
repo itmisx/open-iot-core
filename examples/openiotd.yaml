@@ -48,10 +48,6 @@ cluster:
     # 它不是上面的 shard_count——那个是路由用的虚拟分区数（默认 64），
     # 这个是真实的 raft 日志条数。
     session_shards: 0
-meta:
-  backend: embedded
-view:
-  resync_interval: 30s
 listeners:
   mqtt_tls:
     enabled: true

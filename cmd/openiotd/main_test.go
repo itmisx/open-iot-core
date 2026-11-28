@@ -178,7 +178,12 @@ func TestFirstRunSequence(t *testing.T) {
 		t.Error("已初始化的目录再 init 应失败")
 	}
 
-	// 4. cert revoke
+	// 4. cert revoke --offline
+	//
+	// 这里带 --offline 是因为**这个节点还从未启动过**，而那正是离线标记唯一
+	// 有意义的情形（PKI-114）：标记随第一次启动一起导入。不带 --offline 的
+	// 同一条命令会去拨管理面，拨不通就报错而不是悄悄写文件——此前它默认写
+	// 文件，于是对一张已进控制面的证书「吊销成功」却永远不生效。
 	reg := server.NewRegistry(dir)
 	certs, err := reg.LoadCerts()
 	if err != nil || len(certs) != 1 {
@@ -186,10 +191,25 @@ func TestFirstRunSequence(t *testing.T) {
 	}
 	out.Reset()
 	errb.Reset()
-	if code := run([]string{"cert", "revoke", "--data-dir", dir,
+	if code := run([]string{"cert", "revoke", "--data-dir", dir, "--offline",
 		"--fingerprint", certs[0].Fingerprint, "--reason", "测试"},
 		&out, &errb); code != 0 {
 		t.Fatalf("cert revoke 失败: %s", errb.String())
+	}
+	// 提示必须说清它只在「从未启动过」时成立。说成"重启就会生效"比不说更糟：
+	// 按它做完会以为吊销了（PKI-114）。
+	if !strings.Contains(out.String(), "从未启动过") {
+		t.Errorf("离线吊销的提示没有说清生效条件:\n%s", out.String())
+	}
+
+	// 不带 --offline 时节点没起，必须**报错**而不是退回写文件。
+	out.Reset()
+	errb.Reset()
+	if code := run([]string{"cert", "revoke", "--data-dir", dir,
+		"--fingerprint", certs[0].Fingerprint}, &out, &errb); code == 0 {
+		t.Error("节点没在运行时，默认路径的吊销应当失败")
+	} else if !strings.Contains(errb.String(), "--offline") {
+		t.Errorf("失败信息没有指出 --offline 这条路:\n%s", errb.String())
 	}
 	certs, _ = reg.LoadCerts()
 	if certs[0].Status != "REVOKED" {
@@ -284,7 +304,10 @@ func TestCertCommandsWriteAudit(t *testing.T) {
 	}
 
 	errb.Reset()
-	if code := run([]string{"cert", "revoke", "--data-dir", dir,
+	// --offline：审计由 CLI 追加的那条路径（OBS-143）。经管理面那条由服务端
+	// 记入同一份 audit.log，CLI 不再追加——两边都记会留下两条同一动作，而其中
+	// 一条的发起者字段是错的（PKI-114）。
+	if code := run([]string{"cert", "revoke", "--data-dir", dir, "--offline",
 		"--fingerprint", fp, "--reason", "测试吊销"},
 		io.Discard, &errb); code != 0 {
 		t.Fatalf("吊销失败: %s", errb.String())
