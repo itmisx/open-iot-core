@@ -433,7 +433,8 @@ this is a deviation between implementation and baseline, not a deliberate trade-
 make gate      # Merge gate; must be entirely green
 make test      # Fast regression
 make console   # Required after changing web/console/src/ or docs/tutorial/
-make sim       # Deep random-seed sweep of the deterministic simulation
+make sim       # Simulation sweep (run after changing the broker; not in CI)
+make fuzz-long # Long fuzz (run after changing mqtt/authz/shadow; not in CI)
 make bench-e2e # End-to-end benchmarks (real processes; single node and cluster)
 make help      # All targets
 ```

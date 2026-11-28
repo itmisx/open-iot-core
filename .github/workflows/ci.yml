@@ -1,12 +1,13 @@
 name: ci
 
+# 没有 schedule（TST-242）：这里只剩「挡合并」的检查，没有定时任务了。
+# 两样「搜」而不是「查」的东西各自留一条手动命令——`make fuzz-long`（改动
+# internal/mqtt、internal/authz、internal/shadow 之后）与 `make sim`（改动 broker
+# 之后）——由改动者在本机跑，理由见这两个目标的注释与 TST-239、TST-242。
 on:
   push:
     branches: [main]
   pull_request:
-  schedule:
-    # 02:00 CST。推到 main 也会跑；没有这条 cron，仓库闲着时夜间任务不会启动。
-    - cron: '0 18 * * *'
 
 permissions:
   contents: read
@@ -47,21 +48,22 @@ jobs:
       - name: 依赖漏洞扫描
         run: make vuln
 
-  # 夜间随机种子的确定性模拟（TST-034）。
+  # 这里曾经有一个 simulation-nightly（定时 + 推 main 各跑一次模拟深扫）。
+  # 它于 2026-11-28 移出 CI，改为本机手动 `make sim`（TST-242）。
   #
-  # 门禁跑固定种子集，这里跑随机的：失败时日志里有可直接重放的命令，
-  # 把那个种子加进 defaultSimSeeds 就变成一条永久回归。
-  simulation-nightly:
-    if: github.event_name == 'schedule' || (github.event_name == 'push' && github.ref == 'refs/heads/main')
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-go@v5
-        with:
-          go-version: '1.24'
-          cache: true
-      - name: 随机种子模拟
-        run: make sim SIM_SEEDS=200 SIM_OPS=5000
+  # 砍它的理由不是「没用」——它抓到的 MQTT-136 是一个真的协议违反，而门禁的
+  # 固定种子集与开发机都碰不到。砍它的理由是**它的红不指向刚推的那个提交**：
+  # 模拟的失败取决于协程调度，同一批种子换台机器结论就不同，所以那个红叉只能
+  # 说「这台 runner 上压中了某个窗口」，不能说「这次改动坏了」。MQTT-136 那次
+  # 恰好是现成的例子：红在一个与它毫无关系的提交上。
+  #
+  # 而「红了也不一定是你的事」在这个仓库是有代价的：门禁连红六天被当成
+  # 「CI 机器慢」放过去，后来才发现是真缺陷（TST-234、TST-238）。为了一个
+  # 概率性的搜索去磨损「红就是坏了」这条默认，不值得。
+  #
+  # 代价写明：**开发机压不中这一类**（MQTT-136 那 6 个种子在本机 200 个全绿，
+  # 开 -race、限 4 核也全绿）。所以深搜的实际有效性取决于有人在**不同的机器**
+  # 上跑它；只在同一台机器上跑，这类时序窗口大概率继续看不见。
 
   # 长时 fuzz 不在 CI 里（TST-239，2026-11-28 取代 TST-128）。
   #

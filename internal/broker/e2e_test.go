@@ -3,6 +3,7 @@ package broker
 import (
 	"context"
 	"fmt"
+	"sync"
 	"testing"
 	"time"
 
@@ -1844,5 +1845,86 @@ func TestPublishDuringTeardownIsNotLost(t *testing.T) {
 		}
 		_ = again.nc.Close()
 		r.waitClientGone(cid)
+	}
+}
+
+// TestConnackPrecedesDelivery 钉住 CONNACK 必须是服务端发出的第一个报文
+// （MQTT-136、MQTT-3.2.0-1）。
+//
+// 窗口在 handleConnect 里：register 把 clientId 索引指向新连接之后，还要
+// 落盘会话、驱逐被抢占的旧连接、通告所有权，CONNACK 才入队。而持久会话
+// 离线期间订阅**刻意留在路由表里**（离线入队靠的就是它），于是这期间发
+// 一条消息，路由查到的是这条尚未握手完成的新连接，PUBLISH 就排在 CONNACK
+// 前面写出——出站队列是 FIFO。真实客户端按协议错误断连。
+//
+// 用例靠会话存储的 onSave 钩子停在那一步，把一个很窄的时序窗口变成确定的。
+// 没有钩子的话它是概率性的：随机种子深扫 200 个种子里 6 个报
+// 「connect 收到 PUBLISH，期望 CONNACK」，而本机跑同一批种子全绿。
+//
+// 两条断言都要：第一个报文是 CONNACK（协议要求），以及窗口里那条消息**不
+// 丢**（它按离线处置，由 CONNACK 之后的 flushQueued 补发）。只断言第一条
+// 的话，把窗口里的消息直接丢掉也能过。
+func TestConnackPrecedesDelivery(t *testing.T) {
+	r := newPolicyRig(t, policyFull, nil)
+	const cid = "connack-first"
+	const name = "cf/x"
+
+	persistentConnect := func() *packet.Connect {
+		cp := &packet.Connect{Version: packet.V5, ClientID: []byte(cid)}
+		cp.Props.SessionExpiry = 3600
+		cp.Props.Set(packet.PropSessionExpiry)
+		return cp
+	}
+
+	// 先留下一个带订阅的离线持久会话。
+	r.clk.advance(time.Minute)
+	c := r.dial(ConnInfo{})
+	c.send(persistentConnect())
+	c.expect(packet.CONNACK)
+	if rc := c.subscribe(name, packet.QoS1); rc.IsError() {
+		t.Fatalf("订阅失败: %s", rc)
+	}
+	c.send(&packet.Disconnect{Code: reason.NormalDisconnection})
+	c.expectClosed(testPatience)
+	r.waitClientGone(cid)
+
+	pub := r.dial(ConnInfo{})
+	pub.connect("cf-publisher", true)
+
+	// 钩子只拦**本次重连**那一次 Save：此后的断开也会 Save，再停一次就死锁。
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	var once sync.Once
+	r.sessFault.armSaveHook(func(clientID string) {
+		if clientID != cid {
+			return
+		}
+		armed := false
+		once.Do(func() { armed = true })
+		if !armed {
+			return
+		}
+		close(entered)
+		<-release
+	})
+	t.Cleanup(func() { r.sessFault.armSaveHook(nil) })
+
+	r.clk.advance(time.Minute)
+	c2 := r.dial(ConnInfo{})
+	c2.send(persistentConnect()) // 不读 CONNACK：此刻服务端还没发
+	<-entered                    // 服务端停在 register 之后、CONNACK 之前
+
+	// PUBACK 在路由之后才发（见 handlePublish），所以它回来就意味着这条
+	// 消息已经按某种方式处置完了——不需要再等。
+	if rc := pub.publish(name, "in-window", packet.QoS1, false); rc.IsError() {
+		t.Fatalf("窗口内发布失败: %s", rc)
+	}
+	close(release)
+
+	if p := c2.expect(packet.CONNACK); p.Type() != packet.CONNACK {
+		t.Fatalf("第一个报文是 %s", p.Type())
+	}
+	if got := string(c2.expectPublish().Payload); got != "in-window" {
+		t.Fatalf("补发的载荷是 %q", got)
 	}
 }

@@ -287,8 +287,25 @@ func (c *conn) handleConnect(ctx context.Context, cp *packet.Connect) error {
 				return c.b.opt.Sessions.Replace(ctx, st)
 			})
 		} else {
+			// 这次 Save **不碰队列**（约定：Queued 为 nil，MQTT-136）。
+			//
+			// st.Queued 是 restoreSession 里 Load 回来的那一份快照，而
+			// Save 对非 nil 的约定是「先清空再写回」。于是 Load 与这里
+			// 之间盘上新追加的记录会被静默抹掉——而那个窗口里设备还算
+			// 离线（CONNACK 没发出，deliverTo 按离线处置），发给它的
+			// QoS 1 正是走 AppendQueued 落在盘上的。与 MQTT-135 在断开
+			// 那一侧修的是同一个形状：约定写对了，调用方没照着做。
+			//
+			// 快照里那些记录不必补回去：它们本来就还在盘上（Load 不摘
+			// 记录），而 flushQueued 以盘上那份为权威、把内存这份丢掉。
+			//
+			// 用副本而不是改 st 本身：st 已经交给 c.rt（上面的
+			// NewRuntime），管理面的 QueuedSnapshot 在它自己的锁里读
+			// 这个字段，在锁外改它是一条数据竞态。
+			toSave := *st
+			toSave.Queued = nil
 			werr = c.timedSessionWrite(func() error {
-				return c.b.opt.Sessions.Save(ctx, st)
+				return c.b.opt.Sessions.Save(ctx, &toSave)
 			})
 		}
 		// 写不进去必须拒绝；围栏判的「陈旧」在 epoch 全局有序时
@@ -358,6 +375,9 @@ func (c *conn) handleConnect(ctx context.Context, cp *packet.Connect) error {
 	if err := c.send(ack); err != nil {
 		return err
 	}
+	// 入队之后这条连接才算在线（MQTT-136）。出站队列是 FIFO，所以
+	// "已入队"就足以保证 CONNACK 排在后续投递的前面，不必等它写出。
+	c.acked.Store(true)
 	c.emitConn(events.ConnAccepted, reason.Success, "")
 
 	// 持久会话恢复后重放其订阅到路由表，重投未确认的出站消息，再下发离线队列。

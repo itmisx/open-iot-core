@@ -400,7 +400,8 @@ k8s 的 etcd 静态加密）。
 make gate      # 合并门禁，必须全绿
 make test      # 快速回归
 make console   # 修改 web/console/src/ 或 docs/tutorial/ 后必须执行
-make sim       # 确定性模拟测试的随机种子深扫
+make sim       # 模拟深扫（改 broker 后手动跑，不在 CI）
+make fuzz-long # 长时 fuzz（改 mqtt/authz/shadow 后手动跑，不在 CI）
 make bench-e2e # 端到端基准（起真进程，单节点与集群各一组）
 make help      # 全部目标
 ```

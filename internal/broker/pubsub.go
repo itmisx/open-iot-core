@@ -558,6 +558,26 @@ func (b *Broker) deliverTo(ref router.SubRef, msg *router.Message) bool {
 	if target != nil && target.closedRC.Load() != 0 {
 		target = nil
 	}
+	// CONNACK 还没入队的连接同样**不算在线**（MQTT-136）。
+	//
+	// register 把 clientId 索引指向新连接，而 CONNACK 要等它后面那一段
+	// 跑完才入队：持久会话落盘（集群下是一次复制往返）、驱逐被抢占的旧
+	// 连接、通告所有权。这期间路由表里上一代留下的订阅还在（持久会话
+	// 离线时订阅刻意留着，离线入队靠的就是它），于是查到的是这条尚未
+	// 握手完成的新连接，消息排在 CONNACK **前面**写出——出站队列是 FIFO，
+	// 客户端收到的第一个报文是 PUBLISH。而 CONNACK 必须是第一个
+	// （MQTT-3.2.0-1），真实客户端按协议错误断连。
+	//
+	// 当成离线处置即可，不会丢：持久会话这一条进离线队列，而 CONNACK
+	// 之后的 flushQueued 从**存储**取走那一份（它的注释里写的"登记完成
+	// 之前那个窗口"正是这里）。非持久会话丢弃，与它离线时的处置一致。
+	//
+	// 判据是 TestConnackPrecedesDelivery。这个窗口不是本次新开的，深扫
+	// 200 个种子里 6 个报"connect 收到 PUBLISH，期望 CONNACK"就是它
+	// ——本机跑同一批种子全绿，它只在 CI 那台机器上压中。
+	if target != nil && !target.acked.Load() {
+		target = nil
+	}
 	if target == nil {
 		// 控制台测试客户端没有连接对象。先问它，再谈离线队列：
 		// 它在线，只是不占一条设备连接。

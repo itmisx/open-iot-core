@@ -144,10 +144,14 @@ fuzz-short:
 	@$(GO) test $(SHADOW_PKG) -run=XXX -fuzz=FuzzParseRequestNeverPanics -fuzztime=5s
 	@echo "fuzz-short: 通过"
 
-# fuzz-long 不在任何流水线里（TST-239）：它是 11 个目标 × FUZZTIME 串行，
-# FUZZTIME=5m 约 55 分钟。改动 internal/mqtt、internal/authz、internal/shadow
-# 之后手动跑一次；抓到的输入手工入库到对应包的 testdata/fuzz/，入库之后它就
-# 进了 fuzz-short 的重放集。
+# fuzz-long 不在任何流水线里（TST-239、TST-242）：它是 11 个目标 × FUZZTIME
+# 串行，默认 30s 约 5 分半，FUZZTIME=5m 约 55 分钟。**改动 internal/mqtt、
+# internal/authz、internal/shadow 之后手动跑一次**；抓到的输入手工入库到对应包的
+# testdata/fuzz/，入库之后它就进了 fuzz-short 的重放集。
+#
+# 它与 sim 刻意**不合成一条命令**（TST-242）：两者的触发条件不同——这条是改
+# 解析那几个包之后跑，sim 是改 broker 之后跑——合起来就得起一个盖不住两样的
+# 名字，而那个名字会把「什么时候该跑哪个」一起遮掉。
 .PHONY: fuzz-long
 fuzz-long:
 	@$(GO) test $(PACKET_PKG) -run=XXX -fuzz=FuzzDecode -fuzztime=$(FUZZTIME)
@@ -165,8 +169,18 @@ fuzz-long:
 # TST-003、TST-017、TST-030 至 TST-034：确定性模拟
 #
 # 门禁跑的是固定种子集（见 simulation_test.go 的 defaultSimSeeds），
-# 已包含在 test / test-race 里。这个目标是夜间用的随机种子扫描：
+# 已包含在 test / test-race 里。这个目标是深扫：200 个种子 × 5000 步，
 # 失败时日志里会打印可直接重放的命令。
+#
+# 「随机」只对操作序列成立，而且只在一次运行**之内**：种子取自固定基数
+# （`0x5EED0000 + i*7919`），所以每次跑的是同一批场景。重复跑它仍然买得到
+# 东西，因为不确定的是协程调度——MQTT-136 那一次就是同一批种子在一台机器上
+# 全绿、在另一台上 6 个红。
+#
+# 它同样不在 CI、不挂定时任务（TST-242）：失败取决于协程调度，不指向刚推的那个
+# 提交，顶着构建状态的红会被当成抖动。**改动 broker 之后手动跑一次**。
+#
+# 与 fuzz-long 刻意不合成一条命令，理由见那个目标的注释。
 .PHONY: sim
 sim:
 	@$(GO) test ./internal/broker/ -run TestSimulation -count=1 \
@@ -292,7 +306,8 @@ console-check:
 .PHONY: help
 help:
 	@echo "常用目标："
-	@echo "  make sim           确定性模拟的随机种子扫描（夜间用，门禁跑固定种子）"
+	@echo "  make sim           模拟深扫，约 3 分钟（改 broker 后手动跑；门禁跑固定种子集）"
+	@echo "  make fuzz-long     长时 fuzz，约 5 分半（改 mqtt/authz/shadow 后手动跑）"
 	@echo "  make demo          一键启动演示环境（建 CA、签证书、预置数据、起服务）"
 	@echo "  make demo-clean    删除演示数据目录 .demo/"
 	@echo "  make clean         清理可再生产物（覆盖率、二进制、前端中间产物）"

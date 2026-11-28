@@ -55,6 +55,18 @@ type conn struct {
 
 	// queued 是写出池的入队标记，保证同一连接不被重复入队。
 	queued atomic.Bool
+	// acked 表示 CONNACK 已经入队。
+	//
+	// 在它为真之前这条连接**不算在线**（见 deliverTo 的 MQTT-136）：
+	// register 把 clientId 索引指向本连接的时刻比 CONNACK 入队早整整一段
+	// ——中间还夹着会话落盘，集群下那是一次复制往返。这期间投给它的消息
+	// 会排在 CONNACK 前面写出，而 CONNACK 必须是服务端发出的第一个报文
+	// （MQTT-3.2.0-1）。
+	//
+	// 位置挨着 queued 是为了用掉 wnext 之前那几个对齐字节：conn 结构体
+	// 正好卡在 480 B 的 size class 上限（TestConnStructBudget），放在尾部
+	// 会让它涨到 488 B，于是每条连接多占一个档。
+	acked atomic.Bool
 	// wnext 是写出池就绪队列的后继指针。
 	//
 	// 它放在连接上而不是队列里另分节点，是为了让入队零分配：唤醒发生在

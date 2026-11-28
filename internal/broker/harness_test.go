@@ -323,11 +323,23 @@ type faultySessions struct {
 	failRead atomic.Bool
 	fail     atomic.Bool
 	stale    atomic.Bool
+	// onSave 在 Save 真正落盘之前回调，用来把一个本来很窄的时序窗口
+	// 撑开成确定的（TestConnackPrecedesDelivery 用它停在 CONNECT 的
+	// 会话落盘里）。默认 nil，不影响其他用例。
+	onSave atomic.Pointer[func(clientID string)]
 }
 
 // errSessionWriteFailed 模拟复制层写不进去。
 var errSessionWriteFailed = errors.New("test: 会话写入失败（注入）")
 var errSessionReadFailed = errors.New("test: 会话读取失败（注入）")
+
+func (f *faultySessions) armSaveHook(fn func(clientID string)) {
+	if fn == nil {
+		f.onSave.Store(nil)
+		return
+	}
+	f.onSave.Store(&fn)
+}
 
 func (f *faultySessions) armWriteFailure(on bool) { f.fail.Store(on) }
 func (f *faultySessions) armReadFailure(on bool)  { f.failRead.Store(on) }
@@ -341,6 +353,9 @@ func (f *faultySessions) Load(ctx context.Context, clientID string) (*session.St
 }
 
 func (f *faultySessions) Save(ctx context.Context, st *session.State) error {
+	if fn := f.onSave.Load(); fn != nil {
+		(*fn)(st.ClientID)
+	}
 	if f.fail.Load() {
 		return errSessionWriteFailed
 	}
