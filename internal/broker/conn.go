@@ -103,6 +103,19 @@ type connRetryState struct {
 	// Protected by deliveryMu: do not overwrite a newer durable claim after
 	// failing to materialize it within the node memory budget.
 	preserveCheckpoint bool
+	// checkpoints 是本连接已成功落盘的检查点次数，**只在 deliveryMu 下
+	// 读写**（saveCheckpointLocked 的全部调用方都持着它）。
+	//
+	// 它只回答一个问题：确认路径移除一条在途记录之后，级联里是不是已经
+	// 有一次写入覆盖过这次移除。能这么判是因为会话写入是**整份状态**——
+	// 一次 Save 落的是 CloneState 那一刻的全部在途记录，所以移除之后发生
+	// 的任何一次成功检查点都已经包含它，确认再写一次是纯冗余
+	// （MQTT-162）。
+	//
+	// 判据只认**本协程**在持锁期间的增量：并发的发布协程也可能在写，而它
+	// 的快照可能取在移除**之前**，拿它当"已覆盖"就会漏掉这次移除。所以
+	// 读写一律在同一次 deliveryMu 持有期内完成——持着锁时别人不可能检查点。
+	checkpoints uint64
 	// flowMu 只保护 sent。它与下面的 mu 互不嵌套：undoInflight 之类
 	// 先后各取一次，没有谁在持有一把时去取另一把。
 	flowMu sync.Mutex

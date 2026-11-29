@@ -50,7 +50,15 @@ type Bus struct {
 
 	seq     atomic.Uint64
 	dropped atomic.Uint64
-	emitted [numKinds]atomic.Uint64
+	// droppedKind 按事件类型分开计数（OBS-161）。
+	//
+	// 一个总数答不了唯一要紧的那个问题：**丢的是审计吗**。审计事件豁免采样
+	// （mustKeep），但分发仍然是非阻塞的——订阅者通道满就丢，而审计那个订阅者
+	// 每行都 fsync，也就是全系统最慢的消费者。此前丢弃只记一个全局计数，于是
+	// 「少了几行审计」与「控制台的 SSE 订阅者跟不上」在指标上完全一样，而后者
+	// 是常态。
+	droppedKind [numKinds]atomic.Uint64
+	emitted     [numKinds]atomic.Uint64
 
 	// sampling 是每类事件的采样分母：n 表示每 n 条取 1 条。
 	// 0 与 1 都表示全量。
@@ -171,6 +179,7 @@ func (b *Bus) Emit(e *Event) {
 		case s.ch <- *e:
 		default:
 			b.dropped.Add(1)
+			b.droppedKind[e.Kind].Add(1)
 		}
 	}
 	b.mu.RUnlock()
@@ -284,6 +293,11 @@ type Stats struct {
 	Emitted [numKinds]uint64
 	// Dropped 是因订阅者通道满而丢弃的投递次数。
 	Dropped uint64
+	// DroppedByKind 把上面那个数按事件类型拆开（OBS-161）。
+	//
+	// 要拆开是因为只有一类丢弃是真问题：审计。其余几类丢的是观测数据，
+	// 而审计丢的是「这次写操作发生过」这件事本身。
+	DroppedByKind [numKinds]uint64
 	// Subscribers 是当前订阅者数。
 	Subscribers int
 	// Seq 是已分配的最大序号。
@@ -295,6 +309,7 @@ func (b *Bus) Stats() Stats {
 	st := Stats{Dropped: b.dropped.Load(), Seq: b.seq.Load()}
 	for k := Kind(0); k < numKinds; k++ {
 		st.Emitted[k] = b.emitted[k].Load()
+		st.DroppedByKind[k] = b.droppedKind[k].Load()
 	}
 	b.mu.RLock()
 	st.Subscribers = len(b.subs)

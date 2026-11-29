@@ -58,6 +58,14 @@ CONNECT_ROUND_GAP=${CONNECT_ROUND_GAP:-35}
 HOLD=${HOLD:-10s}
 PAIRS=${PAIRS:-100}
 PAIR_RATE=${PAIR_RATE:-1000}
+# 持久订阅者那一档的每发布者速率与阶梯（TST-256）。
+#
+# 比 QoS 0 那档低一个量级是**机制决定的**，不是手软：持久订阅者每条出站
+# QoS 1 要两次会话存储写入（发出前的检查点、收到 PUBACK 之后），所以这一栏
+# 的天花板是会话存储的写入速率。拿 PAIR_RATE 去压它只会得到一个全是丢弃的
+# 过载级，而过载级量的是"订阅者被断开得多快"，不是吞吐（TST-221）。
+PERSIST_RATE=${PERSIST_RATE:-60}
+PERSIST_LADDER=${PERSIST_LADDER-80,100,140,200}
 PAIR_RATE_OVER=${PAIR_RATE_OVER:-3000}
 # 集群的连接数与跨节点速率单列。
 #
@@ -346,6 +354,12 @@ EXT
 		"${BIN}" init --data-dir "${data}" --node-id "${id}" --log-level error >/dev/null
 		local mode=join seeds="  seeds: [\"127.0.0.1:$((BASE_PORT + 12))\"]"
 		if [ "$i" = 0 ]; then mode=bootstrap; seeds=""; fi
+		# REPL_RTT 留空时不写这一行，于是用编译期默认（100ms），既有结果
+		# 不受影响。它是 A/B 用的旋钮：RTT 是共识层的调度粒度，而心跳与
+		# 选举的墙钟时长由 ticksFor 保持不变（见 cluster.raftTicks）。
+		local rttline=""
+		[ -n "${REPL_RTT:-}" ] && rttline="    rtt: ${REPL_RTT}
+"
 		cat > "${WORK}/${id}.yaml" <<YAML
 node:
   id: ${id}
@@ -361,7 +375,7 @@ cluster:
     key_file: ${pki}/${id}.key
     ca_file: ${pki}/ca.pem
     pump_interval: 100ms
-    peers:${peers}
+${rttline}    peers:${peers}
     replicas:${replicas}
 listeners:
   mqtt_tls:
@@ -419,6 +433,9 @@ YAML
 # 判据在结果里，不在这里：阶梯本身不断言，读的人看 publishPerSec 与
 # deliverPerSec 何时分叉。脚本不替读者判定「上限是哪一级」，因为那取决于
 # 他要的是零丢弃还是容忍百分之几。
+# QoS 由调用方给（`-qos` 在 "$@" 里）：持久会话那一档量的是 QoS 1，而「沿
+# 速率阶梯找零丢弃上限」这件事与 QoS 无关。写死 -qos 0 的话，持久那一档就得
+# 另抄一份一样的循环。
 run_ladder() { # $1=标签前缀 $2=阶梯（逗号分隔的每发布者速率） 其余=压测器参数
 	local tag=$1 ladder=$2
 	shift 2
@@ -427,7 +444,35 @@ run_ladder() { # $1=标签前缀 $2=阶梯（逗号分隔的每发布者速率�
 	for r in ${ladder//,/ }; do
 		total=$((PAIRS * r))
 		say "${tag} 阶梯：${PAIRS} 对 × ${r} 条/秒（offered ${total} 条/秒）"
-		"${BENCH}" -scenario pairs -pairs "${PAIRS}" -qos 0 -rate "${r}" -setup=false \
+		"${BENCH}" -scenario pairs -pairs "${PAIRS}" -rate "${r}" -setup=false \
+			-label "${tag}-ladder-${total}" "$@" >/dev/null ||
+			die "${tag} 阶梯 ${r} 条/秒失败"
+	done
+}
+
+# run_persistent_ladder 是持久订阅者那一档的阶梯（TST-256）。
+#
+# 它**不能复用 run_ladder**，原因是持久会话的状态跨级留存：
+#
+#   - run_ladder 一律带 `-setup=false`，各级共用同一批 clientId。而持久会话
+#     在上一级结束后留着订阅与离线队列，于是下一级重连时服务端会在客户端自己
+#     那次 SUBSCRIBE 的 SUBACK **之前**先补发积压的 PUBLISH。那是合规的
+#     （订阅本来就还在），但压测器那个最小客户端按「下一个报文就是 SUBACK」
+#     解析，于是直接报「期待 SUBACK，收到 PUBLISH」——实测就是这么红的。
+#   - 更要紧的是语义：继承上一级积压的那一级量的不是「这一级的速率扛不扛得
+#     住」，而是「上一级欠了多少」。阶梯要的是每级都从同一个起点。
+#
+# 所以每级用自己的前缀并各自预置（PAIRS=100，预置很快）。
+run_persistent_ladder() { # $1=标签前缀 $2=阶梯 其余=压测器参数
+	local tag=$1 ladder=$2
+	shift 2
+	[ -n "${ladder}" ] || return 0
+	local r total
+	for r in ${ladder//,/ }; do
+		total=$((PAIRS * r))
+		say "${tag} 阶梯：${PAIRS} 对 × ${r} 条/秒（offered ${total} 条/秒）"
+		"${BENCH}" -scenario pairs -pairs "${PAIRS}" -rate "${r}" \
+			-prefix "$(printf '%s' "${tag}" | tr -c 'a-z0-9' x)${r}" \
 			-label "${tag}-ladder-${total}" "$@" >/dev/null ||
 			die "${tag} 阶梯 ${r} 条/秒失败"
 	done
@@ -450,7 +495,7 @@ scenarios_single() {
 		-prefix p0s -label "single/pairs-qos0" >/dev/null || die "pairs QoS 0 失败"
 
 	run_ladder "single/pairs-qos0" "${PAIR_LADDER}" \
-		-broker "${addr}" "${common[@]}" -prefix p0s
+		-broker "${addr}" "${common[@]}" -qos 0 -prefix p0s
 
 	say "single：一对一吞吐 QoS 0 过载（${PAIRS} 对 × ${PAIR_RATE_OVER} 条/秒）"
 	info "这一轮是刻意打过头的：它记的是丢弃从哪里开始，不是一个好看的数"
@@ -463,6 +508,27 @@ scenarios_single() {
 	"${BENCH}" -scenario pairs -broker "${addr}" "${common[@]}" \
 		-pairs "${PAIRS}" -qos 1 -inflight 16 -rate "${PAIR_RATE}" \
 		-prefix p1s -label "single/pairs-qos1" >/dev/null || die "pairs QoS 1 失败"
+
+	# 持久订阅者的 QoS 1（TST-256）。
+	#
+	# 上面那一行 pairs-qos1 的订阅者是 **clean session**，于是整条投递路径上
+	# 零会话写入——它量的是内存里的投递，不是本仓库自 2026-11-29 起对持久
+	# 会话承诺的那条「确认边界推进到存储接受」的路径。
+	#
+	# 持久订阅者每条出站 QoS 1 要**两次会话存储写入**：发出之前一次
+	# （trackAndSendLocked 的检查点）、收到 PUBACK 之后一次。所以这一栏的
+	# 天花板是会话存储的写入速率，与 QoS 0 那几栏差一个量级以上——**不登
+	# 这一行的话，读者会拿 QoS 0 那个数去规划一个要可靠投递的部署**。
+	say "single：一对一吞吐 QoS 1 持久订阅者（${PAIRS} 对 × ${PERSIST_RATE} 条/秒，每条两次会话落盘）"
+	"${BENCH}" -scenario pairs -broker "${addr}" "${common[@]}" \
+		-pairs "${PAIRS}" -qos 1 -inflight 16 -rate "${PERSIST_RATE}" \
+		-persistent-session -session-expiry 3600 \
+		-prefix p1sp -label "single/pairs-qos1-persistent" >/dev/null ||
+		die "pairs QoS 1 持久会话失败"
+
+	run_persistent_ladder "single/pairs-qos1-persistent" "${PERSIST_LADDER}" \
+		-broker "${addr}" "${common[@]}" -qos 1 -inflight 16 \
+		-persistent-session -session-expiry 3600
 
 	say "single：扇出 QoS 0（1 个发布者 × ${SUBS} 个订阅者 × ${FANOUT_RATE} 条/秒）"
 	"${BENCH}" -scenario fanout -broker "${addr}" "${common[@]}" \
@@ -500,7 +566,7 @@ scenarios_cluster() {
 		-pairs "${PAIRS}" -qos 0 -rate "${PAIR_RATE}" \
 		-prefix p0l -label "cluster3/pairs-qos0-local" >/dev/null || die "同节点 QoS 0 失败"
 
-	run_ladder "cluster3/pairs-qos0-local" "${LOCAL_LADDER}" \
+	run_ladder "cluster3/pairs-qos0-local" "${LOCAL_LADDER}" -qos 0 \
 		-broker "${all}" "${common[@]}" -prefix p0l
 
 	say "cluster3：跨节点一对一吞吐 QoS 0（${PAIRS} 对 × ${CROSS_RATE} 条/秒）"
@@ -508,7 +574,7 @@ scenarios_cluster() {
 		-pairs "${PAIRS}" -qos 0 -rate "${CROSS_RATE}" \
 		-prefix p0x -label "cluster3/pairs-qos0-cross" >/dev/null || die "跨节点 QoS 0 失败"
 
-	run_ladder "cluster3/pairs-qos0-cross" "${CROSS_LADDER}" \
+	run_ladder "cluster3/pairs-qos0-cross" "${CROSS_LADDER}" -qos 0 \
 		-broker "${all}" -sub-broker "${cross}" "${common[@]}" -prefix p0x
 
 	say "cluster3：跨节点一对一吞吐 QoS 0 过载（${PAIRS} 对 × ${CROSS_RATE_OVER} 条/秒）"
@@ -520,6 +586,21 @@ scenarios_cluster() {
 	"${BENCH}" -scenario pairs -broker "${all}" -sub-broker "${cross}" "${common[@]}" \
 		-pairs "${PAIRS}" -qos 1 -inflight 16 -rate "${CROSS_RATE}" \
 		-prefix p1x -label "cluster3/pairs-qos1-cross" >/dev/null || die "跨节点 QoS 1 失败"
+
+	# 持久订阅者的 QoS 1（TST-256）。集群下每条消息是**两条会话分片的 Raft
+	# 提案**（发出前的检查点、收到 PUBACK 之后），所以这一栏与单节点不可比，
+	# 也与上面任何一条 QoS 0 不可比。同节点发布/订阅，把 mesh 转发排除在外：
+	# 要量的是会话写入这条路，不是转发那条。
+	say "cluster3：同节点一对一吞吐 QoS 1 持久订阅者（${PAIRS} 对 × ${PERSIST_RATE} 条/秒）"
+	"${BENCH}" -scenario pairs -broker "${all}" "${common[@]}" \
+		-pairs "${PAIRS}" -qos 1 -inflight 16 -rate "${PERSIST_RATE}" \
+		-persistent-session -session-expiry 3600 \
+		-prefix p1cp -label "cluster3/pairs-qos1-persistent-local" >/dev/null ||
+		die "集群持久订阅者 QoS 1 失败"
+
+	run_persistent_ladder "cluster3/pairs-qos1-persistent-local" "${PERSIST_LADDER}" \
+		-broker "${all}" "${common[@]}" -qos 1 -inflight 16 \
+		-persistent-session -session-expiry 3600
 
 	say "cluster3：跨节点扇出 QoS 0（1 个发布者 × ${SUBS} 个订阅者 × ${FANOUT_RATE} 条/秒）"
 	info "扇出的转发成本按消息算、不按订阅者算：一条消息转两次，对端各自本地扇出"

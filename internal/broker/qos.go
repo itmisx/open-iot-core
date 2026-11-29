@@ -349,12 +349,26 @@ func (c *conn) undoInflight(id uint16) {
 }
 
 // promoteQueued 在一次确认腾出窗口后发出队列里的下一条。
-func (c *conn) promoteQueued() {
+//
+// 返回值说的是「这一轮里有没有成功落过检查点」。确认路径据它决定要不要
+// 再写一次（MQTT-162）：会话写入是整份状态，所以这里任意一次成功检查点的
+// 快照都已经包含调用方刚做的那次移除。判据只认本协程在持锁期间的增量，
+// 理由见 connRetryState.checkpoints。
+func (c *conn) promoteQueued() bool {
 	c.retryState().deliveryMu.Lock()
 	defer c.retryState().deliveryMu.Unlock()
 	if c.rt == nil {
-		return
+		return false
 	}
+	before := c.retryState().checkpoints
+	c.promoteQueuedLocked()
+	return c.retryState().checkpoints != before
+}
+
+// promoteQueuedLocked 是循环本体，拆出来只为让上面那个计数在唯一一处
+// 收口——循环里有五个 return，逐个改成带返回值极易漏掉一个，而漏掉的
+// 后果是确认路径少写一次（静默少一次持久化）。
+func (c *conn) promoteQueuedLocked() {
 	for {
 		if c.queueDrainBlocked() {
 			return

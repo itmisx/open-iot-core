@@ -226,7 +226,7 @@ func TestAWSKeyAdminAPI(t *testing.T) {
 // 等于把整个控制面交出去。
 func TestAWSKeyAdminOnly(t *testing.T) {
 	r := awsRig(t)
-	tok, err := r.s.access.PutUser("ops", roleOperator)
+	tok, err := r.s.access.PutUser(context.Background(), "ops", roleOperator)
 	if err != nil {
 		t.Fatal(err)
 	}

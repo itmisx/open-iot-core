@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -153,4 +154,85 @@ func waitAudit(t *testing.T, path, needle string) string {
 	}
 	t.Fatalf("审计日志里没有 %q，内容 = %q", needle, last)
 	return ""
+}
+
+// TestAuditLogRotates 钉住审计日志有上限（OBS-161）。
+//
+// 此前它不轮转：只 O_APPEND 加逐行 fsync，一直长到把盘写满——而它和 raft 的
+// WAL、bbolt 的库在同一个卷上，所以终局不是「审计写不下去」而是**复制层写
+// 不下去、节点下线**。事件日志那一侧早就有轮转，审计这边漏了，而「文件在长」
+// 这件事要几个月才看得见。
+//
+// 同时钉住上限真的是上限：最老的那一代要被删掉。只往后加编号的实现也会
+// 「轮转」，但盘照样满，而那种实现看起来是对的。
+func TestAuditLogRotates(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, auditLogName)
+	const maxBytes = 64
+
+	open := func() *os.File {
+		f, err := os.OpenFile(path, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return f
+	}
+	f := open()
+	t.Cleanup(func() { _ = f.Close() })
+
+	// 没超限时不动：返回 nil 句柄，调用方继续用原来那个。
+	if _, err := f.Write([]byte("short\n")); err != nil {
+		t.Fatal(err)
+	}
+	nf, err := rotateAuditLog(f, path, maxBytes)
+	if err != nil || nf != nil {
+		t.Fatalf("未超限却轮转了：nf=%v err=%v", nf, err)
+	}
+
+	// 轮转 auditLogKeep+2 次，每次写够字节。第 i 代的内容里带着代号，
+	// 于是能验「.1 是最新的那一份」而不只是「有 N 个文件」。
+	for gen := 1; gen <= auditLogKeep+2; gen++ {
+		if _, err := f.Write([]byte(strings.Repeat("x", maxBytes) +
+			"\ngen=" + strconv.Itoa(gen) + "\n")); err != nil {
+			t.Fatal(err)
+		}
+		nf, err := rotateAuditLog(f, path, maxBytes)
+		if err != nil {
+			t.Fatalf("第 %d 次轮转失败: %v", gen, err)
+		}
+		if nf == nil {
+			t.Fatalf("第 %d 次应当轮转", gen)
+		}
+		f = nf
+	}
+	t.Cleanup(func() { _ = f.Close() })
+
+	// 上限成立：当前文件加归档一共不超过 keep+1 份。
+	//
+	// 判据是**数文件**，不是「第 keep+1 代不存在」。后者是个进不去的断言：
+	// 代次后移的循环本来就只写到 .keep，所以那个编号永远不会出现，哪怕把
+	// 「删最老一代」整句去掉它也照旧绿（第一版正是这样，反向验证时发现的）。
+	// 数文件则真的能红——换成「往后加新编号」那种实现时它立刻失败，而那种
+	// 实现看起来也在轮转，只是盘照样满。
+	entries, err := filepath.Glob(path + "*")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(entries) > auditLogKeep+1 {
+		t.Fatalf("审计日志共 %d 份，超过上限 %d：%v",
+			len(entries), auditLogKeep+1, entries)
+	}
+	// .1 是最新归档。
+	b, err := os.ReadFile(path + ".1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := "gen=" + strconv.Itoa(auditLogKeep+2); !strings.Contains(string(b), want) {
+		t.Fatalf(".1 不是最新的那一份，期望含 %q", want)
+	}
+	// 当前文件是新开的，空的。
+	st, err := os.Stat(path)
+	if err != nil || st.Size() != 0 {
+		t.Fatalf("轮转后当前文件应为空：%v %v", st, err)
+	}
 }

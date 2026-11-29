@@ -355,6 +355,57 @@ for i in 1 2; do
 done
 pass "在 a 上停用，b、c 在一次复制往返之内也不认"
 
+# ---------- 控制台用户跨节点（TST-253） ----------
+#
+# 这一段与上面那段 access key 是同一条理由的另一半，而它此前**没有**：
+# 用户记录是一份节点本地的 users.json，于是在 a 上建的用户打到 b 是 401
+# ——而管理端口在 k8s 里是由一个 Service 分到三个 Pod 的，表现为「登录时
+# 好时坏」。更要紧的是删号也只在一个节点生效，另两个节点上那个令牌继续
+# 可用，**也就是吊销不生效**（AUTH-093、API-130）。
+#
+# 判据取 `GET /session`：它回的是「服务端认为你是谁」，所以同时证明了
+# 令牌哈希与角色两样都复制过去了。
+say "控制台用户跨节点（AUTH-093）"
+user_token=$(api 0 -X PUT -H 'Content-Type: application/json' \
+	-d '{"role":"operator"}' \
+	"http://127.0.0.1:${ADMIN_PORTS[0]}/api/admin/v1/users/cluster-op" |
+	read_json token) || die "建用户失败"
+[ -n "${user_token}" ] || die "用户令牌没抽到"
+
+for i in "${!NODES[@]}"; do
+	# 跟随者上的生效窗口是一次复制往返，不是零（与 access key 同）。
+	who=""
+	for _ in $(seq 1 50); do
+		who=$(curl -sS -H "Authorization: Bearer ${user_token}" \
+			"http://127.0.0.1:${ADMIN_PORTS[$i]}/api/admin/v1/session" |
+			read_json name) || true
+		[ "${who}" = "cluster-op" ] && break
+		sleep 0.1
+	done
+	[ "${who}" = "cluster-op" ] ||
+		die "在 ${NODES[$i]} 上用这个用户的令牌登录得到 ${who:-401}，期望 cluster-op"
+done
+pass "a 上建的控制台用户在三个节点上都能登录（记录随同一条日志复制）"
+
+# 删号同样要跨节点生效。摘掉这一条就回到了那个缺陷：删掉的用户在另外
+# 两个节点上继续是 operator。
+api 0 -X DELETE \
+	"http://127.0.0.1:${ADMIN_PORTS[0]}/api/admin/v1/users/cluster-op" >/dev/null ||
+	die "删用户失败"
+for i in 1 2; do
+	code=""
+	for _ in $(seq 1 50); do
+		code=$(curl -sS -o /dev/null -w '%{http_code}' \
+			-H "Authorization: Bearer ${user_token}" \
+			"http://127.0.0.1:${ADMIN_PORTS[$i]}/api/admin/v1/session") || true
+		[ "${code}" = 401 ] && break
+		sleep 0.1
+	done
+	[ "${code}" = 401 ] ||
+		die "在 ${NODES[$i]} 上删号 5 秒后仍然 = ${code}，期望 401"
+done
+pass "在 a 上删号，b、c 在一次复制往返之内也不认了"
+
 say "跨节点消息投递（阶段 D）"
 # b 上订阅 telemetry/#，a 上发布一条，b 要收到。
 # 用控制台的 MQTT 测试客户端：它的订阅走 Router.Subscribe，

@@ -48,7 +48,19 @@ spec:
         # 因为目录是 PVC 明确挂进来的，不存在"路径打错"那种情形。
         - name: init
           image: ghcr.io/itmisx/open-iot-core:latest
-          imagePullPolicy: IfNotPresent
+          # Always 而不是 IfNotPresent（CLU-197）。
+          #
+          # 配 `latest` 时 IfNotPresent 的后果是**三个 Pod 可以长期跑不同的
+          # 版本**：各自在不同时刻拉过镜像，之后谁重启都不再去看有没有新的，
+          # 而 kubectl 里三行镜像名一模一样，看不出来。在一般项目里这只是
+          # 不整洁，在这里是数据问题——会话复制命令会增删（见
+          # docs/mqtt-reliability.md 的「升级」），旧版本应用不了新命令，
+          # 而混版本运行不被支持。
+          #
+          # **生产应当把上面那行的 `latest` 换成具体版本**，两个容器一起换：
+          # 那是唯一能让「三个节点跑的是同一个二进制」成为确定事实的办法。
+          # 这里留 latest 是为了让上手的那条命令不依赖某个具体版本号。
+          imagePullPolicy: Always
           command: ["/bin/sh", "-ec"]
           args:
             - |
@@ -93,7 +105,19 @@ spec:
           # 清单与 prepare.sh 的临时容器有效），要换就改清单或用
           # `kubectl set image`。
           image: ghcr.io/itmisx/open-iot-core:latest
-          imagePullPolicy: IfNotPresent
+          # Always 而不是 IfNotPresent（CLU-197）。
+          #
+          # 配 `latest` 时 IfNotPresent 的后果是**三个 Pod 可以长期跑不同的
+          # 版本**：各自在不同时刻拉过镜像，之后谁重启都不再去看有没有新的，
+          # 而 kubectl 里三行镜像名一模一样，看不出来。在一般项目里这只是
+          # 不整洁，在这里是数据问题——会话复制命令会增删（见
+          # docs/mqtt-reliability.md 的「升级」），旧版本应用不了新命令，
+          # 而混版本运行不被支持。
+          #
+          # **生产应当把上面那行的 `latest` 换成具体版本**，两个容器一起换：
+          # 那是唯一能让「三个节点跑的是同一个二进制」成为确定事实的办法。
+          # 这里留 latest 是为了让上手的那条命令不依赖某个具体版本号。
+          imagePullPolicy: Always
           # mode 按 Pod 序号算：0 号发起选举，其余 join。
           #
           # 只有第一次启动时它才有意义（之后以落盘的 raft 状态为准），

@@ -38,9 +38,25 @@ func TestRolesGateWritesAndCapture(t *testing.T) {
 	if err := json.Unmarshal(raw, &op); err != nil || op.Token == "" {
 		t.Fatal(raw)
 	}
-	st, err := os.Stat(filepath.Join(r.dd.Root(), "users.json"))
-	if err != nil || st.Mode().Perm() != 0o600 {
-		t.Fatalf("users.json 权限 = %v %v", st, err)
+	// 用户记录进的是**复制的冷层**，不是节点本地文件（AUTH-093）。
+	//
+	// 这条断言替掉了原先那条「users.json 权限是 0600」：那份文件现在只是
+	// 一次性预置来源，运行期不再写。两件事都要钉住——写进了控制面，以及
+	// 没有在 data dir 里留下第二份真相。此前在 a 上建的用户打到 b 是 401、
+	// 在 a 上删的用户在 b、c 上继续可用，而管理端口是负载均衡分发的。
+	users, uerr := r.s.reg2.ListConsoleUsers()
+	if uerr != nil {
+		t.Fatalf("列出控制台用户: %v", uerr)
+	}
+	got := map[string]string{}
+	for _, u := range users {
+		got[u.Name] = u.Role
+	}
+	if got["ada"] != roleReader || got["bea"] != roleOperator {
+		t.Fatalf("控制台用户未进控制面: %v", got)
+	}
+	if _, serr := os.Stat(filepath.Join(r.dd.Root(), "users.json")); !os.IsNotExist(serr) {
+		t.Fatalf("运行期不应写 users.json: %v", serr)
 	}
 
 	code, _ = r.adminReq(t, "PUT", adminAPIPrefix+"/things/lamp", map[string]any{})

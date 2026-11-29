@@ -24,6 +24,9 @@ PACKET_PKG := ./internal/mqtt/packet/
 TOPIC_PKG  := ./internal/mqtt/topic/
 AUTHZ_PKG  := ./internal/authz/
 SHADOW_PKG := ./internal/shadow
+# BROKER_PKG 只为 fuzz 两档而存在：PROXY v2 的 TLV 解析在这个包里，而它
+# 解的是上游代理送来的字节（TST-254）。
+BROKER_PKG := ./internal/broker/
 BENCH_PKGS := $(PACKET_PKG) $(TOPIC_PKG) $(AUTHZ_PKG) ./internal/router/ ./internal/meta/
 FUZZTIME  ?= 30s
 # demo 的产物目录。与 scripts/demo.sh 的同名变量是同一个旋钮，
@@ -142,12 +145,20 @@ fuzz-short:
 	@$(GO) test $(SHADOW_PKG) -run=XXX -fuzz=FuzzMergeKeepsInvariants -fuzztime=10s
 	@$(GO) test $(SHADOW_PKG) -run=XXX -fuzz=FuzzDecodeNeverPanics -fuzztime=5s
 	@$(GO) test $(SHADOW_PKG) -run=XXX -fuzz=FuzzParseRequestNeverPanics -fuzztime=5s
+	@$(GO) test $(BROKER_PKG) -run=XXX -fuzz=FuzzParseProxyV2TLVs -fuzztime=5s
 	@echo "fuzz-short: 通过"
 
-# fuzz-long 不在任何流水线里（TST-239、TST-242）：它是 11 个目标 × FUZZTIME
-# 串行，默认 30s 约 5 分半，FUZZTIME=5m 约 55 分钟。**改动 internal/mqtt、
-# internal/authz、internal/shadow 之后手动跑一次**；抓到的输入手工入库到对应包的
-# testdata/fuzz/，入库之后它就进了 fuzz-short 的重放集。
+# fuzz-long 不在任何流水线里（TST-239、TST-242）：它是 15 个目标 × FUZZTIME
+# 串行，默认 30s 约 7 分半，FUZZTIME=5m 约 75 分钟。**改动 internal/mqtt、
+# internal/authz、internal/shadow、以及 internal/broker 的 PROXY v2 解析之后
+# 手动跑一次**；抓到的输入手工入库到对应包的 testdata/fuzz/，入库之后它就进了
+# fuzz-short 的重放集。
+#
+# **它必须是 fuzz-short 的超集**（TST-254）。此前它反而少两个目标
+# （FuzzClassify、FuzzGlobMatch、FuzzValidateName 只在短档里），而
+# FuzzParseProxyV2TLVs 两档都
+# 没有——也就是说那个解析器**从来没有被真正搜索过**，只有 `go test` 重放过它的
+# 种子语料。"长档比短档搜得少"这种事没有任何现象，所以由门禁逐个目标比对。
 #
 # 它与 sim 刻意**不合成一条命令**（TST-242）：两者的触发条件不同——这条是改
 # 解析那几个包之后跑，sim 是改 broker 之后跑——合起来就得起一个盖不住两样的
@@ -159,12 +170,16 @@ fuzz-long:
 	@$(GO) test $(PACKET_PKG) -run=XXX -fuzz=FuzzValidateUTF8 -fuzztime=$(FUZZTIME)
 	@$(GO) test $(TOPIC_PKG) -run=XXX -fuzz=FuzzTrieAgreesWithPairwise -fuzztime=$(FUZZTIME)
 	@$(GO) test $(TOPIC_PKG) -run=XXX -fuzz=FuzzValidateFilter -fuzztime=$(FUZZTIME)
+	@$(GO) test $(TOPIC_PKG) -run=XXX -fuzz=FuzzValidateName -fuzztime=$(FUZZTIME)
 	@$(GO) test $(TOPIC_PKG) -run=XXX -fuzz=FuzzMatch -fuzztime=$(FUZZTIME)
+	@$(GO) test $(TOPIC_PKG) -run=XXX -fuzz=FuzzClassify -fuzztime=$(FUZZTIME)
 	@$(GO) test $(AUTHZ_PKG) -run=XXX -fuzz=FuzzParseDocument -fuzztime=$(FUZZTIME)
+	@$(GO) test $(AUTHZ_PKG) -run=XXX -fuzz=FuzzGlobMatch -fuzztime=$(FUZZTIME)
 	@$(GO) test $(AUTHZ_PKG) -run=XXX -fuzz=FuzzEvalNeverPanics -fuzztime=$(FUZZTIME)
 	@$(GO) test $(SHADOW_PKG) -run=XXX -fuzz=FuzzMergeKeepsInvariants -fuzztime=$(FUZZTIME)
 	@$(GO) test $(SHADOW_PKG) -run=XXX -fuzz=FuzzDecodeNeverPanics -fuzztime=$(FUZZTIME)
 	@$(GO) test $(SHADOW_PKG) -run=XXX -fuzz=FuzzParseRequestNeverPanics -fuzztime=$(FUZZTIME)
+	@$(GO) test $(BROKER_PKG) -run=XXX -fuzz=FuzzParseProxyV2TLVs -fuzztime=$(FUZZTIME)
 
 # TST-003、TST-017、TST-030 至 TST-034：确定性模拟
 #
@@ -186,8 +201,14 @@ sim:
 	@$(GO) test ./internal/broker/ -run TestSimulation -count=1 \
 		-timeout 30m -sim.random=$(SIM_SEEDS) -sim.ops=$(SIM_OPS)
 
-SIM_SEEDS ?= 50
-SIM_OPS   ?= 3000
+# 深扫的默认档就是注释里写的那一档（TST-255）。
+#
+# 这两个值此前是 50 × 3000，而紧挨着的注释写的是 200 × 5000，CLAUDE.md 第 10
+# 条、第 24 条与几份评审记录也都把 `make sim` 当成深扫。于是「深扫跑过了」在
+# 记录上成立而实际没有：50 × 3000 跑完只要 28 秒，200 × 5000 是 169 秒。
+# 注释与默认值分叉这件事本身没有现象，所以由门禁把两者绑在一起比对。
+SIM_SEEDS ?= 200
+SIM_OPS   ?= 5000
 
 # TST-060 至 TST-064：性能基线
 .PHONY: bench

@@ -1,8 +1,11 @@
 package main
 
 import (
+	"io/fs"
 	"os"
 	"path/filepath"
+	"regexp"
+	"strconv"
 	"strings"
 	"testing"
 )
@@ -139,4 +142,143 @@ func stripYAMLComments(s string) string {
 		out = append(out, ln)
 	}
 	return strings.Join(out, "\n")
+}
+
+// TestEveryFuzzTargetIsRun 钉住「每个 Fuzz 目标都被两档各跑一次」（TST-254）。
+//
+// 一个没有任何命令跑的 fuzz 目标是**死的**：`go test` 只会重放它
+// `testdata/fuzz/` 下的种子语料，覆盖引导的搜索一次也不发生。而它看起来是
+// 活的——文件在、函数在、`go test` 绿着。审查时实测到的就是这一形状：
+// `FuzzParseProxyV2TLVs` 不在 fuzz-short、不在 fuzz-long、也不在 CI，而它解的
+// 是上游代理送来的字节；同一轮还发现 fuzz-long 比 fuzz-short **少**两个目标
+// （FuzzClassify、FuzzGlobMatch），也就是「深搜」搜得比「短档」还少。
+//
+// 两档都要覆盖，理由不同：短档是每次 push 的重放集（已入库的崩溃输入从此有人
+// 验），长档是真正的搜索。所以这里不接受「在其中一档里就算过」。
+//
+// 按函数名逐个比对，不按包：包在不在覆盖范围由上面那条用例管，而「包在、
+// 这个目标没加进去」正是最容易漏的那种——新写一个 Fuzz 函数时，想起要去改
+// Makefile 的概率远低于想起要写那个函数。
+func TestEveryFuzzTargetIsRun(t *testing.T) {
+	root := filepath.Dir(filepath.Dir(prdDir(t)))
+	mk, err := os.ReadFile(filepath.Join(root, "Makefile"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	shortBody, ok := makeTargetBody(string(mk), "fuzz-short:")
+	if !ok {
+		t.Fatal("Makefile 里找不到 fuzz-short 目标")
+	}
+	longBody, ok := makeTargetBody(string(mk), "fuzz-long:")
+	if !ok {
+		t.Fatal("Makefile 里找不到 fuzz-long 目标")
+	}
+
+	targets := fuzzTargets(t, root)
+	if len(targets) == 0 {
+		// 一个都找不到说明扫描写坏了，而那会让这条用例永远绿——
+		// 第 6 节第 3 条那句「锚点找不到一律 Fatal，不返回空串」。
+		t.Fatal("全仓库一个 Fuzz 目标都没扫到：扫描逻辑坏了")
+	}
+	for _, fn := range targets {
+		// 比对带 `-fuzz=` 前缀：裸名字会被注释里的同名提及蹭过去，而注释
+		// 不会跑任何东西。
+		needle := "-fuzz=" + fn
+		if !strings.Contains(shortBody, needle) {
+			t.Errorf("%s 不在 fuzz-short 里：它入库的崩溃语料每次 push 都不会被重放", fn)
+		}
+		if !strings.Contains(longBody, needle) {
+			t.Errorf("%s 不在 fuzz-long 里：这个目标从来没有被真正搜索过", fn)
+		}
+	}
+}
+
+// fuzzTargets 扫出全仓库的 Fuzz 函数名。
+func fuzzTargets(t *testing.T, root string) []string {
+	t.Helper()
+	var out []string
+	err := filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if d.IsDir() {
+			switch d.Name() {
+			case ".git", "node_modules", "testdata", "web", "deploy", "docs":
+				return fs.SkipDir
+			}
+			return nil
+		}
+		if !strings.HasSuffix(path, "_test.go") {
+			return nil
+		}
+		b, rerr := os.ReadFile(path)
+		if rerr != nil {
+			return rerr
+		}
+		for _, ln := range strings.Split(string(b), "\n") {
+			if !strings.HasPrefix(ln, "func Fuzz") {
+				continue
+			}
+			name, _, ok := strings.Cut(strings.TrimPrefix(ln, "func "), "(")
+			if ok && name != "" {
+				out = append(out, name)
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return out
+}
+
+// TestSimDeepScanDefaults 钉住「`make sim` 的默认档就是注释里说的那一档」
+// （TST-255）。
+//
+// 这一条拦的是一次真实发生过的分叉：默认值是 50 × 3000，而紧挨着的注释、
+// CLAUDE.md 第 10 条与第 24 条、以及几份评审记录都把 `make sim` 说成深扫
+// （200 × 5000）。于是「深扫跑过了」在记录上成立而实际没有——两档的实际
+// 用时是 28 秒对 169 秒，而两者都打印 ok，差别只在搜了多少。
+//
+// 所以这里不写死 200 与 5000：那样就有了第三份数字，改档时又多一处要同步。
+// 判据是**注释里的数字与默认值相等**，哪一边改了另一边都得跟上。
+func TestSimDeepScanDefaults(t *testing.T) {
+	root := filepath.Dir(filepath.Dir(prdDir(t)))
+	b, err := os.ReadFile(filepath.Join(root, "Makefile"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	mk := string(b)
+
+	seeds := makeVarInt(t, mk, "SIM_SEEDS")
+	ops := makeVarInt(t, mk, "SIM_OPS")
+
+	// 注释里那句「N 个种子 × M 步」。
+	m := regexp.MustCompile(`(\d+)\s*个种子\s*×\s*(\d+)\s*步`).FindStringSubmatch(mk)
+	if m == nil {
+		t.Fatal("Makefile 的 sim 注释里找不到「N 个种子 × M 步」：" +
+			"那句话是这条用例的另一半，改措辞时请把这里一起改")
+	}
+	wantSeeds, _ := strconv.Atoi(m[1])
+	wantOps, _ := strconv.Atoi(m[2])
+	if seeds != wantSeeds || ops != wantOps {
+		t.Fatalf("sim 的默认档 %d × %d 与注释说的 %d × %d 不符："+
+			"文档把 `make sim` 当成深扫，默认值小于它就会让"+
+			"「深扫跑过了」在记录上成立而实际没跑",
+			seeds, ops, wantSeeds, wantOps)
+	}
+}
+
+// makeVarInt 取一个 `NAME ?= 整数` 的值。
+func makeVarInt(t *testing.T, mk, name string) int {
+	t.Helper()
+	m := regexp.MustCompile(`(?m)^` + name + `\s*\?=\s*(\d+)\s*$`).FindStringSubmatch(mk)
+	if m == nil {
+		t.Fatalf("Makefile 里找不到 %s 的默认值", name)
+	}
+	v, err := strconv.Atoi(m[1])
+	if err != nil {
+		t.Fatal(err)
+	}
+	return v
 }

@@ -255,20 +255,43 @@ ladder — every rung names its command and raw data on the results page.
 | Scenario | Single node (whole machine) | Three-node cluster (one machine, **total**) |
 | --- | --- | --- |
 | **One-to-one QoS 0, zero-loss ceiling** | **225,005 msg/s**, p50 1.30 ms, p99 6.84 ms | same node **150,004** (lower bound), p50 0.14 ms, p99 1.30 ms<br>cross-node **130,002** (lower bound), p50 0.80 ms, p99 2.46 ms |
-| **One-to-one QoS 1** (16 in flight) | 100k offered → **99,997 msg/s**, zero loss, p50 0.38 ms, p99 15.68 ms | cross-node, 40k offered → **40,000**, zero loss, p50 0.51 ms |
+| **One-to-one QoS 1** (16 in flight, **clean session**) | 100k offered → **99,997 msg/s**, zero loss, p50 0.38 ms, p99 15.68 ms | cross-node, 40k offered → **40,000**, zero loss, p50 0.51 ms |
+| **One-to-one QoS 1, persistent subscriber** (16 in flight) | **2,870 msg/s** (median of ten rungs over two runs; 6k–20k offered all measured the same figure), zero loss, p50 552 ms | same-node **1,206 msg/s** (400 persistent subscribers), zero loss, p50 4.5 s ⁕ |
 | **Fan-out** (1 → 1000 subscribers × 100 msg/s) | **100,007 msg/s**, p50 1.92 ms, p99 6.84 ms | cross-node **100,000**, p50 2.46 ms, p99 7.18 ms |
 | **Connects, non-persistent session** (concurrency 256) | **24,911 conn/s**, 12,000 held, p50 7.0 ms | **23,185 conn/s**, 6,000 held, p50 10.4 ms |
 | **Connects, persistent session** | same as above (standalone skips consensus) | **10,461 conn/s** (concurrency 2048, 6,000 held, 4 shards), p50 153–159 ms, p99 255–309 ms |
 | **Memory per connection** | **2,315 bytes** (heap growth ÷ connections, at 12,000 held) | — |
 | **Shadow updates** (through the replicated log) | **13,392 updates/s** (concurrency 800), p50 55.8 ms, p99 100.2 ms | **16,652 updates/s** (concurrency 3200, 4 shards), p50 179.9 ms, p99 265.7 ms |
 
-**Four preconditions**: the load generator and the server share one machine; traffic goes
+**Five preconditions**: the load generator and the server share one machine; traffic goes
 to the plaintext endpoint (no TLS handshake); authentication is `insecure-none` while
-**authorization is still evaluated per operation**; throughput-related quotas are lifted.
-Drop any one of them and these numbers get read as what a default configuration can do.
+**authorization is still evaluated per operation**; throughput-related quotas are lifted;
+**every message-plane row uses clean-session subscribers except the one labelled
+"persistent subscriber"**. Drop any one of them and these numbers get read as what a
+default configuration can do.
+
+That last precondition was added on 2026-11-29, and what it changes is not precision but
+scope: a clean-session delivery path performs **zero session-store writes**, while a
+persistent subscriber costs **two** per outbound QoS 1 message (a checkpoint before the
+packet goes out, another after the PUBACK). The two differ by 35x, so **a deployment that
+needs reliable delivery cannot size itself from the clean-session row**.
 
 Reading the table:
 
+- **⁕ Both persistent-subscriber cells are less precise than the rest of the table**:
+  they were not produced in the same run, and the machine was not idle (`loadAvg1m` 5.01
+  and 6.78, against 1.65 for the other rows). What makes the single-node cell trustworthy
+  as an order of magnitude is that ten rungs across two runs land within 4% of each other,
+  and that raising the offered rate 3.3x measured the same figure.
+- **The cluster cell has to be read together with the subscriber count.** It is not a node
+  ceiling but **roughly 3 messages per second per persistent subscriber**: 100 subscribers
+  measured 292 msg/s and 400 measured 1,206 msg/s — 4x the subscribers bought 4.1x the
+  throughput while the per-subscriber rate did not move at all. The reason is that each
+  message costs two **serialised** session-store writes (before the packet goes out, and
+  after the PUBACK), and the delivery path holds the connection's delivery lock across
+  both, so one connection never has more than one write in flight. The segmented
+  attribution, the remaining levers, and the "smaller RTT was tried and did nothing"
+  result are in [the throughput baseline](docs/baseline/throughput.md).
 - **A zero-loss ceiling is measured with a rate ladder** — pressure is raised rung by rung
   until delivery stops keeping up, so it is a ceiling rather than "whatever we offered".
   Both cluster figures are **lower bounds**: every higher rung had subscribers

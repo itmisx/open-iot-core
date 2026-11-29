@@ -197,7 +197,6 @@ func New(opt Options) (*Server, error) {
 			compPKI, compShadow, compListeners, compShards),
 		reg: NewRegistry(opt.DataDir.Root()),
 	}
-	s.access = newAccess(s.dd.Root(), s.now)
 
 	limits := topic.DefaultLimits()
 	env := authzEnv(&s.cfg)
@@ -309,6 +308,9 @@ func New(opt Options) (*Server, error) {
 		return nil, err
 	}
 	s.reg2 = reg2
+	// 控制台用户读写走复制的控制面（AUTH-093），所以 access 要等 reg2
+	// 建好；data dir 只留给一次性预置来源 users.json。
+	s.access = newAccess(reg2, s.dd.Root())
 
 	// Shadow 的分区键是 thingName（契约 06）。单机下 LocalPartitioner
 	// 恒判为本地，但转发分支在 shadow.Service 中已经存在。
@@ -517,6 +519,21 @@ func (s *Server) Prepare(ctx context.Context) error {
 	if s.replStore == nil || s.cfg.Node.Mode == config.ModeBootstrap {
 		if err := s.reg2.SyncAttrSlots(ctx); err != nil {
 			return err
+		}
+	}
+	// 控制台用户的预置文件同样是一次性导入来源（AUTH-093），与文件化注册表
+	// 走同一条规矩：集群下只有 bootstrap 节点导入，join 节点的用户随日志
+	// 到来。三个节点各自导入会把同一个用户写进日志三次，而幂等键不同，
+	// 状态机认不出它们是同一件事。
+	if s.replStore == nil || s.cfg.Node.Mode == config.ModeBootstrap {
+		n, err := s.access.importSeedUsers(ctx)
+		if err != nil {
+			return err
+		}
+		if n > 0 {
+			s.log.Info("控制台用户已从预置文件导入控制面",
+				"条数", n, "文件", seedUsersFileName,
+				"此后", "读写一律经复制日志，这份文件不再被写入")
 		}
 	}
 	s.ready.Set(compRegistry, true, "")

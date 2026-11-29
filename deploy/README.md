@@ -231,3 +231,18 @@ openiotd cert revoke --config /etc/openiotd/openiotd.yaml --fingerprint <指纹>
 
 具体命令分别在 [`standalone/README.md`](standalone/README.md) 与
 [`cluster/README.md`](cluster/README.md)——两者要备的东西数量不同。
+
+### 审计日志不是归档，要有人把它搬走
+
+数据目录下的 `audit.log` 记录管理面与兼容面**已生效的写操作**（OBS-137 至
+OBS-139），单份 32 MiB、留 8 代，上限约 256 MiB（OBS-161）。满了之后最老
+那一代被覆盖，所以**要留存就必须把它采集出去**（日志采集 agent 或定期归档）。
+
+轮转是必须的，不是整洁：这份文件与 raft 的 WAL、bbolt 的库在同一个卷上
+（k8s 的 `volumeClaimTemplates` 就一块盘），不设上限的终局不是「审计写不
+下去」，而是**复制层写不下去、节点下线**。
+
+另一半要盯的是指标：`openiot_events_dropped_total{kind="audit"}` 非零表示
+`audit.log` **少了行**。审计写入每行一次 fsync，是全系统最慢的消费者，而
+事件总线的分发不许阻塞（契约 11），所以队列满就丢。它在日常流量下是 0；
+批量预置（一次建几千台设备）是最可能把它压非零的场景。

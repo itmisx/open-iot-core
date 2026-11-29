@@ -923,8 +923,10 @@ func (c *conn) deliverRetained(msg *router.Message, ref router.SubRef) error {
 func (c *conn) handleAck(a *packet.Ack) error {
 	switch a.Kind {
 	case packet.PUBACK, packet.PUBCOMP:
-		// 出站 QoS 1/2 的最终确认：从在途表移除。落盘只在真的移除了之后。
-		if !c.ackInflight(a.PacketID) {
+		// 出站 QoS 1/2 的最终确认：从在途表移除。落盘只在真的移除了之后，
+		// 而且只在级联里还没有一次检查点覆盖过它的时候（MQTT-162）。
+		removed, covered := c.ackInflight(a.PacketID)
+		if !removed || covered {
 			return nil
 		}
 		if err := c.checkpoint(); err != nil {
@@ -934,8 +936,10 @@ func (c *conn) handleAck(a *packet.Ack) error {
 	case packet.PUBREC:
 		if a.Code.IsError() {
 			// 带错误码的 PUBREC 与最终确认一样结束这次 QoS 2 握手。移除要
-			// 落盘，否则恢复之后会把被拒绝的那条 PUBLISH 重投一遍。
-			if !c.ackInflight(a.PacketID) {
+			// 落盘，否则恢复之后会把被拒绝的那条 PUBLISH 重投一遍；已被
+			// 级联覆盖时同样不必再写（MQTT-162）。
+			removed, covered := c.ackInflight(a.PacketID)
+			if !removed || covered {
 				return nil
 			}
 			if err := c.checkpoint(); err != nil {
@@ -983,17 +987,25 @@ func (c *conn) handleAck(a *packet.Ack) error {
 // 持久会话的一次检查点是一条复制日志加一次 fsync，而 handleAck 不在
 // handlePublish 那组入站速率配额的覆盖范围内——无条件落盘的话，一个
 // 认证过的设备用几字节的伪造 PUBACK 就能换来一条 Raft 提案。
-func (c *conn) ackInflight(id uint16) bool {
+// 第二个返回值说的是「这次移除已经被级联里的一次检查点覆盖了」
+// （MQTT-162）。窗口满时每条消息要三次会话写入——压回待发队列一次
+// （pushQueued）、腾出窗口后投递一次（promoteQueued）、确认一次——而
+// 第三次是纯冗余：会话写入是**整份状态**，promoteQueued 那次写的快照取在
+// 移除**之后**，里面已经没有这条在途记录了。实测这一栏的天花板就是
+// 「每条消息几次写入 × 单次写入耗时」，所以少一次就是少三分之一。
+//
+// resumePendingInflight 不计入：它只 resend 已经持久的记录，不落盘。
+// 不计它是保守的那一侧——少算一次只会多写一次，不会少写。
+func (c *conn) ackInflight(id uint16) (removed, checkpointed bool) {
 	// 不认识的或重复的确认不得归还额度：额度只跟一条真实的在途消息走。
 	if c.rt == nil || !c.rt.RemoveInflight(c.epoch, id) {
-		return false
+		return false, false
 	}
 	c.clearRetry(id)
 	c.releaseSendSlot(id)
 	c.releaseInflightQuota(1)
 	c.resumePendingInflight()
-	c.promoteQueued()
-	return true
+	return true, c.promoteQueued()
 }
 
 // handleDisconnect 处理 DISCONNECT。

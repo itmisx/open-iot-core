@@ -133,6 +133,15 @@ const (
 	PrefixCA       Prefix = 'A' // A<certificateId>：注册进来的 CA
 	PrefixAlias    Prefix = 'L' // L<roleAlias>：角色别名
 	PrefixAWSKey   Prefix = 'K' // K<accessKeyId>：兼容面的 access key（密文）
+	// PrefixConsoleUser 是控制台用户：名字作键，值里只有角色与令牌的
+	// SHA-256（AUTH-093）。
+	//
+	// 它和 access key 同在冷层、同样不进热视图，理由也一样：令牌比对发生在
+	// 控制面的 HTTP 请求上，不在连接路径上。此前它是一份节点本地的
+	// users.json，于是集群下**建号只在一个节点生效、删号也只在一个节点
+	// 生效**——而管理端口是由负载均衡分到各节点的，表现为登录时好时坏，
+	// 以及删掉的用户在另外两个节点上继续可用。
+	PrefixConsoleUser Prefix = 'U' // U<userName>：控制台用户（角色 + 令牌哈希）
 	// 下面两个只出现在复制日志那个库里（<data dir>/raft/log.db），
 	// 与元数据冷层不同库。仍在此处分配：前缀的唯一性由这张表保证，
 	// 而"反正不同库所以随便取"会在将来合库或共用扫描工具时撞上。

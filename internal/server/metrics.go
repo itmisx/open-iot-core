@@ -760,10 +760,21 @@ func (a *adminServer) collectEvents(e *metrics.Encoder, node metrics.Label) {
 			metrics.Label{Name: "kind", Value: name})
 	}
 
+	// 丢弃按类型拆开（OBS-161）。
+	//
+	// 只有一类丢弃是真问题：`kind="audit"`。审计事件豁免采样，但分发仍是
+	// 非阻塞的，而审计那个订阅者每行都 fsync，也就是全系统最慢的消费者——
+	// 一次批量预置就可能把它的队列压满。此前只有一个总数，于是「少了几行
+	// 审计」与「控制台的 SSE 订阅者跟不上」在指标上一模一样，而后者是常态，
+	// 也就是说前者**永远不会被人注意到**。
 	e.Help(metricPrefix+"events_dropped_total",
-		"因订阅者跟不上而丢弃的投递数。非零意味着控制台看到的事件不完整",
+		"因订阅者跟不上而丢弃的投递数，按类型。kind=\"audit\" 非零意味着 "+
+			"audit.log 少了行；其余类型非零意味着控制台看到的事件不完整",
 		metrics.TypeCounter)
-	e.CounterUint(metricPrefix+"events_dropped_total", st.Dropped, node)
+	for i, name := range events.KindNames() {
+		e.CounterUint(metricPrefix+"events_dropped_total", st.DroppedByKind[i], node,
+			metrics.Label{Name: "kind", Value: name})
+	}
 
 	e.Help(metricPrefix+"event_subscribers", "当前事件订阅者数", metrics.TypeGauge)
 	e.GaugeInt(metricPrefix+"event_subscribers", int64(st.Subscribers), node)

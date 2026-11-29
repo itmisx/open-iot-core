@@ -97,10 +97,20 @@ func (c *conn) saveCheckpointLocked(bounded bool) error {
 	st := c.rt.CloneState()
 	st.PendingQueued = st.Queued
 	st.Queued = nil
+	var err error
 	if bounded {
-		return c.b.opt.Sessions.SaveQueuedBounded(context.Background(), st, c.b.opt.Limiter.Limit(quota.QueuedPerSession))
+		err = c.b.opt.Sessions.SaveQueuedBounded(context.Background(), st,
+			c.b.opt.Limiter.Limit(quota.QueuedPerSession))
+	} else {
+		err = c.b.opt.Sessions.Save(context.Background(), st)
 	}
-	return c.b.opt.Sessions.Save(context.Background(), st)
+	if err == nil {
+		// 落盘成功才计数（MQTT-162）。计数是「这一刻的整份状态已经持久」
+		// 的唯一凭据，失败也加的话，确认路径会据此跳过它自己那次写，而
+		// 那次移除就谁都没落盘了。
+		c.retryState().checkpoints++
+	}
+	return err
 }
 
 // acceptInbound 把「登记这条入站 QoS 2」与「它的检查点」放进同一个临界区，
