@@ -12,7 +12,19 @@
 # 想要更小的镜像，把最后一个 FROM 换成 gcr.io/distroless/static:nonroot
 # 即可——二进制是静态的，不依赖 libc。
 
-FROM golang:1.26.11-alpine AS build
+# --platform=$BUILDPLATFORM 是这一行的要点，不是装饰（CLU-198）。
+#
+# 不写它，buildx 会按**目标**平台实例化这个阶段：构建 linux/arm64 时
+# 这个 golang 镜像本身是 arm64 的，于是**Go 编译器跑在 QEMU 里**，而
+# 下面那行 GOOS/GOARCH 就成了"交叉编译到自己"——什么也没省下。
+# release.yml 顶上写着「二进制是交叉编译出来的（Go 自带，不需要模拟器），
+# QEMU 只用于执行 arm64 基础镜像里的 apk」，那句话描述的是意图，而这一行
+# 缺了之后它就不成立：实测 CI 上多架构构建要 7 分 48 秒。
+#
+# 写上它之后构建阶段恒在 runner 的原生架构上跑，GOOS/GOARCH 做的是真正的
+# 交叉编译（Go 自带，不需要模拟器）；QEMU 只剩下最后那个 alpine 阶段的
+# 几条 apk，也就是注释原本声称的那样。
+FROM --platform=$BUILDPLATFORM golang:1.26.11-alpine AS build
 
 WORKDIR /src
 

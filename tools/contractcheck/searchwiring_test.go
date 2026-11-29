@@ -282,3 +282,44 @@ func makeVarInt(t *testing.T, mk, name string) int {
 	}
 	return v
 }
+
+// TestDockerfileCrossCompiles 钉住镜像的构建阶段**不跑在模拟器里**（CLU-198）。
+//
+// `FROM golang:... AS build` 不带 `--platform=$BUILDPLATFORM` 时，buildx 会按
+// **目标**平台实例化这个阶段：构建 linux/arm64 时那个 golang 镜像本身是
+// arm64 的，于是 Go 编译器跑在 QEMU 里，而紧跟着那行 `GOOS=/GOARCH=` 就成了
+// 「交叉编译到自己」——什么也没省下。
+//
+// 这条检查的由来是一次实测：release.yml 顶上写着「二进制是交叉编译出来的
+// （Go 自带，不需要模拟器），QEMU 只用于执行 arm64 基础镜像里的 apk」，而
+// Dockerfile 缺了那个 flag，于是那句话不成立——CI 上多架构构建 7 分 48 秒，
+// 本机 A/B 里跨架构那一半 110 秒对 53 秒。**注释描述的是意图，而没有任何
+// 机制保证它**，这与「订阅先于接受流量」「make sim 的默认档」是同一个形状。
+//
+// 判据取「build 阶段那一行带 --platform=$BUILDPLATFORM」而不是去解析整个
+// Dockerfile：要守的就是这一个 flag，而它一掉就只剩「构建变慢了」这个没人
+// 会归因到它的现象。
+func TestDockerfileCrossCompiles(t *testing.T) {
+	root := filepath.Dir(filepath.Dir(prdDir(t)))
+	b, err := os.ReadFile(filepath.Join(root, "deploy", "Dockerfile"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var buildStage string
+	for _, ln := range strings.Split(string(b), "\n") {
+		s := strings.TrimSpace(ln)
+		if strings.HasPrefix(s, "FROM ") && strings.HasSuffix(s, "AS build") {
+			buildStage = s
+			break
+		}
+	}
+	if buildStage == "" {
+		// 锚点找不到一律 Fatal：阶段改名之后这条检查会变成永远通过的空断言。
+		t.Fatal("deploy/Dockerfile 里找不到 `FROM ... AS build` 那一行")
+	}
+	if !strings.Contains(buildStage, "--platform=$BUILDPLATFORM") {
+		t.Errorf("构建阶段缺少 --platform=$BUILDPLATFORM：%q\n"+
+			"不带它，buildx 按目标平台实例化这个阶段，于是 Go 编译器跑在 QEMU 里"+
+			"（CLU-198；实测 CI 上多架构构建 7 分 48 秒）", buildStage)
+	}
+}
