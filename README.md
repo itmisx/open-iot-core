@@ -173,7 +173,7 @@ flowchart LR
 | 🤝 **兼容面** | `/api/aws` 下的控制面与数据面 action，将 `aws` CLI 与 `boto3` 指向本节点即可使用 |
 | 🛠️ **管理面** | `/api/admin/v1`：连接列举与踢出、SSE 事件流、策略干跑、设备时间线、影子读写、access key 发放、集群成员变更 |
 | 🖥️ **控制台** | 总览、设备、证书、连接、策略、事件流、影子、MQTT 测试客户端与旁观、访问控制、使用教程；中英双语；深浅双主题 |
-| 📊 **可观测性** | Prometheus `/metrics`（自实现文本格式）；OTLP/HTTP JSON 追踪（默认关闭）；`audit.log`；`events.jsonl` 设备时间线 |
+| 📊 **可观测性** | Prometheus `/metrics`（自实现文本格式）；OTLP/HTTP JSON 追踪（默认关闭）；`audit.log`；`events.jsonl` 设备时间线；设备上下线事件 `$aws/events/presence/{connected\|disconnected}/{clientId}`（负载与 AWS 一致，含 `disconnectReason`） |
 | 🌐 **集群** | 元数据经 dragonboat 多数派复制；消息跨节点 mesh；影子跨节点一致；**持久会话与离线队列经会话分区组复制**；保留消息经 mesh 广播最终一致；Admin 扇出；成员变更不重启；跨节点共享订阅组 |
 | 🏗️ **构建** | 无 CGO；交叉编译 linux/amd64、linux/arm64、darwin/arm64；控制台经 `go:embed` 嵌入同一个二进制 |
 
@@ -319,6 +319,7 @@ RESULTS=docs/baseline/throughput make bench-e2e
 - **节点挂着期间，发给它上面那些离线设备的消息不再入队**。会话与离线队列本身是跨节点复制的（2026-11-20），节点故障不丢；但入队要求本地路由表里有那个订阅，而订阅只留在设备上次接入的那个节点上。那个节点恢复、或设备换节点重连之后恢复正常（MQTT-128、CLU-111）。
 - **保留消息的跨节点同步是最终一致的**。经 mesh 广播而不进共识（2026-11-19），生效窗口是一次广播：A 写完、B 上的订阅者在广播到达前订阅，收到的是旧值或空。广播丢了且该主题此后不再发布时，那个节点会一直缺这一条（看 `retained_broadcast_dropped` 指标）。
 - **跨节点的读写可见性是一次复制往返**。跟随者在提交之后异步应用。
+- **上下线事件（presence）跨节点只对通配符订阅成立**。`$aws/events/presence/...` 由**设备接入的那个节点**产出，经兴趣通告加 mesh 转发到有通配符订阅的节点；而**精确订阅**（`$aws/events/presence/connected/<某台设备>`）不进兴趣表，只收得到本节点的设备——这是「设备只订自己的主题、后端才用通配符」那条性能取舍的代价（ARCH-017）。后端应用请订阅 `$aws/events/presence/+/+` 一类的通配符。生效窗口是一次转发，不是零。**节点关闭或被硬杀时不会补发 `disconnected`**（关闭时断开事件产出于后台协程停止之后），所以在线表不能只由这两条事件配对维护，仍须有超时或心跳判定——AWS 也把 lifecycle events 定为可能丢失、可能乱序。
 - **同一 clientId 的跨节点互斥是最终一致的**，窗口是一次 mesh 往返，不是零窗口。严格的零窗口需在连接路径上等待一次共识，而该路径不允许等待网络。
 
 **可用性**

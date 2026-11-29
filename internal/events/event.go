@@ -246,6 +246,25 @@ type ConnFields struct {
 	// CLU-131），所以它不是故障信号，而是「epoch 跨节点不可比」这件事
 	// 的直接证据。
 	SessionWriteStale bool
+	// WasOnline 表示 CONNACK 已经发出过，即这条连接曾经真的在线。
+	//
+	// 只有断开事件需要它，判据与 deliverTo 用的 acked 是同一个
+	// （MQTT-136：CONNACK 入队之前那条连接不算在线）。为什么不能省掉：
+	// CONNECT 走到创建会话运行时之后才被拒的那些连接（配额超限、会话写
+	// 不进去）也会产出一条断开事件，而从那条事件自身看不出它从未在线
+	// ——Result 是 Closed，DurationMS 是个很小的数。presence 的
+	// $aws/events/presence/disconnected 若把它们也发出去，订阅方就会收到
+	// 一条没有对应 connected 的 disconnected（OBS-163）。
+	WasOnline bool
+	// ClientDisconnect 表示客户端发了 DISCONNECT 报文，而不是把 TCP 连接
+	// 丢掉。仅断开事件有意义。
+	//
+	// 两者在原因码上是同一个值（都落到 NormalDisconnection，见 conn.close
+	// 与 closeGraceful），而 AWS 的 presence 事件把它们分成两个
+	// disconnectReason：CLIENT_INITIATED_DISCONNECT 与 CONNECTION_LOST
+	// （OBS-164）。差别对运维有意义——「设备自己走的」与「网络断了」
+	// 是两种排查方向。
+	ClientDisconnect bool
 	// SessionWrites 是本次 CONNECT 发出的会话存储写入次数。
 	//
 	// 它是 `session_writes_per_connect` 的分子：集群下每次写入是一条

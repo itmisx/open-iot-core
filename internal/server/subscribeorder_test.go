@@ -23,14 +23,14 @@ import (
 //
 // 所以要守的是两件：
 //
-//  1. 三个消费者的实现文件里**不得出现 `bus.Subscribe`**——它们必须收下
+//  1. 每个消费者的实现文件里**不得出现 `bus.Subscribe`**——它们必须收下
 //     调用方给的通道。
-//  2. Run 里那三次 Subscribe 必须排在三个 `go s.watchXxx(` **之前**。
+//  2. Run 里那几次 Subscribe 必须排在全部 `go s.watchXxx(` **之前**。
 //
 // 少任何一件，这一层就退回「看调度运气」，而它失手时的现象是日志里少几行，
 // 没有任何报错。
 func TestEventConsumersDoNotSubscribeThemselves(t *testing.T) {
-	for _, f := range []string{"audit.go", "connlog.go", "timeline.go"} {
+	for _, f := range []string{"audit.go", "connlog.go", "timeline.go", "presence.go"} {
 		b, err := os.ReadFile(f)
 		if err != nil {
 			t.Fatalf("读 %s: %v", f, err)
@@ -57,7 +57,14 @@ func TestEventConsumersDoNotSubscribeThemselves(t *testing.T) {
 		t.Fatal("server.go 里找不到 s.bus.Subscribe(：这条检查的锚点没了")
 	}
 	firstGo := -1
-	for _, name := range []string{"go s.watchAudit(", "go s.watchRejections(", "go s.watchEvents("} {
+	for _, name := range []string{
+		"go s.watchAudit(", "go s.watchRejections(", "go s.watchEvents(",
+		// presence 也在这张表里（§6.5：标准一旦立下对全部同类生效）。
+		// 它比另外三个更不能容忍那段窗口：丢掉的不是一行日志，而是
+		// 「某台设备上线了」这件事本身，而订阅方（后端应用）无从察觉
+		// 自己少收了一条（OBS-168）。
+		"go s.watchPresence(",
+	} {
 		i := strings.Index(src, name)
 		if i < 0 {
 			t.Fatalf("server.go 里找不到 %q：这条检查的锚点没了", name)

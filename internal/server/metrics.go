@@ -50,6 +50,7 @@ func (a *adminServer) handleMetrics(w http.ResponseWriter, _ *http.Request) {
 	a.collectPKI(e, node)
 	a.collectQuota(e, node)
 	a.collectEvents(e, node)
+	a.collectPresence(e, node)
 	collectRuntime(e, node)
 
 	_ = e.Flush()
@@ -778,6 +779,33 @@ func (a *adminServer) collectEvents(e *metrics.Encoder, node metrics.Label) {
 
 	e.Help(metricPrefix+"event_subscribers", "当前事件订阅者数", metrics.TypeGauge)
 	e.GaugeInt(metricPrefix+"event_subscribers", int64(st.Subscribers), node)
+}
+
+// collectPresence 暴露 $aws/events/presence 的发布计数（OBS-010）。
+//
+// 为什么要单独一组而不是看 events_dropped_total：那个指标按**事件类型**
+// 分标签，而连接事件还有控制台 SSE 这个订阅者，它跟不上是常态——于是
+// 「presence 少发了」与「控制台的事件流不完整」在那里完全一样。
+//
+// 这两个数与 connections_total 配着看：presence_published_total{event=
+// "connected"} 应当等于 connections_total{result="accepted"}，不等的差额
+// 就是丢掉的条数（events_dropped_total{kind="Conn"} 里属于 presence 的
+// 那一部分）加上 skipped。
+func (a *adminServer) collectPresence(e *metrics.Encoder, node metrics.Label) {
+	p := &a.s.presence
+	e.Help(metricPrefix+"presence_published_total",
+		"已发布的设备上下线消息数（$aws/events/presence），按事件", metrics.TypeCounter)
+	e.CounterUint(metricPrefix+"presence_published_total", p.connected.Load(), node,
+		metrics.Label{Name: "event", Value: "connected"})
+	e.CounterUint(metricPrefix+"presence_published_total", p.disconnected.Load(), node,
+		metrics.Label{Name: "event", Value: "disconnected"})
+
+	e.Help(metricPrefix+"presence_skipped_total",
+		"未发布的设备上下线消息数：clientId 拼不出合法主题名"+
+			"（主题名不许含通配符或过长，而 MQTT 的 clientId 允许），"+
+			"或负载编码失败。非零意味着那些 clientId 的上下线事件订阅不到",
+		metrics.TypeCounter)
+	e.CounterUint(metricPrefix+"presence_skipped_total", p.skippedTopic.Load(), node)
 }
 
 // collectRuntime 暴露 Go 运行时指标（OBS-028）。

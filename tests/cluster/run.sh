@@ -201,6 +201,11 @@ done
 "${BIN}" cert issue --data-dir "${WORK}/a" \
 	--thing queue-dev --policy queue-p \
 	--out "${WORK}/queue-dev" >/dev/null || die "签发会话设备证书失败"
+# presence 验收的设备只需要能连上：上下线事件由 CONNECT 与断开本身产出，
+# 它自己不订阅也不发布（订阅侧是另一个节点上的控制台测试客户端）。
+"${BIN}" cert issue --data-dir "${WORK}/a" \
+	--thing presence-dev --policy fence-p \
+	--out "${WORK}/presence-dev" >/dev/null || die "签发 presence 设备证书失败"
 # 证书登记在 a 的冷层里，而冷层随复制日志走（CLU-065），
 # 所以 b、c 启动后会从日志拿到它——这正好一并验证了那条。
 for id in b c; do
@@ -566,6 +571,21 @@ python3 tests/cluster/crossnode.py \
 	'$share/workers/telemetry/#' ||
 	die "共享订阅组的跨节点投递失败"
 pass "共享订阅组跨节点：订阅者在 b，发布在 a，消息投到了 b"
+
+say "设备上下线事件跨节点（OBS-010、OBS-166）"
+# 订阅在 b，设备连 a。presence 事件由设备接入的那个节点产出，而后端应用
+# 连在哪个节点上无法约定，所以同节点的用例证明不了这条（§6.19）。
+#
+# 订阅必须是**通配符**：presence 主题是扁平的保留主题，精确订阅不进兴趣表、
+# 跨节点根本不投（ARCH-017，§6.20 那个踩过一次的形状）。
+python3 tests/cluster/presence.py \
+	"${ADMIN_PORTS[1]}" "$(cat "${WORK}/b/admin-token")" \
+	127.0.0.1 "$(port_for 0 0)" \
+	"${WORK}/a/pki/ca-chain.pem" \
+	"${WORK}/presence-dev/presence-dev.pem" \
+	"${WORK}/presence-dev/presence-dev.key" \
+	presence-dev 2.5 || die "presence 事件没有跨节点"
+pass "a 上设备的上下线事件投到了 b 上的订阅者，断开原因可区分"
 
 say "会话围栏：同一 clientId 连到另一个节点（CLU-081）"
 python3 tests/cluster/fencing.py 127.0.0.1 \

@@ -142,6 +142,25 @@ type connRetryState struct {
 
 const connWriteFailedMask uint32 = 1 << 31
 
+// connClientDisconnMask 记下「客户端发了 DISCONNECT」这件事。
+//
+// closedRC 存的是原因码加一（最大 0xA3），高位是空的，所以这两个标记
+// 搭在同一个原子量上，不必给 conn 再加字段——conn 的大小有门禁上限
+// （memory_test.go 的 unsafe.Sizeof），一个 bool 会把空闲连接推进下一个
+// 分配档。
+//
+// 为什么要分开记：主动断开与「TCP 掉了」落到的原因码是同一个
+// （NormalDisconnection，见 handleDisconnect 与 closeGraceful），而
+// presence 事件要把它们分成 CLIENT_INITIATED_DISCONNECT 与
+// CONNECTION_LOST 两种 disconnectReason（OBS-164）。
+const connClientDisconnMask uint32 = 1 << 30
+
+// connRCMask 取出 closedRC 里的原因码部分。
+//
+// 新增标记位时必须一并加进这里：漏掉的后果是 rc 被解成一个巨大的数，
+// 而 reason.Code 是单字节，截断之后恰好是个看起来正常的原因码。
+const connRCMask uint32 = ^(connWriteFailedMask | connClientDisconnMask)
+
 func (c *conn) retryState() *connRetryState {
 	if st := c.retry.Load(); st != nil {
 		return st
@@ -824,8 +843,9 @@ func (c *conn) cleanup() {
 	now := c.b.opt.Now()
 	nsubs := len(c.rt.State().Subscriptions)
 
+	closed := c.closedRC.Load()
 	rc := reason.Code(0)
-	if v := c.closedRC.Load() &^ connWriteFailedMask; v > 0 {
+	if v := closed & connRCMask; v > 0 {
 		rc = reason.Code(v - 1)
 	}
 	// 外部协程登记过原因就用它的——被接管与被踢出的清理语义不同。
@@ -839,7 +859,7 @@ func (c *conn) cleanup() {
 	c.b.unregister(c)
 	c.b.opt.Limiter.Release(quota.Connections, "", 1)
 	c.b.opt.Limiter.Release(quota.SubsPerConn, c.clientID(), nsubs)
-	c.emitDisconnect(rc, now)
+	c.emitDisconnect(rc, now, closed&connClientDisconnMask != 0)
 }
 
 // authzCtx 构造策略求值上下文。

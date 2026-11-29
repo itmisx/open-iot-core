@@ -61,7 +61,10 @@ func (c *conn) emitConn(res events.ConnResult, rc reason.Code, text string) {
 }
 
 // emitDisconnect 产出断开事件，含连接存续时长。
-func (c *conn) emitDisconnect(rc reason.Code, nowMs int64) {
+//
+// clientInitiated 为真表示客户端发了 DISCONNECT 而不是把连接丢掉；
+// 由 cleanup 从 closedRC 的标记位取出（见 connClientDisconnMask）。
+func (c *conn) emitDisconnect(rc reason.Code, nowMs int64, clientInitiated bool) {
 	e := events.Event{
 		Kind:     events.KindConn,
 		ClientID: c.clientID(),
@@ -75,6 +78,13 @@ func (c *conn) emitDisconnect(rc reason.Code, nowMs int64) {
 			ProtoVer:   byte(c.ver),
 			Remote:     c.remote(),
 			DurationMS: nowMs - c.connectedAtMs,
+			// 这两项只服务 presence 事件的 disconnectReason 与
+			// 「要不要发」这个判定（OBS-163、OBS-164）。acked 为假的
+			// 连接从未在线：它的断开事件仍然产出（指标与控制台要它），
+			// 但 presence 不发——发出去就是一条没有对应 connected 的
+			// disconnected。
+			WasOnline:        c.acked.Load(),
+			ClientDisconnect: clientInitiated,
 		},
 	}
 	if c.princ.HasFP {

@@ -135,6 +135,11 @@ type Server struct {
 	reg          *Registry
 	kv           store.KV
 	shadows      *store.ShadowStore
+	// presence 是 $aws/events/presence 发布的计数（OBS-010），见 presence.go。
+	presence presenceStats
+	// limits 是主题名与过滤器的长度配额。presence 要用它校验「clientId 拼
+	// 进主题名之后还合不合法」，而 broker 拿的是同一份值。
+	limits topic.Limits
 	// sessions 是会话存储。集群模式下它在装配后期被换成复制实现
 	// （见 sessionSwitch），所以这里是壳而不是本地存储本身。
 	sessions     *sessionSwitch
@@ -199,6 +204,7 @@ func New(opt Options) (*Server, error) {
 	}
 
 	limits := topic.DefaultLimits()
+	s.limits = limits
 	env := authzEnv(&s.cfg)
 
 	localOwners := cluster.NewLocalOwnership(cluster.NodeID(s.mf.NodeID), s.cfg.Cluster.ShardCount)
@@ -680,10 +686,20 @@ func (s *Server) Run(ctx context.Context) error {
 		Kinds: events.KindConn.Mask() | events.KindSubscription.Mask() |
 			events.KindAuthz.Mask() | events.KindMeta.Mask() | events.KindQuota.Mask(),
 	}, 1024)
-	s.wg.Add(3)
+	// 设备上下线的 presence 事件（OBS-010）。订阅同样提到 `go` 之前，
+	// 而且这一个比上面三个更不能容忍那段窗口：丢掉的不是一行日志，而是
+	// 「某台设备上线了」这件事本身，订阅方（后端应用）无从察觉自己少收了
+	// 一条。单独一个订阅而不是搭上面那个 eventCh：那个订阅者是控制台的
+	// 事件日志，队列满就丢是它的常态（见 OBS-161 关于按类型拆分丢弃计数
+	// 的说明），而 presence 要的是另一套预算。
+	presenceCh, presenceCancel := s.bus.Subscribe(events.Filter{
+		Kinds: events.KindConn.Mask(),
+	}, presenceQueueDepth)
+	s.wg.Add(4)
 	go s.watchAudit(s.bgCtx, auditCh, auditCancel)
 	go s.watchRejections(s.bgCtx, rejectCh, rejectCancel)
 	go s.watchEvents(s.bgCtx.Done(), eventCh, eventCancel)
+	go s.watchPresence(s.bgCtx, presenceCh, presenceCancel)
 	if s.replStore != nil {
 		s.wg.Add(3)
 		go func() {

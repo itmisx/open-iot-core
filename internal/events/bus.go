@@ -77,7 +77,7 @@ type Bus struct {
 	//
 	// 用独立的锁而不是复用 mu：mu 在 Emit 里是读锁，多个发布者可以
 	// 并发分发；若改成写锁，Emit 就被完全串行化了，而它在热路径上。
-	// 环形写入本身必然串行，但代价只是一次 728 字节拷贝。
+	// 环形写入本身必然串行，但代价只是一次 864 字节拷贝。
 	ringMu  sync.Mutex
 	ring    []Event
 	ringPos int
@@ -101,7 +101,8 @@ type Options struct {
 	Now func() int64
 	// RingSize 是回填用环形缓冲的容量，0 取默认值，负数表示不保留。
 	//
-	// 每条事件 728 字节，默认 512 条约 0.4 MiB。事件结构里不含设备
+	// 每条事件 864 字节（`unsafe.Sizeof(Event{})`，amd64 与 arm64 相同），
+	// 默认 512 条约 0.42 MiB。事件结构里不含设备
 	// 载荷（NFR-041），因此内存里留一份不会把业务数据留在进程里。
 	RingSize int
 }

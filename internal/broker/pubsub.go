@@ -1030,6 +1030,10 @@ func (c *conn) handleDisconnect(d *packet.Disconnect) error {
 		c.flushWill()
 	}
 	c.close(reason.NormalDisconnection, cluster.EvictAdministrative)
+	// 置位放在 close 之后：close 里那一步是 Store 而不是 Or，提前置位会被
+	// 它整个覆盖掉。cleanup 还没跑（它在读循环返回之后），所以这里置位一定
+	// 来得及被它读到。
+	c.closedRC.Or(connClientDisconnMask)
 	return nil
 }
 

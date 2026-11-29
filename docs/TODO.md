@@ -3477,3 +3477,69 @@ TST-248）。三条的归属要分清，因为它改变了该怎么防下一次�
 - [ ] **`fuzz-short` 的 151 秒刻意不动。** 它是 gate 里最大的一项，而把迭代数
       砍半只省约 30 秒、代价是搜索量减半。这一轮刚修掉它的抖动（TST-258），
       不要紧接着再去削它的有效性换 3% 的总时长。
+
+## 设备上下线事件：注释里的第四个消费者（OBS-010、OBS-163 至 OBS-169，2026-11-29）
+
+- [x] **`$aws/events/presence/{connected|disconnected}/{clientId}` 此前不存在，
+      而全仓库看起来像有。** `events` 包的包注释、`broker/emit.go` 的文件注释与
+      ARCH-035 都写着「一个事件源，四个消费者：**`$aws/events` 保留主题**、控制台
+      实时流、审计日志、指标聚合」；主题分类认得这个形状（`topic.Classify` 归为
+      `ClassReservedExact`，还有用例钉着它）、路由表容得下对它的通配符订阅
+      （`trie_memory_test.go` 拿它当样本）、PRD 把 OBS-010 标为 v0.1——而**没有
+      一行代码往上面发过东西**，`docs/TODO.md` 里也一条对账记录都没有。
+      于是订阅它**不报错也收不到**，这比直接拒绝订阅更难发现。
+- [x] **消费者放在 `internal/server`**（`presence.go`），与被拒日志、审计同一个
+      安排：broker 的输出面只有事件总线（契约 11），不该为了发自己的事件去订阅
+      自己的总线。发布走 `broker.PublishInternal`——发布侧不做 `iot:Publish` 判定
+      （发布者是平台），订阅方的 `iot:Receive` 仍逐条复查，与 AWS 一致。
+- [x] **连接事件加了两个字段，各自防一类错**（OBS-163、OBS-164）：
+      - `WasOnline`（取 `conn.acked`）：CONNECT 走到创建会话运行时之后才被拒的
+        连接（配额超限、`StoreFailed`）同样产出一条 `ConnClosed`，而它从未在线
+        ——发出去就是一条**没有对应 `connected` 的 `disconnected`**，而订阅方正是
+        靠这两条配对维护「谁在线」。
+      - `ClientDisconnect`：客户端发 DISCONNECT 与把 TCP 丢掉**落在同一个原因码
+        上**（`NormalDisconnection`），而 AWS 把它们分成
+        `CLIENT_INITIATED_DISCONNECT` 与 `CONNECTION_LOST`。它记在 `closedRC` 的
+        一个高位上而不是给 conn 加字段（conn 的大小有门禁上限），**置位必须在
+        `close` 之后**——`close` 里那一步是 `Store` 而不是 `Or`。已反向验证：
+        把置位挪到 `close` 之前，`TestDisconnectEventDistinguishesClientInitiated`
+        当场红。
+- [x] **跨节点已按三进程验收**（OBS-166、TST-259）：订阅在 b、设备真实 mTLS 连 a，
+      收到上下线两条且 `sessionIdentifier` 相同（实测 `a-300000001`）。
+      **订阅必须是通配符**：presence 主题是扁平的保留主题，按 ARCH-017 只有通配符
+      进兴趣表，`.../connected/<某个 clientId>` 这种精确订阅只能收到本节点的设备
+      ——§6.20 那个踩过一次的形状，这次是在写验收脚本之前就按它选的订阅形状。
+- [x] **丢失单独可见**（OBS-168）：`presence_published_total{event=...}` 与
+      `presence_skipped_total`。不能靠 `events_dropped_total`——那个按事件类型分
+      标签，而连接事件还有控制台 SSE 这个订阅者，它跟不上是常态，于是「presence
+      少发了」与「控制台的事件流不完整」在那里完全一样。
+- [x] **负载照 AWS 的两种形状**（OBS-167），含 `ipAddress` 只出现在上线事件里。
+      映射的来路：`sessionIdentifier` = 节点 ID + 所有权 epoch（带节点 ID 是
+      因为 epoch 跨节点不可比，CLU-131）、`principalIdentifier` = 证书指纹
+      （AWS 的「证书 ID」就是证书的 SHA-256，两者同一个东西）、
+      `versionNumber` = **epoch**，以及一个 AWS 只在 exclusive thing 下才带的
+      `thingName`（本实现只要证书绑定了设备就带）。QoS 取 1 是本实现的选择而
+      不是对齐——AWS 文档没写 lifecycle events 的 QoS。
+- [x] **提交前对照 AWS 文档核对了一遍，查出一处真缺陷与四处不准确的断言**
+      （OBS-172）。缺陷是 `versionNumber`：第一版取事件总线的 `Seq`，而 AWS
+      文档写明**同一次连接的上线与下线带同一个 versionNumber**（按连接递增，
+      可能跳号），取 `Seq` 会让订阅方把一次连接读成两次——而用例还反向断言了
+      「严格递增」，也就是说**用例在替错误的语义背书**。另四处：`AUTH_ERROR`
+      被写成「永不产出」（其实会，AWS 对它注明的前提正是「之前有活着的连接」）、
+      QoS 1 被写成「与 AWS 一致」（文档没写 QoS）、`AdministrativeAction` 漏掉了
+      AWS 专为「用 API 断开连接」留的 `API_INITIATED_DISCONNECT`、而 `#`/`+`
+      的 clientId 的处置其实与 AWS 完全相同却没敢这么写。
+      教训与 §6.13 同源：那条说「自对自的用例证明不了签名」，这条说用例
+      再多也证明不了「抄对了 AWS 的语义」——判据只能是对方的文档。
+- [x] **clientId 拼不出合法主题名就放弃并计数，不转义**（OBS-165）。MQTT 的
+      clientId 允许含 `+` 与 `#`，而主题名不许有通配符；转义之后
+      `.../connected/+` 又匹配不上它，而「发出去了但没人收得到」比「没发」更难查。
+- [~] **AWS 的第三个 presence 主题 `connect_failed` 没有实现**（OBS-171）。
+      它报的是**从未上线**的连接尝试，与 OBS-163 的 `WasOnline` 判定正好相反。
+      不顺手做掉是因为它带一条独立的安全取舍：把「谁在尝试连、用什么凭据失败」
+      送给任何订阅得到该主题的客户端，而本项目的默认策略形状与 AWS 不同
+      （AUTH-069 只放行 `$aws/things/<设备名>/*`）。要做之前先把取舍写下来。
+- [~] **OBS-011 的订阅事件仍然没有**（`$aws/events/subscriptions/...`，OBS-169）。
+      事件源早就有（`emitSub` 的 `KindSubscription`，字段齐备），缺的只是与
+      presence 同形的那个消费者。这一条单独记，是因为 OBS-010 落地之后最容易
+      发生的误读就是「保留主题事件都有了」。

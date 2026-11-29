@@ -1048,6 +1048,12 @@ func TestMetricsEndpoint(t *testing.T) {
 		"openiot_meta_revision{",
 		"openiot_quota_global_rate_members{",
 		"openiot_events_dropped_total{",
+		// presence 的两个计数（OBS-168）。它们必须真的出现在暴露里：
+		// 「有计数器但没接到 /metrics 上」在代码里完全看不出来，而这正是
+		// 本仓库第 25 条那个形状（配了没接线）。
+		"openiot_presence_published_total{",
+		`event="connected"`,
+		"openiot_presence_skipped_total{",
 	} {
 		if !strings.Contains(body, want) {
 			t.Errorf("指标输出缺少 %q", want)

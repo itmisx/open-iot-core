@@ -634,6 +634,57 @@ SAN 与拨号名字不一致时，验的才真是「按 CommonName 认身份」�
     两条教训：**修法是把窗口关掉，不是把缓冲改小再赌一次**；而**判据只能是
     源码**（时序用例在开发机上几乎总是赶上，证明不了这件事）。
 
+32. **设备上下线事件（presence）是事件总线的第四个消费者，而它在 2026-11-29
+    之前只存在于注释里**（OBS-010、OBS-163 至 OBS-169）。`events` 包的包注释、
+    `broker/emit.go` 的文件注释与 ARCH-035 都写着「四个消费者：**`$aws/events`
+    保留主题**、控制台实时流、审计日志、指标聚合」，主题分类、路由表与用例
+    也都认得这个形状——而没有一行代码往上面发过东西。**订阅它不报错也收不到**，
+    这比直接拒绝订阅更难发现，也是本文件第 25 条（配置面不许有没接线的旋钮）
+    那个形状在文档与注释上的版本。
+
+    四条改动时要记住的约束：
+
+    - **`disconnected` 只对真的上线过的连接发**（判据是连接事件的
+      `WasOnline`，取 `conn.acked`）。CONNECT 走到创建会话运行时之后才被拒的
+      连接同样产出 `ConnClosed` 事件，而它从未在线——发出去就是一条没有对应
+      `connected` 的 `disconnected`，而订阅方正是靠这两条配对维护「谁在线」。
+    - **「设备自己走的」与「连接掉了」在原因码上分不出来**：两者都落到
+      `NormalDisconnection`（`handleDisconnect` 与 `closeGraceful`），所以
+      `CLIENT_INITIATED_DISCONNECT` 与 `CONNECTION_LOST` 靠 `ClientDisconnect`
+      这个标记位。它记在 `closedRC` 的高位上（conn 的大小有门禁上限），
+      **置位必须在 `close` 之后**——`close` 里那一步是 `Store` 而不是 `Or`。
+    - **跨节点只对通配符订阅成立**（OBS-166）。presence 主题是扁平的保留主题，
+      按 ARCH-017 只有通配符进兴趣表，`.../connected/<某个 clientId>` 这种精确
+      订阅只能收到本节点的设备——与第 20 条那个踩过一次的形状同一条。判据是
+      `tests/cluster/run.sh` 里订阅在 b、设备连 a 的那一段（TST-259），拿同节点
+      证明不了它（第 19 条）。
+    - **丢失要靠 `presence_*` 指标看，不能看 `events_dropped_total`**：后者按
+      事件类型分标签，而连接事件还有控制台 SSE 这个订阅者、它跟不上是常态，
+      于是两件事在那个指标上一模一样（与第 29 条审计那次同一个教训）。另外
+      presence 走在采样闸门**之后**，给 `KindConn` 配上采样就等于按比例丢上下线
+      事件而订阅方看不出来——`mustKeep` 对连接事件只豁免被拒的那些。
+
+    - **节点关闭时不补发 `disconnected`**（OBS-170）。`shutdown` 先 `bgStop()`
+      再 `brk.Close()`，而断开事件是后者逐条驱逐连接时才产出的——那时消费者
+      的 ctx 已经取消。这是刻意的：要让它活到 broker 关完就得把它从 `bgStop`
+      的范围里挪出去，而那正是 `shutdown` 里「不先取消就会把等待拖到超时」
+      那段注释拦的事；而且硬杀本来也不会有这些事件。所以**「谁在线」不能只由
+      presence 的两条事件配对决定**，这一条写进了两份 README 的已知边界。
+
+    - **这类「对齐外部契约」的功能，判据是对方的文档，不是记忆**（OBS-172）。
+      本轮按记忆写出的实现有一处真缺陷：`versionNumber` 取了事件总线的 `Seq`，
+      而 AWS 文档写明**同一次连接的上线与下线带同一个 versionNumber**（它按
+      连接递增），于是按 AWS 样例写的订阅方会把一次连接读成两次——而用例
+      还反向断言了「严格递增」。另有四处断言不准确（见 OBS-172）。它与第 13
+      条是同一条教训的两面：那条说「自对自的用例证明不了签名」，这条说
+      **用例再多也证明不了「我们抄对了 AWS 的语义」**。改这块之前先打开
+      `docs.aws.amazon.com/iot/latest/developerguide/life-cycle-events.html`。
+
+    OBS-011 的订阅事件（`$aws/events/subscriptions/...`）与 AWS 的第三个
+    presence 主题 `$aws/events/presence/connect_failed/{clientId}`（OBS-171）
+    **都还没有**，事件源早就有了（前者是 `emitSub`，后者是被拒的连接事件），
+    缺的只是同形的消费者。不要把这一条读成「保留主题事件都有了」。
+
 ## 7. 实现状态
 
 状态记录截至 2026-10-31。推进顺序见 `docs/TODO.md` 第 5 节，当前边界见
@@ -723,6 +774,11 @@ AUTH-077）。响应形状由 `TestAWSCompatGolden` 钉住（ARCH-056、ARCH-076
 - 控制面追踪可经 `otel` 导出为 OTLP/HTTP JSON（OBS-140 至 OBS-142），默认
   关闭。
 - 设备时间线读取 `events.jsonl`（API-121、OBS-145）。
+- **设备上下线经 `$aws/events/presence/{connected|disconnected}/{clientId}`
+  投给订阅方**（OBS-010、OBS-163 至 OBS-168，2026-11-29），负载与 AWS IoT Core
+  的两种形状一致。订阅方要有对应的 `iot:Subscribe` 与 `iot:Receive`；**跨节点
+  只对通配符订阅成立**，边界与改动约束见第 6 节第 32 条。OBS-011 的订阅事件
+  （`$aws/events/subscriptions/...`）仍未实现。
 
 ### 7.5 控制台
 
