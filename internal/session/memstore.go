@@ -187,7 +187,12 @@ func (m *MemStore) ClaimQueued(st *State) ([]QueuedMsg, error) {
 		// 领取的语义是「把已有的离线队列挪进检查点」，没有记录就没有队列可
 		// 领——而无条件写回等于把一条删掉的会话复活（MQTT-142 同一形状）。
 		// checkWriteEpoch 对「当前没有记录」返回 nil，所以这一步必须自己判。
-		return nil, nil
+		//
+		// **返回的是调用方那份 PendingQueued，不是 nil。** 调用方拿这个返回值
+		// 去 ReplaceQueued，回 nil 就等于把运行时里已恢复的那批消息清掉——
+		// 「记录不见了」于是变成「消息丢了」。持久实现走的是 sessionOpClaim
+		// 的无操作分支，自然返回同一份，两边必须一致。
+		return cloneQueued(st.PendingQueued), nil
 	}
 	next := st.Clone()
 	next.PendingQueued = append(next.PendingQueued, cloneQueued(cur.Queued)...)

@@ -290,3 +290,49 @@ func TestFailedClaimStartsExpiryWithoutLosingBacklog(t *testing.T) {
 		})
 	}
 }
+
+// TestQoS2ReplayDoesNotClobberRetained 钉住「未完成的 QoS 2 在恢复后重放时
+// 不改 retained」。
+//
+// 场景是崩溃恢复：pending 记录里躺着一条 retain 消息，崩溃之后别人往同一个
+// 主题写了新值，然后原设备重连并重发那条 PUBLISH。重放若再调一次
+// NextVersion，它拿到的版本号比新值**更大**，于是旧值覆盖新值，而且这个
+// 错误的值还会经 mesh 广播盖掉其他节点上的正确值（MQTT-123 的覆盖判据就是
+// 「版本更大才覆盖」）。重复投递一次是 QoS 语义允许的，retained 回退不是。
+func TestQoS2ReplayDoesNotClobberRetained(t *testing.T) {
+	r := newPolicyRig(t, policyFull, nil)
+	const topic = "$aws/things/replay-pub/retain"
+
+	// 崩溃之前留下的持久镜像：标识已登记、负载在 pending 里、还没销账。
+	st := &session.State{ClientID: "replay-pub", Epoch: 1, ExpiryInterval: 3600, ProtoVer: 5,
+		InboundUnacked: []uint16{9},
+		InboundPending: []session.InboundPublish{{PacketID: 9, Message: session.QueuedMsg{
+			Topic: topic, Payload: []byte("stale"), QoS: 2, Retain: true}}}}
+	if err := r.sess.Save(context.Background(), st); err != nil {
+		t.Fatal(err)
+	}
+
+	// 崩溃之后，别人往同一个主题写了新值。
+	writer := r.dial(ConnInfo{})
+	writer.connect("replay-pub-writer", true)
+	if rc := writer.publish(topic, "fresh", packet.QoS1, true); rc.IsError() {
+		t.Fatalf("写入新的 retained 失败: %s", rc)
+	}
+	syncConn(writer)
+
+	// 原设备重连并重发那条 PUBLISH：投递要续上，retained 不许动。
+	pub := r.dial(ConnInfo{})
+	pub.connect("replay-pub", false)
+	pub.send(&packet.Publish{Topic: []byte(topic), Payload: []byte("stale"),
+		QoS: packet.QoS2, PacketID: 9, Dup: true, Retain: true})
+	pub.expect(packet.PUBREC)
+
+	got := r.b.opt.Router.RetainedFor([]byte(topic))
+	if len(got) != 1 {
+		t.Fatalf("retained 条数 = %d，期望 1", len(got))
+	}
+	if string(got[0].Payload) != "fresh" {
+		t.Fatalf("retained = %q，期望 \"fresh\"；重放把旧值写回去了，"+
+			"而它拿到的版本号更大，这个错误会经 mesh 盖掉别的节点", got[0].Payload)
+	}
+}

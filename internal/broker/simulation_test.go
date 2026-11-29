@@ -728,6 +728,24 @@ func (s *sim) checkInvariants(step int) {
 	// 最后一行就是罪魁。
 	s.checkSubscriptionAccounting(step)
 
+	// **待发字节预算的记账不在这里查，查不到。**
+	//
+	// 试过并撤掉了：在线待发队列只在「在途窗口满」时才非空，而模拟用的是
+	// 默认配额（newRig 第三参 nil），窗口大到永远不满；离线入队进的是存储
+	// 而不是运行时队列，重连后 flushQueued 领回来又被 promoteQueued 立刻
+	// 排空。实测 want 与 got 在整个门禁种子集上**恒为 0**，于是断言永远成立
+	// ——把两个真实缺陷（BindQueueBudget 与 AdoptQueued 漏转移字节记账）都
+	// 改回去，模拟仍然全绿。
+	//
+	// 留一条进不去的断言比不留更糟：它会让人以为模拟覆盖了预算记账
+	// （与 §6.3 那条「锚点找不到时返回空串会让后续断言全部通过」同一形状）。
+	// 要让它生效得把 outbound_inflight 调小，而那会改变整个模拟的行为分布、
+	// 动摇 TST-050 至 TST-058 的既有覆盖，不值得。
+	//
+	// 真正的判据是两条双向验证过的单元测试：
+	// session.TestQueuedBytesInvariantSurvivesBindAndAdopt 与
+	// session.TestPerSessionByteLimitSurvivesAdopt。
+
 	// TST-058：会话状态可序列化并往返相等。抽一个查，不必每个都查。
 	s.checkSessionRoundTrip(step)
 }

@@ -525,9 +525,9 @@ func (c *conn) enqueue(bytes []byte) error {
 	}
 	out := session.Outbound{Bytes: bytes}
 	if c.rt == nil {
-		// CONNACK 之前还没有会话运行时，直接写出。
-		_, err := c.nc.Write(out.Bytes)
-		return err
+		// CONNACK 之前还没有会话运行时，直接写出——同样要带写超时，
+		// 理由见 writeDirect。
+		return c.writeDirect(out.Bytes, c.b.opt.WriteTimeout)
 	}
 	// 队列满时怎么处置由调用方决定：自己的读协程可以直接拆解，别人的
 	// 协程只能 evict。错放在这里会让投递路径在发布者的协程上跑完整的
@@ -545,7 +545,39 @@ func (c *conn) sendDirect(p packet.Packet) {
 	if err != nil || !c.packetSizeAllowed(len(buf)) {
 		return
 	}
-	_, _ = c.nc.Write(buf)
+	_ = c.writeDirect(buf, c.b.opt.WriteTimeout)
+}
+
+// writeDirect 同步写出一个已编码的报文，绕过出站队列与写出池。
+//
+// **必须设写超时。** 这是本仓库付过三次代价的那个形状：压测器的发布侧不设
+// 写超时会在服务端被打满时永久卡住（§6.20），自定义 raft 传输层不逐帧设写
+// 超时会让 leader 从此不再跟某个跟随者说话（CLU-119）。这里的调用方全在
+// 连接自己的读协程上（CONNACK、拒绝用的 CONNACK、close 的 DISCONNECT），
+// 一个把 TCP 接收窗口压到 0 的客户端就能让这次写永不返回——于是那条协程、
+// 它占的连接配额与整个 cleanup 一起卡住，既不报错也不超时。
+//
+// 三处直写此前是三种做法：evict 有 1 秒超时、CONNACK 有 WriteTimeout、
+// 而 sendDirect 与 enqueue 的 rt==nil 分支一个都没有。统一到这里。
+// 超时时长由调用方给：外部协程（evict）不该等上 WriteTimeout 那么久。
+func (c *conn) writeDirect(buf []byte, timeout time.Duration) error {
+	if timeout <= 0 {
+		timeout = defaultWriteTimeout
+	}
+	// contract:allow-time-now 写超时，不参与消息排序
+	if err := c.nc.SetWriteDeadline(time.Now().Add(timeout)); err != nil {
+		return err
+	}
+	n, err := c.nc.Write(buf)
+	// 清掉截止时间：这条连接后续的写由写出池按它自己的超时管。
+	_ = c.nc.SetWriteDeadline(time.Time{})
+	if err != nil {
+		return err
+	}
+	if n != len(buf) {
+		return io.ErrShortWrite
+	}
+	return nil
 }
 
 // allocPacketID 分配一个非零、且不与在途表冲突的出站报文标识符。
@@ -646,11 +678,12 @@ func (c *conn) evict(rc reason.Code, why cluster.EvictReason) {
 	}
 	c.evictWhy.Store(uint32(why) + 1)
 	// 编码到局部缓冲；外部协程不共享连接读协程的任何可变缓冲。
+	//
+	// 超时刻意比 WriteTimeout 短：这一段跑在**别人的**协程上（投递路径、
+	// 管理面踢出），不该让它为一个卡死的对端等满写超时。
 	if c.ver == packet.V5 && rc != reason.NormalDisconnection {
 		if buf, err := c.disconnectPacket(rc).EncodeTo(nil, c.ver); err == nil && c.packetSizeAllowed(len(buf)) {
-			// contract:allow-time-now 写超时，不参与排序
-			_ = c.nc.SetWriteDeadline(time.Now().Add(time.Second))
-			_, _ = c.nc.Write(buf)
+			_ = c.writeDirect(buf, time.Second)
 		}
 	}
 	_ = c.nc.Close()
@@ -835,9 +868,12 @@ func (c *conn) packetSizeAllowed(size int) bool {
 	return true
 }
 
-// sendConnack runs before acked is set, so no delivery writer can use this
-// connection yet. A bounded synchronous write also orders direct failure replies
-// after CONNACK when backlog recovery immediately rejects the connection.
+// sendConnack 同步写出 CONNACK。
+//
+// 它跑在 acked 置位之前，所以此刻没有任何投递协程会用这条连接——connect.go
+// 里也只有这一处发包（拒绝用的是 sendDirect），因此绕过出站队列不会把顺序
+// 弄反。走同步写而不是入队，是为了让「紧随其后的恢复失败 DISCONNECT」一定
+// 排在 CONNACK 后面：CONNACK 必须是服务端发出的第一个报文（MQTT-3.2.0-1）。
 func (c *conn) sendConnack(p *packet.Connack) error {
 	buf, err := p.EncodeTo(nil, c.ver)
 	if err != nil {
@@ -846,17 +882,5 @@ func (c *conn) sendConnack(p *packet.Connack) error {
 	if !c.packetSizeAllowed(len(buf)) {
 		return errPeerPacketTooLarge
 	}
-	// contract:allow-time-now handshake write deadline, not message ordering
-	if err := c.nc.SetWriteDeadline(time.Now().Add(c.b.opt.WriteTimeout)); err != nil {
-		return err
-	}
-	n, err := c.nc.Write(buf)
-	_ = c.nc.SetWriteDeadline(time.Time{})
-	if err != nil {
-		return err
-	}
-	if n != len(buf) {
-		return io.ErrShortWrite
-	}
-	return nil
+	return c.writeDirect(buf, c.b.opt.WriteTimeout)
 }

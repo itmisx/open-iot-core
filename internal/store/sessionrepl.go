@@ -741,9 +741,15 @@ func (s *SessionStore) sessionCmdOps(r kvReader, cmd *sessionCmd,
 	case sessionOpClaim:
 		// 记录必须仍然在：领取是「把已有的离线队列挪进检查点」，而 saveOps
 		// 不要求记录存在，于是与过期清理或 clean start 的 Delete 竞争时会把
-		// 一条已删掉的会话写回来（内存实现里的同一处修在 MemStore.ClaimQueued）。
+		// 一条已删掉的会话写回来（MQTT-142 同一形状）。
+		//
+		// 不在就是**无操作**，不是 stale：回 stale 会让 ClaimQueued 报
+		// ErrStaleEpoch，而调用方把它当存储故障断开连接——内存实现对同一
+		// 情形是「没有队列可领，继续」。三个实现必须一致，否则 broker 的
+		// 用例在内存实现上全绿而集群里是另一套语义（与 checkWriteEpoch
+		// 的注释同一条理由）。
 		if _, found, perr := s.peek(r, cmd.ClientID); perr != nil || !found {
-			return nil, sessionResStale, perr
+			return nil, sessionResOK, perr
 		}
 		ops, res, err := s.saveOps(r, cmd)
 		if err != nil || res == sessionResStale {
@@ -1818,39 +1824,48 @@ func (s *SessionStore) enqueueBoundedOps(r kvReader, cmd *sessionCmd) ([]Op, uin
 	if !found || st.Epoch != cmd.Epoch {
 		return nil, sessionResStale, nil
 	}
-	count, bytes, err := measureQueued(r, cmd.ClientID)
+	count, bytes, last, err := measureQueued(r, cmd.ClientID)
 	if err != nil {
 		return nil, 0, err
 	}
 	enc, err := json.Marshal(cmd.Msg)
 	if err != nil {
-		return nil, 0, err
+		return nil, 0, fmt.Errorf("store: 编码离线消息失败: %w", err)
 	}
 	if err := session.CheckQueuedAdmission(cmd.QueueLimit,
 		count+1, bytes+len(enc), st.PendingQueued); err != nil {
 		return nil, sessionResStale, nil
 	}
-	return s.enqueueOps(r, cmd)
+	// 不转调 enqueueOps：它会把同一次前缀扫描（取末序号）与同一次编码再做
+	// 一遍，而这里两样都已经有了。apply 侧因此与不带限额那条路径付同样的
+	// I/O——加限额不该顺带加一倍扫描。序号仍在**应用时**由当前状态推出
+	// （enqueueOps 里那段说明讲了为什么不能由提案方分配）。
+	return []Op{{
+		Kind: OpSet, Key: queuedKey(cmd.ClientID, last+1), Value: enc,
+	}}, sessionResOK, nil
 }
 
-// measureQueued 数出一个 clientId 在存储里的离线消息条数与总字节数。
+// measureQueued 一次前缀扫描拿出离线消息的条数、总字节数与末序号。
 //
-// 只看键长与 value 长度，**不解码 value**：键是 prefix+8 字节序号，所以
-// 一次前缀扫描就拿到两个数，而且不付 JSON 解码的代价（appendQueuedLocked
-// 为了取序号做的也是同一种扫描）。理由见 session.CheckQueuedAdmission。
-func measureQueued(r kvReader, clientID string) (int, int, error) {
+// 只看键长与 value 长度，**不解码 value**：键是 prefix+8 字节序号。理由见
+// session.CheckQueuedAdmission——这条判定在发布路径上，按 value 解码会把
+// 累计 O(N²) 的成本加回来。
+func measureQueued(r kvReader, clientID string) (int, int, uint64, error) {
 	prefix := queuedPrefix(clientID)
 	n, bytes := 0, 0
+	var last uint64
 	if err := r.Scan(prefix, func(key, value []byte) bool {
 		if len(key) == len(prefix)+8 {
 			n++
 			bytes += len(value)
+			// Scan 的约定是升序，所以最后看到的那个就是末序号。
+			last = binary.BigEndian.Uint64(key[len(prefix):])
 		}
 		return true
 	}); err != nil {
-		return 0, 0, err
+		return 0, 0, 0, err
 	}
-	return n, bytes, nil
+	return n, bytes, last, nil
 }
 
 func (r *ReplicatedSessionStore) SaveResumed(_ context.Context, st, expected *session.State, liveEpoch cluster.Epoch) error {
@@ -1899,7 +1914,7 @@ func (s *SessionStore) saveQueuedBoundedOps(r kvReader, cmd *sessionCmd) ([]Op, 
 	if err != nil || res == sessionResStale {
 		return ops, res, err
 	}
-	count, bytes, err := measureQueued(r, cmd.ClientID)
+	count, bytes, _, err := measureQueued(r, cmd.ClientID)
 	if err != nil {
 		return nil, 0, err
 	}

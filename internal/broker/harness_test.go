@@ -391,6 +391,48 @@ func (f *faultySessions) SaveResumed(ctx context.Context, st, expected *session.
 	return f.MemStore.SaveResumed(ctx, st, expected, liveEpoch)
 }
 
+// 下面三个也要包起来。
+//
+// armWriteFailure 这个名字说的是「写入会失败」，而漏掉任何一个写方法就
+// 让它变成一个**静默无效**的开关：用它测 ClaimQueued 或 MarkDisconnected
+// 的失败路径时，调用落到嵌入的 MemStore 上正常成功，于是测试绿、而被测
+// 的那条分支一次都没跑到。这与 §6.3 里「源码切片锚点找不到时返回空串会
+// 让后续断言全部通过」是同一个形状。
+func (f *faultySessions) ClaimQueued(st *session.State) ([]session.QueuedMsg, error) {
+	if fn := f.onSave.Load(); fn != nil {
+		(*fn)(st.ClientID)
+	}
+	if f.fail.Load() {
+		return nil, errSessionWriteFailed
+	}
+	if f.stale.Load() {
+		return nil, cluster.ErrStaleEpoch
+	}
+	return f.MemStore.ClaimQueued(st)
+}
+
+func (f *faultySessions) MarkDisconnected(clientID string, epoch cluster.Epoch, nowMs int64) error {
+	if f.fail.Load() {
+		return errSessionWriteFailed
+	}
+	if f.stale.Load() {
+		return cluster.ErrStaleEpoch
+	}
+	return f.MemStore.MarkDisconnected(clientID, epoch, nowMs)
+}
+
+func (f *faultySessions) AppendQueuedBounded(clientID string, msg session.QueuedMsg,
+	limit int, epoch cluster.Epoch,
+) error {
+	if f.fail.Load() {
+		return errSessionWriteFailed
+	}
+	if f.stale.Load() {
+		return cluster.ErrStaleEpoch
+	}
+	return f.MemStore.AppendQueuedBounded(clientID, msg, limit, epoch)
+}
+
 func (f *faultySessions) Replace(ctx context.Context, st *session.State) error {
 	if f.fail.Load() {
 		return errSessionWriteFailed

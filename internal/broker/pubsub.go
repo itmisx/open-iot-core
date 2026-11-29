@@ -279,7 +279,8 @@ func (c *conn) handlePublish(pp *packet.Publish) error {
 	if pp.QoS == packet.QoS2 && c.rt.HasInbound(pp.PacketID) {
 		if pending, ok := c.rt.PendingInbound(pp.PacketID); ok {
 			return c.finishPublish(ctx, pp, &router.Message{Topic: pending.Topic, Payload: pending.Payload,
-				Props: pending.Props, QoS: pending.QoS, Retain: pending.Retain, ExpiryUnixMs: pending.ExpiryUnixMs})
+				Props: pending.Props, QoS: pending.QoS, Retain: pending.Retain,
+				ExpiryUnixMs: pending.ExpiryUnixMs}, true)
 		}
 		return c.send(&packet.Ack{Kind: packet.PUBREC, PacketID: pp.PacketID})
 	}
@@ -347,7 +348,7 @@ func (c *conn) handlePublish(pp *packet.Publish) error {
 		}
 	}
 
-	return c.finishPublish(ctx, pp, msg)
+	return c.finishPublish(ctx, pp, msg, false)
 }
 
 // finishPublish 完成一条已被接受的发布：改 retained、路由、跑保留主题服务，
@@ -364,8 +365,27 @@ func (c *conn) handlePublish(pp *packet.Publish) error {
 //
 // 发布者只为**自己**的失败负责：入站 QoS 2 的登记与销账写不进去时才拒绝
 // 它（acceptInbound 与下面的 checkpoint），因为那一份是它自己的会话状态。
-func (c *conn) finishPublish(ctx context.Context, pp *packet.Publish, msg *router.Message) error {
-	if msg.Retain {
+//
+// replay 为真表示这是一条未完成的 QoS 2 在恢复后由重发的 PUBLISH 续上
+// （见 handlePublish 的 PendingInbound 分支）。
+func (c *conn) finishPublish(ctx context.Context, pp *packet.Publish,
+	msg *router.Message, replay bool,
+) error {
+	// **重放不碰 retained。**
+	//
+	// Retained().Set 的覆盖判据是「版本更大才覆盖」（MQTT-123 的 Lamport
+	// 时钟），而 NextVersion 每次调用都往上走。于是一条重放的旧消息会拿到
+	// 一个**更大**的版本号，把崩溃之后别人写进去的新值覆盖掉——而且因为
+	// 版本号更大，这个错误的值还会经 mesh 广播盖掉其他节点上的正确值。
+	// 代价不对称：重复投递一次是 QoS 语义里允许的，而 retained 回退是
+	// 持久的错误状态且不报错（SeedVersion 的注释把这一类叫"实打实的数据
+	// 错误"）。跳过的后果只是 retained 可能缺这一条，下一次发布就修正。
+	//
+	// 正确的修法是把分配到的版本号与负载一起记进 pending，重放时复用它
+	// ——那样覆盖判定自己就会挡住旧值。没有照这个做是因为它要往
+	// session.State 里加字段，而契约 04 限制那个结构是纯数据、且加字段会
+	// 让旧版本读不出新记录（MQTT-147）。记在 PRD MQTT-160。
+	if msg.Retain && !replay {
 		c.b.opt.Router.Retained().Set(msg.Topic, msg, c.b.opt.Router.NextVersion())
 	}
 

@@ -854,6 +854,15 @@ func (b *Broker) register(c *conn) (prev *conn, adopted bool) {
 			held.deliveryMu.Unlock()
 		}
 	}()
+	// 不会活锁：每一轮要么直接退出，要么拿到的是**当前**在位连接的锁，而
+	// 换人需要另一条 CONNECT 走完整个 register，它自己受
+	// connect_rate_per_client（每 clientId 1/秒，QTA-028）限速。
+	//
+	// 等待发生在**索引锁之外**，这一点是 MQTT-144 的教训：持有 prev 的
+	// deliveryMu 的那些路径（flushQueued 的领取、trackAndSendLocked 的检查点）
+	// 在集群下是一轮共识，若压在索引写锁上等，这个分片（1/256 的 clientId）
+	// 上所有设备的投递会一起停住——而 deliverTo 每投一条都要 b.lookup。
+	// 放在锁外，等的只有本次 CONNECT 自己。
 	clients.mu.Lock()
 	defer clients.mu.Unlock()
 	for {

@@ -101,6 +101,14 @@ type QueueBudget struct {
 
 func NewQueueBudget(limit int64) *QueueBudget { return &QueueBudget{limit: limit} }
 func (b *QueueBudget) Used() int64            { return b.used.Load() }
+
+// release 与 reserve 对称。直接写 used.Add(-n) 散落在四处时，看不出哪一处
+// 该配哪一处；归还走一个命名方法，漏配就看得出来。
+func (b *QueueBudget) release(n int64) {
+	if n != 0 {
+		b.used.Add(-n)
+	}
+}
 func (b *QueueBudget) reserve(n int64) bool {
 	for {
 		old := b.used.Load()
@@ -115,9 +123,15 @@ func (b *QueueBudget) reserve(n int64) bool {
 
 type Runtime struct {
 	queueBudget *QueueBudget
-	queueCharge int64
-	// queuedBytes 是 state.Queued 当前占用的估算字节数，增量维护。
-	// 它与 queueCharge 的区别是后者只在绑定了节点预算时才记账。
+	// queuedBytes 是 state.Queued 的估算总字节数，增量维护。
+	//
+	// **不变量：它恒等于 state.Queued 里每条 queuedBytes(m) 之和。** 绑定了
+	// 节点预算时，这个数同时就是已向预算 reserve 的量——此前这两件事是两个
+	// 字段（queuedBytes 与 queueCharge），而它们在同样的点增减、只在
+	// queueBudget 为 nil 时才不同。合成一个是因为分两个漏过：BindQueueBudget
+	// 与 AdoptQueued 都只更新了 queueCharge，于是**恢复重连与本地接管这两条
+	// 主路径上每会话 16 MiB 的上限完全不生效**（queuedBytes 停在 0，而队列里
+	// 已经有接管或恢复来的消息）。少一个字段就少一类漏更新。
 	queuedBytes int64
 	// state 在 Runtime 存续期间由其独占修改，外部只能经本类型的方法访问。
 	state *State
@@ -142,11 +156,18 @@ func NewRuntime(st *State, conn net.Conn, outBuf int) *Runtime {
 	if outBuf <= 0 {
 		outBuf = 64
 	}
-	return &Runtime{
+	r := &Runtime{
 		state:  st,
 		conn:   conn,
 		outCap: outBuf,
 	}
+	// 从出生起维持 queuedBytes 的不变量。恢复会话时 st.Queued 已经有内容
+	// （CONNECT 把 PendingQueued 搬进来），不在这里算的话第一次 Push 之前
+	// 它都是 0，每会话上限就按空队列判。遍历的长度受条数上限封顶。
+	for _, m := range st.Queued {
+		r.queuedBytes += int64(queuedBytes(m))
+	}
+	return r
 }
 
 // State 返回底层状态的只读视图。
@@ -490,11 +511,8 @@ func (r *Runtime) PushQueuedBounded(e cluster.Epoch, m QueuedMsg, limit int) err
 	if r.queuedBytes+charge > MaxQueuedBytes {
 		return ErrQueuedFull
 	}
-	if r.queueBudget != nil {
-		if !r.queueBudget.reserve(charge) {
-			return ErrQueuedFull
-		}
-		r.queueCharge += charge
+	if r.queueBudget != nil && !r.queueBudget.reserve(charge) {
+		return ErrQueuedFull
 	}
 	r.queuedBytes += charge
 	m.Payload = append([]byte(nil), m.Payload...)
@@ -565,8 +583,7 @@ func (r *Runtime) PopQueued(e cluster.Epoch) (QueuedMsg, bool) {
 	n := int64(queuedBytes(m))
 	r.queuedBytes -= n
 	if r.queueBudget != nil {
-		r.queueBudget.used.Add(-n)
-		r.queueCharge -= n
+		r.queueBudget.release(n)
 	}
 	r.state.Queued[0] = QueuedMsg{}
 	r.state.Queued = r.state.Queued[1:]
@@ -581,8 +598,7 @@ func (r *Runtime) TakeQueued(e cluster.Epoch) []QueuedMsg {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	q := r.state.Queued
-	r.releaseQueueCharge()
-	r.queuedBytes = 0
+	r.releaseQueueBudget()
 	r.state.Queued = nil
 	return q
 }
@@ -616,14 +632,13 @@ func (r *Runtime) ReplaceQueued(e cluster.Epoch, msgs []QueuedMsg) error {
 		next += int64(queuedBytes(m))
 	}
 	if r.queueBudget != nil {
-		delta := next - r.queueCharge
+		delta := next - r.queuedBytes
 		if delta > 0 && !r.queueBudget.reserve(delta) {
 			return ErrQueuedFull
 		}
 		if delta < 0 {
-			r.queueBudget.used.Add(delta)
+			r.queueBudget.release(-delta)
 		}
-		r.queueCharge = next
 	}
 	r.queuedBytes = next
 	r.state.Queued = msgs
@@ -674,7 +689,7 @@ func (r *Runtime) Close(nowUnixMs int64, why cluster.EvictReason) error {
 		conn, fn := r.conn, r.onClose
 		r.conn = nil
 		r.detached = true
-		r.releaseQueueCharge()
+		r.releaseQueueBudget()
 		r.queueBudget = nil
 		r.state.DisconnectUnixMs = nowUnixMs
 		r.mu.Unlock()
@@ -765,24 +780,24 @@ func (r *Runtime) BindQueueBudget(b *QueueBudget) error {
 	if r.queueBudget != nil {
 		return nil
 	}
-	var n int64
-	for _, m := range r.state.Queued {
-		n += int64(queuedBytes(m))
-	}
-	if b != nil && !b.reserve(n) {
+	// 直接用 queuedBytes：它从 NewRuntime 起就等于队列总字节，不必再遍历
+	// 一遍（遍历过还得记得把结果同时写回这个字段，而漏写正是上一版的缺陷）。
+	if b != nil && !b.reserve(r.queuedBytes) {
 		return ErrQueuedFull
 	}
 	r.queueBudget = b
-	if b != nil {
-		r.queueCharge = n
-	}
 	return nil
 }
-func (r *Runtime) releaseQueueCharge() {
+
+// releaseQueueBudget 把本运行时占的预算全额归还并把记账归零。
+//
+// 调用方必须在此之后让队列也变空或交给别人（TakeQueued 清空、AdoptQueued
+// 转交、Close 之后不再有入队）——否则记账与队列内容就不一致了。
+func (r *Runtime) releaseQueueBudget() {
 	if r.queueBudget != nil {
-		r.queueBudget.used.Add(-r.queueCharge)
+		r.queueBudget.release(r.queuedBytes)
 	}
-	r.queueCharge = 0
+	r.queuedBytes = 0
 }
 
 // AdoptQueued 在本地接管时把现有积压**连同它已占的预算**一起转过来。
@@ -802,10 +817,12 @@ func (r *Runtime) AdoptQueued(e cluster.Epoch, prev *Runtime) error {
 	if r.queueBudget != nil && r.queueBudget != prev.queueBudget {
 		return ErrQueuedFull
 	}
-	r.releaseQueueCharge()
+	r.releaseQueueBudget()
 	r.queueBudget = prev.queueBudget
-	r.queueCharge = prev.queueCharge
-	prev.queueCharge = 0
+	// 队列与它的字节记账必须一起过来。只转预算占用、不转 queuedBytes 的那
+	// 一版让接管后的每会话上限按空队列判（见 queuedBytes 的不变量说明）。
+	r.queuedBytes = prev.queuedBytes
+	prev.queuedBytes = 0
 	r.state.Queued = prev.state.Queued
 	prev.state.Queued = nil
 	return nil
