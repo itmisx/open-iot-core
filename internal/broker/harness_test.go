@@ -365,6 +365,32 @@ func (f *faultySessions) Save(ctx context.Context, st *session.State) error {
 	return f.MemStore.Save(ctx, st)
 }
 
+func (f *faultySessions) SaveQueuedBounded(ctx context.Context, st *session.State, limit int) error {
+	if fn := f.onSave.Load(); fn != nil {
+		(*fn)(st.ClientID)
+	}
+	if f.fail.Load() {
+		return errSessionWriteFailed
+	}
+	if f.stale.Load() {
+		return cluster.ErrStaleEpoch
+	}
+	return f.MemStore.SaveQueuedBounded(ctx, st, limit)
+}
+
+func (f *faultySessions) SaveResumed(ctx context.Context, st, expected *session.State, liveEpoch cluster.Epoch) error {
+	if fn := f.onSave.Load(); fn != nil {
+		(*fn)(st.ClientID)
+	}
+	if f.fail.Load() {
+		return errSessionWriteFailed
+	}
+	if f.stale.Load() {
+		return cluster.ErrStaleEpoch
+	}
+	return f.MemStore.SaveResumed(ctx, st, expected, liveEpoch)
+}
+
 func (f *faultySessions) Replace(ctx context.Context, st *session.State) error {
 	if f.fail.Load() {
 		return errSessionWriteFailed

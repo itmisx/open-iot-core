@@ -463,3 +463,97 @@ func decodeSession(raw []byte) (*session.State, error) {
 	}
 	return rec.State, nil
 }
+
+// ClaimQueued commits the checkpoint and removal in one local transaction.
+func (s *SessionStore) ClaimQueued(st *session.State) ([]session.QueuedMsg, error) {
+	lane := s.lane(st.ClientID)
+	lane.Lock()
+	defer lane.Unlock()
+	msgs, err := s.loadQueued(st.ClientID)
+	if err != nil {
+		return nil, err
+	}
+	upTo, err := s.lastQueuedSeq(s.kv, st.ClientID)
+	if err != nil {
+		return nil, err
+	}
+	next := st.Clone()
+	next.Queued = nil
+	next.PendingQueued = append(next.PendingQueued, msgs...)
+	ops, res, err := s.sessionCmdOps(s.kv, &sessionCmd{Op: sessionOpClaim, ClientID: st.ClientID, State: next, UpTo: upTo}, nil)
+	if err != nil {
+		return nil, err
+	}
+	if res == sessionResStale {
+		return nil, cluster.ErrStaleEpoch
+	}
+	if err := s.kv.Batch(ops, false); err != nil {
+		return nil, err
+	}
+	return next.PendingQueued, nil
+}
+
+func (s *SessionStore) MarkDisconnected(clientID string, epoch cluster.Epoch, nowMs int64) error {
+	lane := s.lane(clientID)
+	lane.Lock()
+	defer lane.Unlock()
+	ops, res, err := s.disconnectOps(s.kv, &sessionCmd{
+		ClientID: clientID, Epoch: epoch, NowMs: nowMs})
+	if err != nil {
+		return err
+	}
+	if res == sessionResStale {
+		return cluster.ErrStaleEpoch
+	}
+	return s.kv.Batch(ops, false)
+}
+
+func (s *SessionStore) SaveResumed(_ context.Context, st, expected *session.State, liveEpoch cluster.Epoch) error {
+	cmd := sessionCmd{ClientID: st.ClientID, State: st, LiveEpoch: liveEpoch}
+	if !liveEpoch.Valid() {
+		token, terr := session.CheckpointToken(expected)
+		if terr != nil {
+			return terr
+		}
+		cmd.Checkpoint = &token
+	}
+	lane := s.lane(st.ClientID)
+	lane.Lock()
+	defer lane.Unlock()
+	ops, res, err := s.resumeOps(s.kv, &cmd)
+	if err != nil {
+		return err
+	}
+	if res == sessionResStale {
+		return session.ErrCheckpointChanged
+	}
+	return s.kv.Batch(ops, false)
+}
+
+func (s *SessionStore) AppendQueuedBounded(clientID string, msg session.QueuedMsg, limit int, epoch cluster.Epoch) error {
+	lane := s.lane(clientID)
+	lane.Lock()
+	defer lane.Unlock()
+	ops, res, err := s.enqueueBoundedOps(s.kv, &sessionCmd{ClientID: clientID, Msg: &msg, QueueLimit: limit, Epoch: epoch})
+	if err != nil {
+		return err
+	}
+	if res == sessionResStale {
+		return session.ErrQueuedFull
+	}
+	return s.kv.Batch(ops, false)
+}
+
+func (s *SessionStore) SaveQueuedBounded(_ context.Context, st *session.State, limit int) error {
+	lane := s.lane(st.ClientID)
+	lane.Lock()
+	defer lane.Unlock()
+	ops, res, err := s.saveQueuedBoundedOps(s.kv, &sessionCmd{ClientID: st.ClientID, State: st, QueueLimit: limit})
+	if err != nil {
+		return err
+	}
+	if res == sessionResStale {
+		return session.ErrQueuedFull
+	}
+	return s.kv.Batch(ops, false)
+}

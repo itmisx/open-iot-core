@@ -6,6 +6,7 @@ import (
 	"github.com/itmisx/open-iot-core/internal/cluster"
 	"github.com/itmisx/open-iot-core/internal/mqtt/packet"
 	"github.com/itmisx/open-iot-core/internal/quota"
+	"github.com/itmisx/open-iot-core/internal/session"
 )
 
 // enterSessionWrite 确认本连接仍是客户端索引里那一条，并占住它的
@@ -64,9 +65,28 @@ func (c *conn) drainSessionWrites() {
 	s.sessionWriteMu.Unlock() //nolint:staticcheck // SA2001：空临界区即本意
 }
 
-// saveInbound 只在持久 QoS 2 握手改变时同步保存；nil 队列不会覆盖
-// 并发写入的离线消息。QoS 0/1 不为去重付出复制写的代价。
-func (c *conn) saveInbound() error {
+// checkpoint 在确认之前把持久会话的协议状态落盘。
+//
+// 在线积压写进 PendingQueued，与可被其他发布协程并发追加的离线 Queued 分开
+// （见 session.State.PendingQueued 的说明）。非持久会话在这里是空操作——它
+// 的状态只活在运行时与本地路由表里，不产生任何复制写入（CLU-128）。
+func (c *conn) checkpoint() error {
+	if !c.persistSession {
+		return nil
+	}
+	c.retryState().deliveryMu.Lock()
+	defer c.retryState().deliveryMu.Unlock()
+	return c.checkpointLocked()
+}
+
+func (c *conn) checkpointLocked() error {
+	return c.saveCheckpointLocked(false)
+}
+
+func (c *conn) saveCheckpointLocked(bounded bool) error {
+	if c.retryState().preserveCheckpoint {
+		return session.ErrDetached
+	}
 	if !c.persistSession {
 		return nil
 	}
@@ -75,8 +95,34 @@ func (c *conn) saveInbound() error {
 	}
 	defer c.exitSessionWrite()
 	st := c.rt.CloneState()
+	st.PendingQueued = st.Queued
 	st.Queued = nil
+	if bounded {
+		return c.b.opt.Sessions.SaveQueuedBounded(context.Background(), st, c.b.opt.Limiter.Limit(quota.QueuedPerSession))
+	}
 	return c.b.opt.Sessions.Save(context.Background(), st)
+}
+
+// acceptInbound 把「登记这条入站 QoS 2」与「它的检查点」放进同一个临界区，
+// 与本地接管串行。
+//
+// 路由放在释放 deliveryMu **之后**做：这条消息可能投给本客户端自己，而
+// deliverLocked 要取同一把锁。
+func (c *conn) acceptInbound(id uint16, msg session.QueuedMsg) (bool, error) {
+	c.retryState().deliveryMu.Lock()
+	defer c.retryState().deliveryMu.Unlock()
+	if c.closedRC.Load() != 0 || c.b.lookup(c.clientID()) != c {
+		return false, session.ErrDetached
+	}
+	added, err := c.rt.AddPendingInbound(c.epoch, id, msg)
+	if err != nil || !added {
+		return added, err
+	}
+	if err := c.checkpointLocked(); err != nil {
+		c.rt.RemoveInbound(c.epoch, id)
+		return false, err
+	}
+	return true, nil
 }
 
 // dropInbound 撤掉一条入站 QoS 2 去重记录并归还它的额度。
@@ -91,8 +137,8 @@ func (c *conn) dropInbound(id uint16) {
 	}
 	c.releaseInboundQuota(1)
 	// 落盘失败不改变本次拒绝：记录已经不在内存里，盘上那条最坏的后果
-	// 是重连后多做一次去重判定，由下一次 saveInbound 或会话过期收走。
-	_ = c.saveInbound()
+	// 是重连后多做一次去重判定，由下一次 checkpoint 或会话过期收走。
+	_ = c.checkpoint()
 }
 
 func (c *conn) releaseInboundQuota(n int) {
@@ -183,6 +229,8 @@ func (c *conn) releaseSendSlot(id uint16) {
 // 发的终于发了"，不是一次超时重投。记成重试的后果是 armRetry 的退避白白
 // 跳一级（它只看 Retries），而放弃时刻是绝对值、不受影响。
 func (c *conn) resumePendingInflight() {
+	c.retryState().deliveryMu.Lock()
+	defer c.retryState().deliveryMu.Unlock()
 	if c.rt == nil {
 		return
 	}
@@ -193,6 +241,7 @@ func (c *conn) resumePendingInflight() {
 	for _, m := range c.rt.InflightSnapshot() {
 		s.flowMu.Lock()
 		sent := s.sent[m.PacketID]
+		sentCount := len(s.sent)
 		s.flowMu.Unlock()
 		if sent {
 			continue
@@ -201,7 +250,20 @@ func (c *conn) resumePendingInflight() {
 			c.undoInflight(m.PacketID)
 			continue
 		}
+		// 占到的额度要与「真的发出去了」一一对应，理由与判据见
+		// redeliverInflight 里同一处的说明。
+		acquired := false
+		if int64(sentCount) >= c.outboundHeld() {
+			if c.acquireDeficit(1) == 0 {
+				s.pending.Store(true)
+				return
+			}
+			acquired = true
+		}
 		if !c.reserveSendSlot(m.PacketID) {
+			if acquired {
+				c.releaseInflightQuota(1)
+			}
 			s.pending.Store(true)
 			return
 		}

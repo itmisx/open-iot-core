@@ -78,6 +78,36 @@
 - [x] **会话在线期间以运行时为权威(MQTT-105…107)** — 接管接过被抢占
       连接内存里的订阅集而不回存储读；离线队列不重放；不续上会话时清掉
       路由表里的残留订阅。详见第 4 节
+- [~] **持久会话的确认前检查点与原子领取(MQTT-151…157,2026-11-29)** —
+      订阅在 SUBACK 之前落盘、出站 QoS 1/2 在报文发出之前落盘、确认与
+      QoS 2 阶段迁移在回应之前落盘；在线积压写进独立的
+      `State.PendingQueued`,与可被发布者协程并发追加的离线 `Queued`
+      分开(取代 MQTT-135 那条「Save 传 nil」的调用方约定——约定写对了
+      实现没照着做,现在由类型保证);重连时的队列领取是一个事务
+      (`ClaimQueued`,集群下是 `sessionOpClaim` 一条命令),删完、投递前
+      崩溃不再丢;入站 QoS 2 登记标识的同时登记负载,恢复后重发的
+      PUBLISH 沿着同一条路径把投递做完(取代 MQTT-138 的只存标识);
+      单会话待发总量的条数与字节上限在存储的同一个事务里按权威总量判。
+      确认边界**只覆盖本连接自己的会话状态**：订阅者侧投不出去
+      (它的队列满、已迁走、正在重连、共享组全离线)不回传给发布者,
+      理由见 MQTT-156。
+      <br>**记 `[~]` 而不是 `[x]`**：Go 侧判据齐全(`make gate` 全绿,
+      新增用例见 `docs/mqtt-reliability.md` 的「回归证据」),但门禁之外
+      那几项是在代码评审**之前**跑的,而评审动了会话存储、复制命令的
+      判定位图语义与整条投递路径。要重跑的清单见
+      `docs/mqtt-reliability.md` 的「评审改动之后要重跑的验收」:
+      `make cluster-test` 的 TST-160(§6.17,评审前通过)、`make sim`
+      的深扫档(§6.10,评审前只跑了 `make test` 的默认档)、
+      `make bench-e2e` 并更新基线与两份 README(§7.7)、以及
+      `tests/device-sdk/run.sh`(§6.9)
+- [x] **跨节点 QoS≥1 仍是按对端异步合批(MQTT-158、MQTT-159 均废弃)** —
+      2026-11-29 实现过「同步等对端确认」与「共享组全离线回背压」,
+      当天撤回。前者撤掉了 CLU-139 那一步的吞吐、让慢节点阻塞健康节点、
+      硬编码的 64 个并发槽位还会把发布设备断开；后者与 MQTT-156 是同一
+      条错误。回归判据是
+      `cluster.TestForwardDoesNotWaitForRemoteAcceptance`(卡住 send
+      仍要求 Forward 立刻返回)与
+      `broker.TestRemoteSharedMissingMemberDoesNotPoisonBatch`
 - [x] MQTT 5 server redirect(`UseAnotherServer` 加 `ServerReference`)
       — WebSocket 连接时长到期且配置了 `redirect_to` 时发送 `0x9C` 并带上 Server Reference（NET-102，`TestWebSocketLifetimeRedirects`）。没有目标时只关连接。集群再均衡时的重定向仍随阶段 B
 

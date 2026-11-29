@@ -2,6 +2,7 @@ package broker
 
 import (
 	"github.com/itmisx/open-iot-core/internal/authz"
+	"github.com/itmisx/open-iot-core/internal/cluster"
 	"github.com/itmisx/open-iot-core/internal/events"
 	"github.com/itmisx/open-iot-core/internal/meta"
 	"github.com/itmisx/open-iot-core/internal/mqtt/reason"
@@ -203,4 +204,38 @@ func mapDecision(d authz.Decision) events.Decision {
 	default:
 		return events.ImplicitDeny
 	}
+}
+
+func (c *conn) emitPersistenceFailure(err error) {
+	c.b.opt.Bus.Emit(&events.Event{Kind: events.KindCluster,
+		Cluster: events.ClusterFields{Role: "session", Detail: "session checkpoint failed: " + err.Error()}})
+}
+
+func (c *conn) storageFailure(err error) error {
+	c.emitPersistenceFailure(err)
+	c.evict(reason.ServerUnavailable, cluster.EvictAdministrative)
+	return err
+}
+
+// emitQueueRejected 报告一次离线入队被存储层拒绝。
+//
+// 与 conn.emitQuota 平行，但这条路径上没有连接对象：订阅者已经离线，
+// 调用方跑在发布者的协程上。要单独报是因为快路径那次 Limiter.Within
+// 只看得见读到的快照，而真正的判定在存储的插入事务里按权威总量做——
+// 那次拒绝若不出现在任何地方，「部分消息被丢了」就没有人能看出来
+// （与 MQTT-126 同一个理由）。
+func (b *Broker) emitQueueRejected(clientID string) {
+	d, ok := quota.Lookup(quota.QueuedPerSession)
+	if !ok {
+		return
+	}
+	b.opt.Bus.Emit(&events.Event{
+		Kind:     events.KindQuota,
+		ClientID: clientID,
+		Quota: events.QuotaFields{
+			QuotaName: d.Name,
+			Subject:   clientID,
+			Limit:     b.opt.Limiter.Limit(quota.QueuedPerSession),
+		},
+	})
 }

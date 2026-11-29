@@ -2,6 +2,7 @@ package session
 
 import (
 	"context"
+	"errors"
 	"sync"
 
 	"github.com/itmisx/open-iot-core/internal/cluster"
@@ -55,6 +56,10 @@ func (m *MemStore) Load(_ context.Context, clientID string) (*State, bool, error
 func (m *MemStore) Save(_ context.Context, st *State) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	return m.saveLocked(st)
+}
+
+func (m *MemStore) saveLocked(st *State) error {
 	if err := m.checkWriteEpoch(st); err != nil {
 		return err
 	}
@@ -168,4 +173,102 @@ func (m *MemStore) TakeQueued(clientID string) ([]QueuedMsg, error) {
 	out := st.Queued
 	st.Queued = nil
 	return out, nil
+}
+
+func (m *MemStore) ClaimQueued(st *State) ([]QueuedMsg, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if err := m.checkWriteEpoch(st); err != nil {
+		return nil, err
+	}
+	cur := m.byID[st.ClientID]
+	if cur == nil {
+		// 记录已经不在了（会话过期清理，或 clean start 接管的那次 Delete）。
+		// 领取的语义是「把已有的离线队列挪进检查点」，没有记录就没有队列可
+		// 领——而无条件写回等于把一条删掉的会话复活（MQTT-142 同一形状）。
+		// checkWriteEpoch 对「当前没有记录」返回 nil，所以这一步必须自己判。
+		return nil, nil
+	}
+	next := st.Clone()
+	next.PendingQueued = append(next.PendingQueued, cloneQueued(cur.Queued)...)
+	next.Queued = nil
+	m.byID[st.ClientID] = next
+	return cloneQueued(next.PendingQueued), nil
+}
+
+func (m *MemStore) MarkDisconnected(clientID string, epoch cluster.Epoch, nowMs int64) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	st := m.byID[clientID]
+	if st == nil {
+		return nil
+	}
+	if st.Epoch != epoch {
+		return cluster.ErrStaleEpoch
+	}
+	st.DisconnectUnixMs = nowMs
+	return nil
+}
+
+func (m *MemStore) SaveResumed(_ context.Context, st, expected *State, liveEpoch cluster.Epoch) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if liveEpoch.Valid() {
+		// 本地接管用 epoch 比较，不必算指纹——三个实现必须一致，
+		// 见 ReplicatedSessionStore.SaveResumed 里同一处的说明。
+		if current := m.byID[st.ClientID]; current != nil && current.Epoch > liveEpoch {
+			return ErrCheckpointChanged
+		}
+	} else {
+		want, err := CheckpointToken(expected)
+		if err != nil {
+			return err
+		}
+		got, err := CheckpointToken(m.byID[st.ClientID])
+		if err != nil {
+			return err
+		}
+		if got != want {
+			return ErrCheckpointChanged
+		}
+	}
+	if err := m.checkWriteEpoch(st); err != nil {
+		return ErrCheckpointChanged
+	}
+	return m.saveLocked(st)
+}
+
+func (m *MemStore) AppendQueuedBounded(clientID string, msg QueuedMsg, limit int, epoch cluster.Epoch) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	st := m.byID[clientID]
+	if st == nil || st.Epoch != epoch {
+		return ErrQueuedFull
+	}
+	if err := CheckQueuedAdmission(limit, len(st.Queued)+1,
+		storedBytes(st.Queued)+storedBytes([]QueuedMsg{msg}), st.PendingQueued); err != nil {
+		return err
+	}
+	st.Queued = append(st.Queued, cloneQueued([]QueuedMsg{msg})[0])
+	return nil
+}
+
+func (m *MemStore) SaveQueuedBounded(_ context.Context, st *State, limit int) error {
+	if st == nil || st.ClientID == "" || st.Queued != nil {
+		return errors.New("session: invalid bounded checkpoint")
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if err := m.checkWriteEpoch(st); err != nil {
+		return ErrQueuedFull
+	}
+	var offline []QueuedMsg
+	if cur := m.byID[st.ClientID]; cur != nil {
+		offline = cur.Queued
+	}
+	if err := CheckQueuedAdmission(limit, len(offline), storedBytes(offline),
+		st.PendingQueued); err != nil {
+		return err
+	}
+	return m.saveLocked(st)
 }

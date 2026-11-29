@@ -12,7 +12,7 @@
 # 想要更小的镜像，把最后一个 FROM 换成 gcr.io/distroless/static:nonroot
 # 即可——二进制是静态的，不依赖 libc。
 
-FROM golang:1.24-alpine AS build
+FROM golang:1.26.11-alpine AS build
 
 WORKDIR /src
 

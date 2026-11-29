@@ -1542,6 +1542,10 @@ func TestOfflineQueueIsBounded(t *testing.T) {
 
 	// 离线期间发布 limit+2 条，发布本身都应成功——配额拦的是入队，
 	// 不是发布：发布者没有理由因为某个订阅者的队列满了而被拒。
+	//
+	// 这一条在 2026-11-29 被改成「超限就断开发布者」又改了回来：那样一台
+	// 离线设备的队列满会把所有向该主题发布的设备反复踢下线，而同一次扇出
+	// 里其余订阅者已经收到了（见 conn.finishPublish 的说明）。
 	pub := r.dial(ConnInfo{})
 	pub.connect("pub-bounded", true)
 	for i := 0; i < limit+2; i++ {

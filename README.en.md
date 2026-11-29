@@ -8,7 +8,7 @@ MQTT broker, device registry, certificate PKI, Device Shadow, IoT Policy, an
 AWS-compatible API and the admin console ship in one static binary. No Redis,
 PostgreSQL or callback service is required.
 
-[![license](https://img.shields.io/badge/license-Apache--2.0-blue?logo=apache&logoColor=white)](LICENSE) [![go](https://img.shields.io/badge/go-1.24-00ADD8?logo=go&logoColor=white)](go.mod) [![mqtt](https://img.shields.io/badge/MQTT-3.1.1%20%7C%205.0-6600cc?logo=mqtt&logoColor=white)](#-capability-matrix) [![cluster](https://img.shields.io/badge/cluster-dragonboat-4c6ef5)](#-architecture) [![image](https://img.shields.io/badge/image-ghcr.io-2496ED?logo=docker&logoColor=white)](https://github.com/itmisx/open-iot-core/pkgs/container/open-iot-core) [![ci](https://img.shields.io/github/actions/workflow/status/itmisx/open-iot-core/ci.yml?branch=main&logo=githubactions&logoColor=white&label=ci)](https://github.com/itmisx/open-iot-core/actions/workflows/ci.yml)
+[![license](https://img.shields.io/badge/license-Apache--2.0-blue?logo=apache&logoColor=white)](LICENSE) [![go](https://img.shields.io/badge/go-1.26-00ADD8?logo=go&logoColor=white)](go.mod) [![mqtt](https://img.shields.io/badge/MQTT-3.1.1%20%7C%205.0-6600cc?logo=mqtt&logoColor=white)](#-capability-matrix) [![cluster](https://img.shields.io/badge/cluster-dragonboat-4c6ef5)](#-architecture) [![image](https://img.shields.io/badge/image-ghcr.io-2496ED?logo=docker&logoColor=white)](https://github.com/itmisx/open-iot-core/pkgs/container/open-iot-core) [![ci](https://img.shields.io/github/actions/workflow/status/itmisx/open-iot-core/ci.yml?branch=main&logo=githubactions&logoColor=white&label=ci)](https://github.com/itmisx/open-iot-core/actions/workflows/ci.yml)
 
 [简体中文](README.md) · **English**
 
@@ -313,6 +313,17 @@ Every ladder rung, the raw JSONL and the measurement protocol are in
 > The following are not planned work, but **existing constraints a deployment faces today**.
 
 **Data and consistency**
+
+- **Persistent sessions now acknowledge only after storage accepts.** Subscriptions
+  are persisted before SUBACK, outbound QoS 1/2 before the packet goes out, and the
+  online-backlog claim is one transaction. **The boundary covers only a connection's
+  own session state**: a subscriber-side failure to deliver (its queue is full, it
+  moved to another node, its storage failed) is not propagated to the publisher —
+  the other subscribers in that fan-out already got the message, so disconnecting
+  the publisher would turn one subscriber's problem into a network-wide reconnect.
+  Cross-node forwarding stays asynchronous and batched per peer. See
+  [MQTT reliability notes](docs/mqtt-reliability.md) for upgrade steps and the
+  boundaries that remain.
 
 - **While a node is down, messages for the offline devices that were last attached to it are no longer queued.** Sessions and offline queues themselves are replicated across nodes (2026-11-20), so a node failure does not lose them; but enqueueing requires the subscription to be in the local routing table, and that only holds on the node the device last attached to. Normal behaviour resumes once that node is back, or once the device reconnects elsewhere (MQTT-128, CLU-111).
 - **Cross-node retained-message sync is eventually consistent.** It goes over the mesh broadcast rather than through consensus (2026-11-19); the window is one broadcast, so a subscriber on node B that subscribes before the broadcast arrives sees the old value or nothing. If a broadcast is lost and the topic is never published again, that node stays short of it (watch the `retained_broadcast_dropped` metric).

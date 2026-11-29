@@ -215,10 +215,15 @@ bench-verify-test:
 	@bash tests/bench/shadow-host-evidence-verify-test.sh
 	@bash tests/bench/shadow-recovery-verify-test.sh
 
-# TST-072：依赖漏洞扫描
+# TST-072：依赖漏洞扫描。固定扫描器版本，并检查实际构建产物，
+# 防止 go run 自动切换工具链后只扫描到较新标准库而漏掉发布二进制。
 .PHONY: vuln
 vuln:
-	@$(GO) run golang.org/x/vuln/cmd/govulncheck@latest $(PKGS)
+	@$(GO) run golang.org/x/vuln/cmd/govulncheck@v1.10.0 $(PKGS)
+	@artifact=$$(mktemp); \
+	trap 'rm -f "$$artifact"' EXIT INT TERM; \
+	$(GO) build -o "$$artifact" ./cmd/openiotd && \
+	$(GO) run golang.org/x/vuln/cmd/govulncheck@v1.10.0 -mode=binary "$$artifact"
 
 # clean 删掉可以再生的产物。
 #

@@ -42,3 +42,94 @@ func TestInboundQoS2State(t *testing.T) {
 		t.Fatal("删除错误")
 	}
 }
+
+func TestAdoptInboundReplacesLoadedState(t *testing.T) {
+	prev := NewRuntime(&State{Epoch: 1, InboundUnacked: []uint16{7, 8},
+		InboundPending: []InboundPublish{{PacketID: 8, Message: QueuedMsg{
+			Topic: "pending", Payload: []byte("original"), Props: []byte{1}, SubIDs: []uint32{2}}}}}, nil, 1)
+	next := NewRuntime(&State{Epoch: 2, InboundUnacked: []uint16{7, 9},
+		InboundPending: []InboundPublish{{PacketID: 7}, {PacketID: 9}}}, nil, 1)
+	if err := next.AdoptInbound(1, prev); !errors.Is(err, cluster.ErrStaleEpoch) {
+		t.Fatalf("stale takeover accepted: %v", err)
+	}
+	if !next.HasInbound(9) {
+		t.Fatal("stale takeover changed destination")
+	}
+	if err := next.AdoptInbound(2, prev); err != nil {
+		t.Fatal(err)
+	}
+	if !next.HasInbound(7) || !next.HasInbound(8) || next.HasInbound(9) {
+		t.Fatal("inbound IDs were merged instead of replaced")
+	}
+	if _, ok := next.PendingInbound(7); ok {
+		t.Fatal("completed publish resurrected")
+	}
+	if _, ok := next.PendingInbound(9); ok {
+		t.Fatal("removed publish resurrected")
+	}
+	// Mutating the old runtime must not change the adopted payload or properties.
+	prev.mu.Lock()
+	prev.state.InboundUnacked[0] = 10
+	prev.state.InboundPending[0].Message.Payload[0] = 'X'
+	prev.state.InboundPending[0].Message.Props[0] = 3
+	prev.state.InboundPending[0].Message.SubIDs[0] = 4
+	prev.mu.Unlock()
+	m, ok := next.PendingInbound(8)
+	if !ok || string(m.Payload) != "original" || m.Props[0] != 1 || m.SubIDs[0] != 2 || !next.HasInbound(7) {
+		t.Fatalf("adopted state aliases old runtime: %+v", m)
+	}
+	prev.CompleteInbound(1, 8)
+	if err := next.AdoptInbound(2, prev); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := next.PendingInbound(8); ok {
+		t.Fatal("empty pending snapshot did not clear destination")
+	}
+	if err := next.AdoptInbound(2, next); err != nil || !next.HasInbound(8) {
+		t.Fatalf("self adoption changed state: %v", err)
+	}
+}
+
+func TestPendingInboundAcceptanceSnapshots(t *testing.T) {
+	r := NewRuntime(&State{Epoch: 1}, nil, 1)
+	msg := QueuedMsg{Topic: "t", Payload: []byte("original"), Props: []byte{1}, SubIDs: []uint32{2}}
+	if _, err := r.AddPendingInbound(2, 7, msg); !errors.Is(err, cluster.ErrStaleEpoch) {
+		t.Fatalf("stale acceptance: %v", err)
+	}
+	if added, err := r.AddPendingInbound(1, 7, msg); err != nil || !added {
+		t.Fatalf("acceptance: %v %v", added, err)
+	}
+	msg.Payload[0] = 'X'
+	msg.Props[0] = 3
+	msg.SubIDs[0] = 4
+	if added, err := r.AddPendingInbound(1, 7, msg); err != nil || added {
+		t.Fatalf("duplicate acceptance: %v %v", added, err)
+	}
+	got, _ := r.PendingInbound(7)
+	if string(got.Payload) != "original" || got.Props[0] != 1 || got.SubIDs[0] != 2 {
+		t.Fatalf("acceptance aliased or replaced original: %+v", got)
+	}
+	r.RemoveInbound(1, 7)
+	// Check the same snapshots used by persistence and takeover while acceptance
+	// races with them. Every visible marker must have its resumable payload.
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for i := 0; i < 10000; i++ {
+			r.AddPendingInbound(1, 7, msg)
+			r.RemoveInbound(1, 7)
+		}
+	}()
+	for {
+		st := r.CloneState()
+		if len(st.InboundUnacked) != len(st.InboundPending) {
+			<-done
+			t.Fatalf("incomplete acceptance snapshot: %+v", st)
+		}
+		select {
+		case <-done:
+			return
+		default:
+		}
+	}
+}

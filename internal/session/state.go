@@ -40,6 +40,7 @@ type Subscription struct {
 
 // InflightMsg 是一条出站未确认消息。
 type InflightMsg struct {
+	Retain   bool
 	PacketID uint16
 	QoS      uint8
 	Dup      bool
@@ -124,6 +125,11 @@ type Props struct {
 //
 // 一切涉及会话状态变更的操作都必须携带并校验 Epoch，单机下的本地操作
 // 也不例外（PRD ARCH-011）。
+type InboundPublish struct {
+	PacketID uint16
+	Message  QueuedMsg
+}
+
 type State struct {
 	ClientID string
 	// Epoch 是本会话持有的所有权围栏令牌（契约 01）。
@@ -147,8 +153,16 @@ type State struct {
 	Inflight []InflightMsg
 	// Queued 是离线队列。
 	Queued []QueuedMsg
+	// PendingQueued 是**在线积压**的检查点，与并发追加的离线 Queued 分开存。
+	//
+	// 分开是必须的：Queued 由发布者协程随时追加，而连接自己要把「在途窗口
+	// 满时压回来的那条尾巴」落盘。放在同一个字段里，后者那次写回就会把前者
+	// 并发加进来的抹掉——MQTT-135 修的正是这个形状，而它当时是靠「Save 传
+	// nil 表示不碰队列」这条约定兜住的，约定写对了实现没照着做。
+	PendingQueued []QueuedMsg
 	// InboundUnacked 是入站未确认的 QoS 2 报文标识符，用于去重。
 	InboundUnacked []uint16
+	InboundPending []InboundPublish
 
 	HasWill bool
 	Will    WillMsg
@@ -189,6 +203,14 @@ func (s *State) CheckEpoch(e cluster.Epoch) error {
 // 会话迁移与控制台快照需要它。
 func (s *State) Clone() *State {
 	c := *s
+	c.PendingQueued = cloneQueued(s.PendingQueued)
+	if s.InboundPending != nil {
+		c.InboundPending = make([]InboundPublish, len(s.InboundPending))
+	}
+	for i, p := range s.InboundPending {
+		p.Message = cloneQueued([]QueuedMsg{p.Message})[0]
+		c.InboundPending[i] = p
+	}
 	c.Subscriptions = append([]Subscription(nil), s.Subscriptions...)
 	c.InboundUnacked = append([]uint16(nil), s.InboundUnacked...)
 	c.Inflight = make([]InflightMsg, len(s.Inflight))
@@ -242,3 +264,17 @@ func cloneBytes(b []byte) []byte {
 // 复制那条路径（store/sessionrepl.go）用的是宽容解码，不在此列。
 //
 // 判据是 store 包里那条「legacy 记录仍可解码」的用例。
+
+func cloneQueued(src []QueuedMsg) []QueuedMsg {
+	if src == nil {
+		return nil
+	}
+	out := make([]QueuedMsg, len(src))
+	for i, m := range src {
+		m.Payload = append([]byte(nil), m.Payload...)
+		m.Props = append([]byte(nil), m.Props...)
+		m.SubIDs = append([]uint32(nil), m.SubIDs...)
+		out[i] = m
+	}
+	return out
+}

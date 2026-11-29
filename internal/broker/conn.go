@@ -99,6 +99,10 @@ type connAux struct {
 var connAuxPool = sync.Pool{New: func() any { return new(connAux) }}
 
 type connRetryState struct {
+	deliveryMu sync.Mutex
+	// Protected by deliveryMu: do not overwrite a newer durable claim after
+	// failing to materialize it within the node memory budget.
+	preserveCheckpoint bool
 	// flowMu 只保护 sent。它与下面的 mu 互不嵌套：undoInflight 之类
 	// 先后各取一次，没有谁在持有一把时去取另一把。
 	flowMu sync.Mutex
@@ -670,7 +674,19 @@ func (c *conn) persist(nowMs int64) {
 	}
 	// 落盘读的是快照。在途表会从发布者的协程追加，直接把 State 指针
 	// 交给存储会让编码与追加撞在同一片切片上。
-	c.rt.State().DisconnectUnixMs = nowMs
+	c.retryState().deliveryMu.Lock()
+	c.rt.SetDisconnectTime(nowMs)
+	// 保留已提交的检查点这件事只改变**怎么落盘**，不改变清理。
+	//
+	// 这个分支此前直接 return，于是下面那三项——在途额度、入站额度、
+	// 路由表加全局订阅配额——在它上面全被跳过。后果写在下面那段注释里：
+	// Subscriptions 的上限是全局 50 万，耗尽之后任何设备都不能再订阅任何
+	// 主题且只能重启恢复（MQTT-148、QTA-020）；路由表里那几条留着而连接
+	// 已经没了，正是确定性模拟报的「路由泄漏」（CLU-129 同一形状）。
+	// 设 preserveCheckpoint 的三处（flushQueued 领取失败、pushQueued 的
+	// 预算拒绝、CONNECT 的检查点冲突）里，前两处是**已经 CONNACK、装好
+	// 订阅**的在线连接。
+	preserve := c.retryState().preserveCheckpoint
 
 	// 被抢占后不得改动共享状态。
 	//
@@ -686,6 +702,10 @@ func (c *conn) persist(nowMs int64) {
 	// clientId 删，会把新连接那几条一起删掉——新连接收到了 SUBACK，随后
 	// 订阅凭空消失（MQTT-148）。
 	st := c.rt.CloneState()
+	// Closing has already disabled new delivery. Once the snapshot is captured,
+	// its storage write needs only the session-write gate and epoch fencing;
+	// keeping deliveryMu across I/O would unnecessarily block local takeover.
+	c.retryState().deliveryMu.Unlock()
 	if !c.enterSessionWrite(func() {
 		if c.persistSession {
 			return
@@ -720,31 +740,24 @@ func (c *conn) persist(nowMs int64) {
 		// 归还所有权留在锁外：它可能是一次跨节点转发，而 epoch 围栏保证
 		// 迟到的 Release 不会删掉更新的 owner（见 handleConnect 的说明）。
 		_ = c.b.opt.Owners.Release(ctx, c.clientID(), c.epoch)
-	} else {
-		// 队列交给存储时走**追加**，不让 Save 整份替换（MQTT-135）。
+		return
+	}
+	if preserve {
+		// 领取已经提交、而运行时那份是领取之前的快照：写回去会把已提交的
+		// 积压抹掉。只把断开时刻记上，让会话过期的计时开始走。
 		//
-		// Save 对非 nil 的 Queued 是「先清空再逐条写回」，而 CloneState 的
-		// Queued 永远非 nil（State.Clone 用的是 make）。于是断开这一刻盘上
-		// 的队列会被内存里那份覆盖——而发布者可能正好在 closedRC 置位之后、
-		// 这次 Save 之前往盘上追加了一条（投给将死连接的消息现在就走这条
-		// 路，见 deliverTo）。那一条会被静默抹掉。
-		//
-		// 分两步：先用 nil 存会话本身（nil 的约定是「这次不碰队列」），
-		// 再把内存里那条尾巴逐条追加。两者都是追加，谁也不会覆盖谁。
-		//
-		// 内存里那份为什么不在盘上：在途窗口满时 QoS 1 压进内存队列
-		// （conn.pushQueued），那条路径不碰存储；而恢复路径取走盘上那份时
-		// 会连内存一起清（connect.go 的 TakeQueued 两处），所以两边不会重。
-		//
-		// 代价写明：Save 与这几次追加不在同一个事务里，进程在中间死掉会丢
-		// 这条尾巴。换到的是不再静默覆盖并发追加的那一条——前者要重连后
-		// 少几条消息，后者是消息永久消失且无人知道。
-		tail := st.Queued
-		st.Queued = nil
-		_ = c.b.opt.Sessions.Save(ctx, st)
-		for i := range tail {
-			_ = c.b.opt.Sessions.AppendQueued(c.clientID(), tail[i])
+		// 围栏用的是相等的 epoch，所以「检查点冲突被拒的那条新连接」在这里
+		// 必然不匹配——它的 epoch 从来没进过存储。那不是故障，不报事件。
+		if err := c.b.opt.Sessions.MarkDisconnected(c.clientID(), c.epoch, nowMs); err != nil &&
+			!errors.Is(err, cluster.ErrStaleEpoch) {
+			c.emitPersistenceFailure(err)
 		}
+		return
+	}
+	st.PendingQueued = st.Queued
+	st.Queued = nil
+	if err := c.b.opt.Sessions.Save(ctx, st); err != nil {
+		c.emitPersistenceFailure(err)
 	}
 }
 
@@ -820,4 +833,30 @@ func (c *conn) packetSizeAllowed(size int) bool {
 		return uint32(size) <= s.peerMaxPacket
 	}
 	return true
+}
+
+// sendConnack runs before acked is set, so no delivery writer can use this
+// connection yet. A bounded synchronous write also orders direct failure replies
+// after CONNACK when backlog recovery immediately rejects the connection.
+func (c *conn) sendConnack(p *packet.Connack) error {
+	buf, err := p.EncodeTo(nil, c.ver)
+	if err != nil {
+		return err
+	}
+	if !c.packetSizeAllowed(len(buf)) {
+		return errPeerPacketTooLarge
+	}
+	// contract:allow-time-now handshake write deadline, not message ordering
+	if err := c.nc.SetWriteDeadline(time.Now().Add(c.b.opt.WriteTimeout)); err != nil {
+		return err
+	}
+	n, err := c.nc.Write(buf)
+	_ = c.nc.SetWriteDeadline(time.Time{})
+	if err != nil {
+		return err
+	}
+	if n != len(buf) {
+		return io.ErrShortWrite
+	}
+	return nil
 }

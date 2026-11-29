@@ -7,7 +7,7 @@
 MQTT broker、设备注册、证书 PKI、Device Shadow、IoT Policy、AWS 兼容 API
 与管理控制台装在同一个静态二进制中，不依赖 Redis、PostgreSQL 或回调服务。
 
-[![license](https://img.shields.io/badge/license-Apache--2.0-blue?logo=apache&logoColor=white)](LICENSE) [![go](https://img.shields.io/badge/go-1.24-00ADD8?logo=go&logoColor=white)](go.mod) [![mqtt](https://img.shields.io/badge/MQTT-3.1.1%20%7C%205.0-6600cc?logo=mqtt&logoColor=white)](#-能力矩阵) [![cluster](https://img.shields.io/badge/cluster-dragonboat-4c6ef5)](#-架构) [![image](https://img.shields.io/badge/image-ghcr.io-2496ED?logo=docker&logoColor=white)](https://github.com/itmisx/open-iot-core/pkgs/container/open-iot-core) [![ci](https://img.shields.io/github/actions/workflow/status/itmisx/open-iot-core/ci.yml?branch=main&logo=githubactions&logoColor=white&label=ci)](https://github.com/itmisx/open-iot-core/actions/workflows/ci.yml)
+[![license](https://img.shields.io/badge/license-Apache--2.0-blue?logo=apache&logoColor=white)](LICENSE) [![go](https://img.shields.io/badge/go-1.26-00ADD8?logo=go&logoColor=white)](go.mod) [![mqtt](https://img.shields.io/badge/MQTT-3.1.1%20%7C%205.0-6600cc?logo=mqtt&logoColor=white)](#-能力矩阵) [![cluster](https://img.shields.io/badge/cluster-dragonboat-4c6ef5)](#-架构) [![image](https://img.shields.io/badge/image-ghcr.io-2496ED?logo=docker&logoColor=white)](https://github.com/itmisx/open-iot-core/pkgs/container/open-iot-core) [![ci](https://img.shields.io/github/actions/workflow/status/itmisx/open-iot-core/ci.yml?branch=main&logo=githubactions&logoColor=white&label=ci)](https://github.com/itmisx/open-iot-core/actions/workflows/ci.yml)
 
 **简体中文** · [English](README.en.md)
 
@@ -289,6 +289,13 @@ RESULTS=docs/baseline/throughput make bench-e2e
 > 以下不是待办事项，而是**当前部署即会面对的既有约束**。
 
 **数据与一致性**
+
+- **持久会话的确认边界推进到「存储接受」**。订阅在 SUBACK 之前落盘，出站
+  QoS 1/2 在发出之前落盘，在线积压与离线队列的领取是一个事务。**但确认边界
+  只覆盖本连接自己的会话状态**：订阅者侧投不出去（它的队列满、它已换节点、
+  它的存储故障）不回传给发布者，因为同一次扇出里其余订阅者已经收到了，断开
+  发布者只会让一个订阅者的问题变成全网重连。跨节点转发仍是按对端异步合批。
+  升级方式与仍然保留的边界见 [MQTT 可靠性说明](docs/mqtt-reliability.md)。
 
 - **节点挂着期间，发给它上面那些离线设备的消息不再入队**。会话与离线队列本身是跨节点复制的（2026-11-20），节点故障不丢；但入队要求本地路由表里有那个订阅，而订阅只留在设备上次接入的那个节点上。那个节点恢复、或设备换节点重连之后恢复正常（MQTT-128、CLU-111）。
 - **保留消息的跨节点同步是最终一致的**。经 mesh 广播而不进共识（2026-11-19），生效窗口是一次广播：A 写完、B 上的订阅者在广播到达前订阅，收到的是旧值或空。广播丢了且该主题此后不再发布时，那个节点会一直缺这一条（看 `retained_broadcast_dropped` 指标）。

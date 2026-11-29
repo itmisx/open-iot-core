@@ -27,10 +27,8 @@ import (
 // 所以每个节点都有全量——**读仍然是本地读**，这是契约 05 的硬要求
 // （连接路径不得发 RPC），也是选"不分放置"的全部理由。
 //
-// 刻意不复制的是**在途消息**（Inflight）。理由是写入频率：在途随每条
-// QoS 1 消息变化，复制它等于把复制日志的写入频率抬到消息速率；而离线
-// 队列只在设备**离线**时增长，那是个小得多的量。代价是节点死掉时该节点
-// 上在途的那几条会重传（QoS 1 本来就允许重复，MQTT-033），而不是丢。
+// 持久会话在途和在线积压现在随确认前检查点复制。消息速率会带来
+// 相应的复制写入成本，不能沿用此前只在连接关闭时落盘的吞吐基准。
 
 const sessionCmdVersion = 1
 
@@ -47,7 +45,12 @@ const (
 	sessionOpReplace uint8 = 6
 	// sessionOpBatch 把同一分片的多条独立命令装进一条 Raft
 	// 日志。它是持久会话 CONNECT 路径的合并提案（CLU-134）。
-	sessionOpBatch uint8 = 7
+	sessionOpBatch             uint8 = 7
+	sessionOpClaim             uint8 = 8
+	sessionOpDisconnect        uint8 = 9
+	sessionOpResume            uint8 = 10
+	sessionOpEnqueueBounded    uint8 = 11
+	sessionOpSaveQueuedBounded uint8 = 12
 )
 
 // MergeSessionProposals 把多个 Access 节点已经形成的会话 batch 在 shard
@@ -281,12 +284,15 @@ const (
 // 而它们会各自演进。体积上的差别由「这条日志的频率是设备离线时的消息
 // 速率，不是全部消息速率」兜住。
 type sessionCmd struct {
-	V        int                `json:"v"`
-	Op       uint8              `json:"op"`
-	ClientID string             `json:"c"`
-	State    *session.State     `json:"s,omitempty"`
-	Msg      *session.QueuedMsg `json:"m,omitempty"`
-	Epoch    cluster.Epoch      `json:"e,omitempty"`
+	V          int                `json:"v"`
+	Op         uint8              `json:"op"`
+	ClientID   string             `json:"c"`
+	State      *session.State     `json:"s,omitempty"`
+	Msg        *session.QueuedMsg `json:"m,omitempty"`
+	Epoch      cluster.Epoch      `json:"e,omitempty"`
+	LiveEpoch  cluster.Epoch      `json:"live_epoch,omitempty"`
+	Checkpoint *[32]byte          `json:"checkpoint,omitempty"`
+	QueueLimit int                `json:"queue_limit,omitempty"`
 	// UpTo 是 take 要删到的序号（含）。
 	//
 	// take 不是"清空队列"而是"删到第 N 条"：提案方读到的那一批就是
@@ -649,7 +655,7 @@ func (s *SessionStore) applyOneLocked(tx Tx, cmd *sessionCmd,
 }
 
 // applyBatchCmdBits 在同一个状态机事务里顺序应用子命令。
-// 返回位图的第 i 位表示第 i 条被 epoch 围栏拒绝。
+// 返回位图的第 i 位表示第 i 条被拒绝（epoch、恢复检查点或入队限额）。
 func (s *SessionStore) applyBatchCmdBits(tx Tx, cmd *sessionCmd,
 	owns func(string) bool,
 ) ([]byte, error) {
@@ -669,7 +675,10 @@ func (s *SessionStore) applyBatchCmdBits(tx Tx, cmd *sessionCmd,
 		if err != nil {
 			return nil, err
 		}
-		if v == sessionResStale {
+		// 位图一位只回答「这一条被拒了吗」，所以判的是 **!= OK** 而不是
+		// 「恰好等于 stale」。新增一个拒绝码而这里还在比等号的话，那条
+		// 命令会被静默当成「没被拦」，也就是一次静默覆盖（§6.23 的教训）。
+		if v != sessionResOK {
 			bits[i/8] |= 1 << uint(i%8)
 		}
 	}
@@ -713,6 +722,12 @@ func (s *SessionStore) sessionCmdOps(r kvReader, cmd *sessionCmd,
 	owns func(string) bool,
 ) ([]Op, uint64, error) {
 	switch cmd.Op {
+	case sessionOpSaveQueuedBounded:
+		return s.saveQueuedBoundedOps(r, cmd)
+	case sessionOpResume:
+		return s.resumeOps(r, cmd)
+	case sessionOpEnqueueBounded:
+		return s.enqueueBoundedOps(r, cmd)
 	case sessionOpSave:
 		return s.saveOps(r, cmd)
 	case sessionOpDelete:
@@ -721,6 +736,21 @@ func (s *SessionStore) sessionCmdOps(r kvReader, cmd *sessionCmd,
 		return s.enqueueOps(r, cmd)
 	case sessionOpTake:
 		return s.takeOps(r, cmd)
+	case sessionOpDisconnect:
+		return s.disconnectOps(r, cmd)
+	case sessionOpClaim:
+		// 记录必须仍然在：领取是「把已有的离线队列挪进检查点」，而 saveOps
+		// 不要求记录存在，于是与过期清理或 clean start 的 Delete 竞争时会把
+		// 一条已删掉的会话写回来（内存实现里的同一处修在 MemStore.ClaimQueued）。
+		if _, found, perr := s.peek(r, cmd.ClientID); perr != nil || !found {
+			return nil, sessionResStale, perr
+		}
+		ops, res, err := s.saveOps(r, cmd)
+		if err != nil || res == sessionResStale {
+			return ops, res, err
+		}
+		deletions, _, err := s.takeOps(r, cmd)
+		return append(ops, deletions...), res, err
 	case sessionOpExpire:
 		return s.expireOps(r, cmd, owns)
 	case sessionOpReplace:
@@ -1310,7 +1340,8 @@ var _ session.Store = (*ReplicatedSessionStore)(nil)
 // Local 返回底层的本地存储，供状态机与启动期统计使用。
 func (r *ReplicatedSessionStore) Local() *SessionStore { return r.local }
 
-// Load 从本地读。
+// Load 优先从本地副本读，无本地副本时读取远端。快照可能随后变化；
+// 恢复写入由 SaveResumed 在应用时比较检查点，过时快照会被拒绝。
 func (r *ReplicatedSessionStore) Load(ctx context.Context, clientID string,
 ) (*session.State, bool, error) {
 	if reader, ok := r.prop.(remoteSessionReader); ok && !reader.HasLocalReplica(clientID) {
@@ -1672,3 +1703,221 @@ func (r *ReplicatedSessionStore) proposeBatch(shard uint64,
 
 // Count 返回本地已持久化的会话数。
 func (r *ReplicatedSessionStore) Count() int { return r.local.Count() }
+
+// ClaimQueued 用一条 Raft 命令同时提交「把积压存成可恢复的检查点」与
+// 「删掉已领取的那批离线消息」。
+//
+// 分成两条的话，删完、投递前崩溃就把那批消息丢了（CLU-117 同一条道理：
+// 命令带的是「删到第 N 条」而不是「清空」）。
+func (r *ReplicatedSessionStore) ClaimQueued(st *session.State) ([]session.QueuedMsg, error) {
+	clientID := st.ClientID
+	var msgs []session.QueuedMsg
+	var upTo uint64
+	var err error
+	if reader, ok := r.prop.(remoteSessionReader); ok && !reader.HasLocalReplica(clientID) {
+		var raw []byte
+		var found bool
+		raw, found, err = reader.ReadSession(clientID)
+		if err == nil && found {
+			var snap sessionReplicaSnapshot
+			snap, err = decodeReplicaSnapshot(clientID, raw)
+			if err == nil {
+				msgs, upTo = snap.Queue, snap.QueueUpTo
+			}
+		}
+	} else {
+		msgs, upTo, err = r.local.PeekQueued(clientID)
+	}
+	if err != nil {
+		return nil, err
+	}
+
+	next := st.Clone()
+	next.Queued = nil
+	next.PendingQueued = append(next.PendingQueued, msgs...)
+	data, err := encodeSessionCmd(&sessionCmd{Op: sessionOpClaim, ClientID: clientID, State: next, UpTo: upTo})
+	if err != nil {
+		return nil, err
+	}
+	if err := r.propose(clientID, data); err != nil {
+		return nil, err
+	}
+	return next.PendingQueued, nil
+}
+
+// disconnectOps 在 apply 时读权威的那份检查点——包括一次应答丢了的领取——
+// 只改断开时刻。
+//
+// 绝不能拿调用方那份快照整体写回：领取可能已经提交而提案方没收到应答，
+// 写回等于把已提交的积压抹掉。
+func (s *SessionStore) disconnectOps(r kvReader, cmd *sessionCmd) ([]Op, uint64, error) {
+	st, found, err := s.peek(r, cmd.ClientID)
+	if err != nil || !found {
+		return nil, sessionResOK, err
+	}
+	if st.Epoch != cmd.Epoch {
+		return nil, sessionResStale, nil
+	}
+	st.DisconnectUnixMs = cmd.NowMs
+	enc, err := encodeSession(st)
+	if err != nil {
+		return nil, 0, err
+	}
+	return []Op{{Kind: OpSet, Key: sessionKey(cmd.ClientID), Value: enc}}, sessionResOK, nil
+}
+
+func (r *ReplicatedSessionStore) MarkDisconnected(clientID string, epoch cluster.Epoch, nowMs int64) error {
+	data, err := encodeSessionCmd(&sessionCmd{Op: sessionOpDisconnect,
+		ClientID: clientID, Epoch: epoch, NowMs: nowMs})
+	if err != nil {
+		return err
+	}
+	return r.propose(clientID, data)
+}
+
+// resumeOps 的「比较再写入」在 apply 时判，也就是排在所有更早的检查点写入
+// 之后。判过之后 epoch 随这条日志推高，于是旧 owner 后续的写入全被围栏拦住。
+//
+// 本地接管走 epoch 比较而不是指纹比较：同一个节点上的交接有运行时作权威，
+// 而指纹要算一次整份状态的 JSON 加 SHA256，这条路径在 CONNECT 上。
+func (s *SessionStore) resumeOps(r kvReader, cmd *sessionCmd) ([]Op, uint64, error) {
+	if cmd.State == nil || cmd.State.ClientID != cmd.ClientID {
+		return nil, 0, errors.New("store: invalid resume state")
+	}
+	current, _, err := s.peek(r, cmd.ClientID)
+	if err != nil {
+		return nil, 0, err
+	}
+	if cmd.LiveEpoch.Valid() {
+		if current != nil && current.Epoch > cmd.LiveEpoch {
+			return nil, sessionResStale, nil
+		}
+	} else {
+		if cmd.Checkpoint == nil {
+			return nil, sessionResStale, nil
+		}
+		token, terr := session.CheckpointToken(current)
+		if terr != nil {
+			return nil, 0, terr
+		}
+		if token != *cmd.Checkpoint {
+			return nil, sessionResStale, nil
+		}
+	}
+	return s.saveOps(r, cmd)
+}
+
+func (s *SessionStore) enqueueBoundedOps(r kvReader, cmd *sessionCmd) ([]Op, uint64, error) {
+	if cmd.Msg == nil {
+		return nil, 0, errors.New("store: bounded enqueue missing message")
+	}
+	st, found, err := s.peek(r, cmd.ClientID)
+	if err != nil {
+		return nil, 0, err
+	}
+	if !found || st.Epoch != cmd.Epoch {
+		return nil, sessionResStale, nil
+	}
+	count, bytes, err := measureQueued(r, cmd.ClientID)
+	if err != nil {
+		return nil, 0, err
+	}
+	enc, err := json.Marshal(cmd.Msg)
+	if err != nil {
+		return nil, 0, err
+	}
+	if err := session.CheckQueuedAdmission(cmd.QueueLimit,
+		count+1, bytes+len(enc), st.PendingQueued); err != nil {
+		return nil, sessionResStale, nil
+	}
+	return s.enqueueOps(r, cmd)
+}
+
+// measureQueued 数出一个 clientId 在存储里的离线消息条数与总字节数。
+//
+// 只看键长与 value 长度，**不解码 value**：键是 prefix+8 字节序号，所以
+// 一次前缀扫描就拿到两个数，而且不付 JSON 解码的代价（appendQueuedLocked
+// 为了取序号做的也是同一种扫描）。理由见 session.CheckQueuedAdmission。
+func measureQueued(r kvReader, clientID string) (int, int, error) {
+	prefix := queuedPrefix(clientID)
+	n, bytes := 0, 0
+	if err := r.Scan(prefix, func(key, value []byte) bool {
+		if len(key) == len(prefix)+8 {
+			n++
+			bytes += len(value)
+		}
+		return true
+	}); err != nil {
+		return 0, 0, err
+	}
+	return n, bytes, nil
+}
+
+func (r *ReplicatedSessionStore) SaveResumed(_ context.Context, st, expected *session.State, liveEpoch cluster.Epoch) error {
+	cmd := sessionCmd{Op: sessionOpResume, ClientID: st.ClientID, State: st, LiveEpoch: liveEpoch}
+	// 本地接管用的是 epoch 比较，不需要指纹。跳过它省掉 CONNECT 路径上
+	// 一次整份状态的 JSON 编码加 SHA256（见 session.CheckpointToken）。
+	if !liveEpoch.Valid() {
+		token, terr := session.CheckpointToken(expected)
+		if terr != nil {
+			return terr
+		}
+		cmd.Checkpoint = &token
+	}
+	data, err := encodeSessionCmd(&cmd)
+	if err != nil {
+		return err
+	}
+	if err := r.propose(st.ClientID, data); errors.Is(err, cluster.ErrStaleEpoch) {
+		return session.ErrCheckpointChanged
+	} else {
+		return err
+	}
+}
+
+func (r *ReplicatedSessionStore) AppendQueuedBounded(clientID string, msg session.QueuedMsg, limit int, epoch cluster.Epoch) error {
+	data, err := encodeSessionCmd(&sessionCmd{Op: sessionOpEnqueueBounded, ClientID: clientID, Msg: &msg, QueueLimit: limit, Epoch: epoch})
+	if err != nil {
+		return err
+	}
+	if err := r.propose(clientID, data); errors.Is(err, cluster.ErrStaleEpoch) {
+		return session.ErrQueuedFull
+	} else {
+		return err
+	}
+}
+
+// saveQueuedBoundedOps 按同一个 apply 事务里看得见的队列做限额判定。
+//
+// 在提案方判是不够的：两个节点并发入队时，各自看到的当前队列都可能比
+// 真实的短（CLU-115 同一形状）。
+func (s *SessionStore) saveQueuedBoundedOps(r kvReader, cmd *sessionCmd) ([]Op, uint64, error) {
+	if cmd.State == nil || cmd.State.ClientID != cmd.ClientID || cmd.State.Queued != nil {
+		return nil, 0, errors.New("store: invalid bounded checkpoint")
+	}
+	ops, res, err := s.saveOps(r, cmd)
+	if err != nil || res == sessionResStale {
+		return ops, res, err
+	}
+	count, bytes, err := measureQueued(r, cmd.ClientID)
+	if err != nil {
+		return nil, 0, err
+	}
+	if err := session.CheckQueuedAdmission(cmd.QueueLimit, count, bytes,
+		cmd.State.PendingQueued); err != nil {
+		return nil, sessionResStale, nil
+	}
+	return ops, res, nil
+}
+
+func (r *ReplicatedSessionStore) SaveQueuedBounded(_ context.Context, st *session.State, limit int) error {
+	data, err := encodeSessionCmd(&sessionCmd{Op: sessionOpSaveQueuedBounded, ClientID: st.ClientID, State: st, QueueLimit: limit})
+	if err != nil {
+		return err
+	}
+	if err := r.propose(st.ClientID, data); errors.Is(err, cluster.ErrStaleEpoch) {
+		return session.ErrQueuedFull
+	} else {
+		return err
+	}
+}

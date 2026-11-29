@@ -225,6 +225,9 @@ func (a *adminServer) collectMessages(e *metrics.Encoder, node metrics.Label) {
 	e.Help(metricPrefix+"writer_timeouts_total", "累计写超时数", metrics.TypeCounter)
 	e.CounterUint(metricPrefix+"writer_timeouts_total", st.Writer.Timeouts, node)
 
+	e.Help(metricPrefix+"queued_message_bytes", "在线待发队列占用的消息字节预算", metrics.TypeGauge)
+	e.GaugeInt(metricPrefix+"queued_message_bytes", st.QueuedBytes, node)
+
 	e.Help(metricPrefix+"writer_pending", "当前待写出的连接数", metrics.TypeGauge)
 	e.GaugeInt(metricPrefix+"writer_pending", int64(st.Writer.Pending), node)
 

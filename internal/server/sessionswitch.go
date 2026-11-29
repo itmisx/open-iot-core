@@ -98,3 +98,22 @@ func (s *sessionSwitch) proposalQueueStats() store.SessionProposalQueueStats {
 
 // Count 报告本地已持久化的会话数。
 func (s *sessionSwitch) Count() int { return s.local.Count() }
+
+func (s *sessionSwitch) ClaimQueued(st *session.State) ([]session.QueuedMsg, error) {
+	return s.target().ClaimQueued(st)
+}
+
+func (s *sessionSwitch) MarkDisconnected(clientID string, epoch cluster.Epoch, nowMs int64) error {
+	return s.target().MarkDisconnected(clientID, epoch, nowMs)
+}
+
+func (s *sessionSwitch) SaveResumed(ctx context.Context, st, expected *session.State, liveEpoch cluster.Epoch) error {
+	return s.target().SaveResumed(ctx, st, expected, liveEpoch)
+}
+func (s *sessionSwitch) AppendQueuedBounded(id string, msg session.QueuedMsg, limit int, epoch cluster.Epoch) error {
+	return s.target().AppendQueuedBounded(id, msg, limit, epoch)
+}
+
+func (s *sessionSwitch) SaveQueuedBounded(ctx context.Context, st *session.State, limit int) error {
+	return s.target().SaveQueuedBounded(ctx, st, limit)
+}

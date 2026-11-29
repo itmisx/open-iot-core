@@ -54,15 +54,13 @@ func (c *conn) flushWill() {
 	if c.rt == nil {
 		return
 	}
-	st := c.rt.State()
-	if !st.HasWill {
+	w, expiry, ok := c.rt.TakeWill(c.epoch)
+	if !ok {
 		return
 	}
 	// 先记成"已了结"，再决定怎么发。遗嘱至多发一次，而 close 是幂等的
 	// 入口、handleDisconnect 是另一个——把这件事记在状态里，两条路径就
 	// 不可能叠加成两条遗嘱。
-	st.HasWill = false
-	w := cloneWill(st.Will)
 
 	// 遗嘱主题要过发布授权（MQTT-068）。
 	//
@@ -80,7 +78,7 @@ func (c *conn) flushWill() {
 		return
 	}
 
-	delay := willDelayMs(st)
+	delay := willDelayMs(w.DelaySeconds, expiry)
 	if delay <= 0 {
 		c.b.publishWill(c, w)
 		return
@@ -109,12 +107,16 @@ func (c *conn) allowedWill(w session.WillMsg) bool {
 //
 // 会话过期为 0 时会话随连接一起结束，遗嘱即刻发出，延迟不起作用。
 // MQTT 3.1.1 没有延迟间隔，DelaySeconds 恒为 0，也走即刻那条路径。
-func willDelayMs(st *session.State) int64 {
-	d := int64(st.Will.DelaySeconds) * 1000
+// willDelayMs 取「延迟间隔」与「会话过期间隔」的小者（MQTT-065…067）。
+//
+// 取小值让「会话先结束」那一半不需要过期轮询器。两个参数**必须来自同一份
+// 快照**：TakeWill 在同一把锁下把它们一起取出来，分两次读会拿到半旧半新。
+func willDelayMs(delaySeconds uint32, expiryInterval uint32) int64 {
+	d := int64(delaySeconds) * 1000
 	if d <= 0 {
 		return 0
 	}
-	if exp := int64(st.ExpiryInterval) * 1000; exp < d {
+	if exp := int64(expiryInterval) * 1000; exp < d {
 		return exp
 	}
 	return d

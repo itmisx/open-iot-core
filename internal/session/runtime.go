@@ -5,6 +5,7 @@ import (
 	"errors"
 	"net"
 	"sync"
+	"sync/atomic"
 
 	"github.com/itmisx/open-iot-core/internal/cluster"
 )
@@ -15,6 +16,14 @@ var ErrDetached = errors.New("session: 运行时已解绑")
 // ErrOutboundFull 表示出站队列已满。调用方应据此施加背压，
 // 而不是让服务端无界积压（PRD MQTT-035）。
 var ErrOutboundFull = errors.New("session: 出站队列已满")
+
+// ErrQueuedFull 是背压，不是一次成功的投递。
+//
+// 上限与插入在同一把锁下判，且排在复制负载之前：判完再复制等于被拒的那条
+// 也付了一次拷贝，而这一步在投递路径上。
+var ErrQueuedFull = errors.New("session: 待发队列已满")
+
+const MaxQueuedBytes = 16 << 20
 
 // 常见队列深度的环形缓冲跨连接复用。缓冲一旦排空就从 Runtime 解除引用，
 // 因而一次历史突发不会让百万空闲连接永久恢复到完整队列的内存水位。
@@ -85,7 +94,31 @@ type Outbound struct {
 // 所有改变状态的方法都要求调用方提供 epoch，不匹配即返回
 // cluster.ErrStaleEpoch。单机下 epoch 也必须校验——这条分支在 v0.1
 // 就被持续覆盖，才不会在集群化时才第一次运行（PRD ARCH-011、ARCH-057）。
+type QueueBudget struct {
+	limit int64
+	used  atomic.Int64
+}
+
+func NewQueueBudget(limit int64) *QueueBudget { return &QueueBudget{limit: limit} }
+func (b *QueueBudget) Used() int64            { return b.used.Load() }
+func (b *QueueBudget) reserve(n int64) bool {
+	for {
+		old := b.used.Load()
+		if n > b.limit-old {
+			return false
+		}
+		if b.used.CompareAndSwap(old, old+n) {
+			return true
+		}
+	}
+}
+
 type Runtime struct {
+	queueBudget *QueueBudget
+	queueCharge int64
+	// queuedBytes 是 state.Queued 当前占用的估算字节数，增量维护。
+	// 它与 queueCharge 的区别是后者只在绑定了节点预算时才记账。
+	queuedBytes int64
 	// state 在 Runtime 存续期间由其独占修改，外部只能经本类型的方法访问。
 	state *State
 
@@ -431,16 +464,91 @@ func (r *Runtime) MarkInflight(e cluster.Epoch, id uint16, st InflightState) boo
 
 // PushQueued 把一条消息放进待发队列。负载、属性与订阅标识会被复制。
 func (r *Runtime) PushQueued(e cluster.Epoch, m QueuedMsg) error {
+	return r.PushQueuedBounded(e, m, 100)
+}
+
+func (r *Runtime) PushQueuedBounded(e cluster.Epoch, m QueuedMsg, limit int) error {
 	if err := r.state.CheckEpoch(e); err != nil {
 		return err
 	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if limit <= 0 {
+		limit = 100
+	}
+	if len(r.state.Queued) >= limit {
+		return ErrQueuedFull
+	}
+	if r.detached {
+		return ErrDetached
+	}
+	// 字节数增量维护，不每次重新遍历整条队列。
+	//
+	// 重新遍历会让入队 N 条累计 O(N²)，而这一步在**发布路径**上——
+	// 正是离线队列拆成单条记录要避开的那个形状。
+	charge := int64(queuedBytes(m))
+	if r.queuedBytes+charge > MaxQueuedBytes {
+		return ErrQueuedFull
+	}
+	if r.queueBudget != nil {
+		if !r.queueBudget.reserve(charge) {
+			return ErrQueuedFull
+		}
+		r.queueCharge += charge
+	}
+	r.queuedBytes += charge
 	m.Payload = append([]byte(nil), m.Payload...)
 	m.Props = append([]byte(nil), m.Props...)
 	m.SubIDs = append([]uint32(nil), m.SubIDs...)
-	r.mu.Lock()
-	defer r.mu.Unlock()
 	r.state.Queued = append(r.state.Queued, m)
 	return nil
+}
+
+// CheckQueuedLimit 对恢复回来的与新来的待发消息适用同一组上限。
+// 多个分组让调用方把在线积压与离线检查点分别计入。
+func CheckQueuedLimit(limit int, groups ...[]QueuedMsg) error {
+	return CheckQueuedAdmission(limit, 0, 0, groups...)
+}
+
+// CheckQueuedAdmission 合并「已经在存储里的离线队列」与「在线积压」做准入。
+//
+// 两边都计入条数与字节上限。字节那一条也要合并，否则离线队列能积到
+// **恢复不回来**的程度：重连时 ClaimQueued 把整批搬进内存，那时 CONNECT
+// 路径上的校验会拒绝连接，于是设备永远连不上，只能靠运维介入。入队时就
+// 拦住比那个结局好。
+//
+// offlineCount 与 offlineBytes 由调用方给出聚合值，不要求调用方把队列
+// 解码一遍：持久实现按**键**数条数、按 value 长度累加字节，两者都在一次
+// 前缀扫描里拿到。这很重要——这条判定在发布路径上，而离线队列拆成一条
+// 消息一条记录的全部理由就是让入队是一次小写入；按 value 解码会把累计
+// O(N²) 的解码成本加回来，集群下还落在分片的 apply 侧（CLU-125 已归因
+// apply 侧就是建连吞吐的瓶颈）。
+//
+// **代价写明**：离线侧量的是存储占用（JSON，负载走 base64），在线侧量的是
+// 结构化估算，两者同量级但不相等。所以这个上限是一道粗粒度的保护而不是
+// 精确配额，判据不要卡在边界上。
+func CheckQueuedAdmission(limit, offlineCount, offlineBytes int, online ...[]QueuedMsg) error {
+	if limit <= 0 {
+		limit = 100
+	}
+	if offlineCount > limit || offlineBytes > MaxQueuedBytes {
+		return ErrQueuedFull
+	}
+	count, bytes := offlineCount, offlineBytes
+	for _, msgs := range online {
+		for _, m := range msgs {
+			count++
+			bytes += queuedBytes(m)
+			if count > limit || bytes > MaxQueuedBytes {
+				return ErrQueuedFull
+			}
+		}
+	}
+	return nil
+}
+
+func queuedBytes(m QueuedMsg) int {
+	return 128 + len(m.Topic) + len(m.Payload) + len(m.Props) + 4*len(m.SubIDs)
 }
 
 // PopQueued 取出待发队列的第一条。
@@ -454,6 +562,13 @@ func (r *Runtime) PopQueued(e cluster.Epoch) (QueuedMsg, bool) {
 		return QueuedMsg{}, false
 	}
 	m := r.state.Queued[0]
+	n := int64(queuedBytes(m))
+	r.queuedBytes -= n
+	if r.queueBudget != nil {
+		r.queueBudget.used.Add(-n)
+		r.queueCharge -= n
+	}
+	r.state.Queued[0] = QueuedMsg{}
 	r.state.Queued = r.state.Queued[1:]
 	return m, true
 }
@@ -466,6 +581,8 @@ func (r *Runtime) TakeQueued(e cluster.Epoch) []QueuedMsg {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	q := r.state.Queued
+	r.releaseQueueCharge()
+	r.queuedBytes = 0
 	r.state.Queued = nil
 	return q
 }
@@ -494,13 +611,28 @@ func (r *Runtime) ReplaceQueued(e cluster.Epoch, msgs []QueuedMsg) error {
 	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	var next int64
+	for _, m := range msgs {
+		next += int64(queuedBytes(m))
+	}
+	if r.queueBudget != nil {
+		delta := next - r.queueCharge
+		if delta > 0 && !r.queueBudget.reserve(delta) {
+			return ErrQueuedFull
+		}
+		if delta < 0 {
+			r.queueBudget.used.Add(delta)
+		}
+		r.queueCharge = next
+	}
+	r.queuedBytes = next
 	r.state.Queued = msgs
 	return nil
 }
 
 // CloneState 返回会话状态的深拷贝，拷贝期间与在途表、队列的改动互斥。
 //
-// 落盘发生在连接自己的读协程上，而在途表会从发布者的协程追加。
+// 落盘可能发生在连接自己的读协程或发布者的投递协程上。
 // 直接把 State 指针交给存储会让编码与追加撞在同一片切片上。
 func (r *Runtime) CloneState() *State {
 	r.mu.Lock()
@@ -542,6 +674,8 @@ func (r *Runtime) Close(nowUnixMs int64, why cluster.EvictReason) error {
 		conn, fn := r.conn, r.onClose
 		r.conn = nil
 		r.detached = true
+		r.releaseQueueCharge()
+		r.queueBudget = nil
 		r.state.DisconnectUnixMs = nowUnixMs
 		r.mu.Unlock()
 
@@ -568,6 +702,29 @@ func (r *Runtime) Detached() bool {
 // 见 PRD ARCH-005）；可选的复制后端在 v0.4 提供。
 // 接口在 v0.1 就要存在，因为"从哪里恢复会话"会影响接管流程的形状。
 type Store interface {
+	// SaveQueuedBounded 把新的在线积压与存储里那份离线队列合并做限额判定，
+	// 判定与写入在同一个事务里。st.Queued 必须为 nil（nil 的约定是「这次不
+	// 碰队列」）；被拒时检查点必须一个字节都没动。
+	SaveQueuedBounded(ctx context.Context, st *State, limit int) error
+	// SaveResumed 在替换之前先核对「我们读到的那份是否还在」，两步在同一个
+	// 事务（或同一条复制命令）里。expected 为 nil 表示要求那条记录仍然不存在。
+	// liveEpoch 非零表示这是一次本地接管，此时改用 epoch 比较——存储里那份
+	// 不得比被接管的运行时更新。
+	SaveResumed(ctx context.Context, st, expected *State, liveEpoch cluster.Epoch) error
+	// AppendQueuedBounded 按权威的在线积压与离线队列判限额，并只在 epoch 仍然
+	// 匹配时在同一个事务里追加。
+	//
+	// 两种拒绝合并成同一个 ErrQueuedFull：队列真的满了，以及这个 clientId 的
+	// epoch 已被一次重连推高。调用方对两者的处置相同（记成「这一份没入队」），
+	// 所以不值得为区分它们在接口上开第二个错误——注意 epoch 那一支的含义是
+	// 「设备正在上线」，消息该走在线投递。
+	AppendQueuedBounded(clientID string, msg QueuedMsg, limit int, epoch cluster.Epoch) error
+	// MarkDisconnected 只在一条 epoch **恰好相等**的既有记录上改断开时刻。
+	// 协议状态与两条队列都必须保留——它的用处正是「不要把运行时那份写回去」。
+	MarkDisconnected(clientID string, epoch cluster.Epoch, nowMs int64) error
+	// ClaimQueued 把离线队列原子地挪进给定会话的 PendingQueued 检查点。
+	// 返回之后崩溃不得丢消息——所以「存检查点」与「删离线记录」必须同一个事务。
+	ClaimQueued(st *State) ([]QueuedMsg, error)
 	// Load 取出会话状态。
 	Load(ctx context.Context, clientID string) (*State, bool, error)
 	// Save 保存会话状态。实现须校验 epoch，拒绝来自已被接管会话的写入。
@@ -591,4 +748,80 @@ type Store interface {
 	AppendQueued(clientID string, m QueuedMsg) error
 	// TakeQueued 取出并清空离线队列，重连时补发用。
 	TakeQueued(clientID string) ([]QueuedMsg, error)
+}
+
+// SetDisconnectTime 在运行时的锁下写断开时刻，与检查点快照串行。
+func (r *Runtime) SetDisconnectTime(now int64) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.state.DisconnectUnixMs = now
+}
+
+// BindQueueBudget 把恢复回来的积压记进节点预算，之后才允许新的投递。
+// 顺序反了的话，一份已恢复的积压会先被投递再被记账，预算就超了。
+func (r *Runtime) BindQueueBudget(b *QueueBudget) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.queueBudget != nil {
+		return nil
+	}
+	var n int64
+	for _, m := range r.state.Queued {
+		n += int64(queuedBytes(m))
+	}
+	if b != nil && !b.reserve(n) {
+		return ErrQueuedFull
+	}
+	r.queueBudget = b
+	if b != nil {
+		r.queueCharge = n
+	}
+	return nil
+}
+func (r *Runtime) releaseQueueCharge() {
+	if r.queueBudget != nil {
+		r.queueBudget.used.Add(-r.queueCharge)
+	}
+	r.queueCharge = 0
+}
+
+// AdoptQueued 在本地接管时把现有积压**连同它已占的预算**一起转过来。
+// 不转预算而是重新计一遍的话，同一份积压被记两次，一次正常的交接会因为
+// 「预算不足」被拒。
+func (r *Runtime) AdoptQueued(e cluster.Epoch, prev *Runtime) error {
+	if err := r.state.CheckEpoch(e); err != nil {
+		return err
+	}
+	if r == prev {
+		return nil
+	}
+	prev.mu.Lock()
+	defer prev.mu.Unlock()
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.queueBudget != nil && r.queueBudget != prev.queueBudget {
+		return ErrQueuedFull
+	}
+	r.releaseQueueCharge()
+	r.queueBudget = prev.queueBudget
+	r.queueCharge = prev.queueCharge
+	prev.queueCharge = 0
+	r.state.Queued = prev.state.Queued
+	prev.state.Queued = nil
+	return nil
+}
+
+// storedBytes 估算一批消息在存储里占多少字节。
+//
+// 内存实现没有编码过程，所以用结构化估算加一个 base64 的膨胀系数（JSON
+// 把负载编成 base64，约 4/3）。它与持久实现用的 len(value) 同量级但不相
+// 等——CheckQueuedAdmission 的注释写明了这是一道粗粒度保护。三个实现必须
+// 用同一个数量级的度量，否则 broker 的用例在内存实现上全绿而集群里是另一
+// 套语义（与 MemStore.checkWriteEpoch 同一条理由）。
+func storedBytes(msgs []QueuedMsg) int {
+	n := 0
+	for _, m := range msgs {
+		n += queuedBytes(m) + (len(m.Payload)+len(m.Props))/3
+	}
+	return n
 }

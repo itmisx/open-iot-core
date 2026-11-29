@@ -213,6 +213,11 @@ func newMeshTransport(g *TLSGroup, self NodeID, send func(NodeID, MeshPayload) e
 // Forward 只把帧交给每个对端的有界队列，不等待网络往返。每个对端有独立
 // worker，慢节点不会阻塞健康节点；队列满时立即返回 ErrBackpressure。
 // 已经入队的节点不回滚——消息面是至少一次语义，回滚没有意义。
+//
+// QoS 1/2 刻意不在这里等对端确认（2026-11-29 撤回了那一版）。按对端异步
+// 合批是 CLU-139 把跨节点零丢弃上限从 6 万抬到 13 万条/秒的那一步，而
+// 同步等待还会让一个慢节点阻塞它后面所有对端——正是上面这行注释要避免
+// 的形状。跨节点的可靠性边界写在 deploy/cluster/README.md 的能力表里。
 func (t *MeshTransport) Forward(_ context.Context, to []NodeID, batch []Frame) error {
 	if len(batch) == 0 || len(to) == 0 {
 		return nil

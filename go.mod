@@ -1,6 +1,9 @@
 module github.com/itmisx/open-iot-core
 
-go 1.24.0
+go 1.26
+
+
+toolchain go1.26.11
 
 require (
 	github.com/lni/dragonboat/v4 v4.0.0-20250723143628-076c7f6497dc

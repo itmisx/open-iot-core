@@ -6,6 +6,7 @@ import (
 	"net"
 	"net/netip"
 	"runtime"
+	"sort"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -199,6 +200,8 @@ type Options struct {
 	WriterWorkers int
 	// OutboundBuffer 是每连接的出站队列深度，必须有界。
 	OutboundBuffer int
+	// QueuedMemoryBytes bounds the aggregate online waiting backlog per node.
+	QueuedMemoryBytes int64
 	// MaxWriteBatch 是单次写出合并的字节上限。
 	MaxWriteBatch int
 	// ReadBufferSize 是每连接读缓冲的初始大小。
@@ -231,8 +234,9 @@ type Options struct {
 
 // Broker 是一个 MQTT 服务端。
 type Broker struct {
-	opt    Options
-	writer *writerPool
+	queueBudget *session.QueueBudget
+	opt         Options
+	writer      *writerPool
 
 	clients [connIndexShardCount]clientIndexShard
 	things  [connIndexShardCount]thingIndexShard
@@ -550,11 +554,18 @@ func New(opt Options) (*Broker, error) {
 		}
 	}
 
+	if opt.WriteTimeout <= 0 {
+		opt.WriteTimeout = defaultWriteTimeout
+	}
+	if opt.QueuedMemoryBytes <= 0 {
+		opt.QueuedMemoryBytes = 256 << 20
+	}
 	ctx, cancel := context.WithCancel(context.Background())
 	b := &Broker{
-		opt:    opt,
-		writer: newWriterPool(opt.WriterWorkers, opt.WriteTimeout),
-		cancel: cancel,
+		opt:         opt,
+		queueBudget: session.NewQueueBudget(opt.QueuedMemoryBytes),
+		writer:      newWriterPool(opt.WriterWorkers, opt.WriteTimeout),
+		cancel:      cancel,
 
 		pendingWills: make(map[string]pendingWill),
 		taps:         make(map[string]*Tap),
@@ -824,14 +835,53 @@ func (b *Broker) KickClient(clientID string, rc reason.Code) bool {
 //
 // 接管发生在索引对投递可见之前。顺序反了的话，新连接刚记下的在途消息
 // 会被旧连接的快照盖掉，或者旧连接在快照之后又收进一条再也没人归还的额度。
-// 快照要等正在进行的投递放开运行时的锁，所以整段放在该
-// clientId 的分片锁里。固定顺序是 client → thing（分片号升序）→ cert。
+// 先在索引锁外等待旧连接的 deliveryMu，使领取事务和运行时更新完成之后
+// 才取快照。不能持索引锁等待：投递检查点也需要读索引。
+// 固定顺序是 delivery → client → thing（分片号升序）→ cert。
+//
+// 等锁期间 incumbent 可能换人，所以这是一个**循环**：退出时必须同时
+// 持住索引锁与「索引里现在那一条」的 deliveryMu。只判一次是不够的——
+// adoptLive 的前置条件写着调用方须持有被接管那条连接的 delivery 锁，而
+// 它的 clean start 分支会归还对方运行时的在途与入站额度，与对方自己的
+// persist 并发就可能双重归还。此前这里只对 !CleanStart 的连接拒绝，于是
+// clean start 恰好落在没有锁的那一支上。
 func (b *Broker) register(c *conn) (prev *conn, adopted bool) {
 	clientID := c.clientID()
 	clients := b.clientShard(clientID)
+	var held *connRetryState
+	defer func() {
+		if held != nil {
+			held.deliveryMu.Unlock()
+		}
+	}()
 	clients.mu.Lock()
 	defer clients.mu.Unlock()
-	prev = clients.items[clientID]
+	for {
+		prev = clients.items[clientID]
+		if prev == nil || prev == c {
+			break
+		}
+		r := prev.retryState()
+		if held == r {
+			break
+		}
+		if held != nil {
+			held.deliveryMu.Unlock()
+			held = nil
+		}
+		clients.mu.Unlock()
+		r.deliveryMu.Lock()
+		held = r
+		clients.mu.Lock()
+	}
+	if held != nil && held.preserveCheckpoint {
+		// 在位那条连接的检查点已经领取、但运行时还没更新完。本次恢复读到的
+		// 快照不再权威：拒绝它而不写回，重试时会重新读存储。
+		if c.rt != nil {
+			c.retryState().preserveCheckpoint = true
+		}
+		return prev, false
+	}
 	adopted = c.adoptLive(prev)
 	oldThing := ""
 	if prev != nil && prev != c {
@@ -976,6 +1026,7 @@ func (b *Broker) serveHandoff(ctx context.Context, nc net.Conn, info ConnInfo,
 
 // Stats 是 broker 的运行指标。
 type Stats struct {
+	QueuedBytes            int64
 	Conns                  int64
 	Writer                 writerStats
 	Router                 router.Stats
@@ -991,6 +1042,7 @@ type Stats struct {
 // Stats 返回运行指标。
 func (b *Broker) Stats() Stats {
 	return Stats{
+		QueuedBytes:            b.queueBudget.Used(),
 		Conns:                  b.conns.Load(),
 		Writer:                 b.writer.stats(),
 		Router:                 b.opt.Router.Stats(),
@@ -1087,7 +1139,7 @@ func (b *Broker) ListConns(q ConnQuery) ([]ConnSnapshot, string) {
 	indexed := b.clientIndexSnapshot()
 	ids := make([]string, 0, len(indexed))
 	for id := range indexed {
-		if q.Thing == "" && !hasPrefix(id, q.ClientIDPrefix) {
+		if !hasPrefix(id, q.ClientIDPrefix) {
 			continue
 		}
 		if id <= q.After {
@@ -1219,16 +1271,14 @@ func hasPrefix(s, prefix string) bool {
 	return prefix == "" || (len(s) >= len(prefix) && s[:len(prefix)] == prefix)
 }
 
-// sortStrings 就地升序排序。
+// sortStrings 在分页之前把全部命中的 clientId 排好序。
 //
-// 不 import sort 是因为本文件在契约 02 的 import 约束下；
-// 列举是运维路径，插入排序在一页的规模上足够。
+// 此前是手写插入排序，理由写的是「本文件在契约 02 的 import 约束下」——
+// 而 contractcheck 并不禁 `sort`，那条注释是一个未经核对的假设。列举是
+// 运维路径，但命中集可以是整个索引（`ListConns` 不带前缀时），插入排序在
+// 那个规模上是 O(N²)。
 func sortStrings(s []string) {
-	for i := 1; i < len(s); i++ {
-		for j := i; j > 0 && s[j] < s[j-1]; j-- {
-			s[j], s[j-1] = s[j-1], s[j]
-		}
-	}
+	sort.Strings(s)
 }
 
 // PublishInternal 由平台自己发布一条消息。

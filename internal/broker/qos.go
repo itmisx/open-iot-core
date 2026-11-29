@@ -50,86 +50,100 @@ func (c *conn) inflightDeadline(msgExpiry int64) int64 {
 //
 // QoS 0 不占窗口。QoS 1/2 先占出站在途额度再分配报文标识：占不上就留在
 // 会话队列里，等一次确认腾出空位，而不是丢掉或超出窗口发出去。
-func (c *conn) trackAndSend(out *packet.Publish, src *router.Message, subIDs []uint32) {
+func (c *conn) trackAndSend(out *packet.Publish, src *router.Message, subIDs []uint32) error {
 	if out.QoS == packet.QoS0 {
-		_ = c.sendForeign(out)
-		return
+		return c.sendForeign(out)
 	}
-	if c.closedRC.Load() != 0 {
-		return
+	c.retryState().deliveryMu.Lock()
+	defer c.retryState().deliveryMu.Unlock()
+	return c.trackAndSendLocked(out, src, subIDs)
+}
+
+func (c *conn) trackAndSendLocked(out *packet.Publish, src *router.Message, subIDs []uint32) error {
+	if out.QoS == packet.QoS0 {
+		return c.sendForeign(out)
 	}
-	if c.clientID() != "" && c.b.lookup(c.clientID()) != c {
-		return
+	if c.rt == nil || c.closedRC.Load() != 0 || (c.clientID() != "" && c.b.lookup(c.clientID()) != c) {
+		return session.ErrDetached
 	}
 	out.PacketID = c.allocPacketID()
 	if !c.reserveSendSlot(out.PacketID) {
 		if src != nil {
-			c.pushQueued(src, uint8(out.QoS), subIDs, out.Retain)
+			return c.pushQueued(src, uint8(out.QoS), subIDs, out.Retain)
 		}
-		return
+		return session.ErrQueuedFull
 	}
 	if !c.b.opt.Limiter.Acquire(quota.OutboundInflight, c.clientID(), 1) {
 		c.releaseSendSlot(out.PacketID)
 		c.b.outboundInflightQueued.Add(1)
 		if src != nil {
-			c.pushQueued(src, uint8(out.QoS), subIDs, out.Retain)
+			return c.pushQueued(src, uint8(out.QoS), subIDs, out.Retain)
 		}
-		return
+		return session.ErrQueuedFull
 	}
 	st := session.AwaitPuback
 	if out.QoS == packet.QoS2 {
 		st = session.AwaitPubrec
 	}
-	var msgExpiry int64
+	var expiry int64
 	if src != nil {
-		msgExpiry = src.ExpiryUnixMs
+		expiry = src.ExpiryUnixMs
 	}
-	m := session.InflightMsg{
-		PacketID:     out.PacketID,
-		QoS:          uint8(out.QoS),
-		State:        st,
-		Topic:        string(out.Topic),
-		Payload:      out.Payload,
-		Props:        out.Props.AppendTo(nil),
-		ExpiryUnixMs: c.inflightDeadline(msgExpiry),
-	}
-	if c.rt == nil || c.rt.AddInflight(c.epoch, m) != nil {
+	m := session.InflightMsg{PacketID: out.PacketID, QoS: uint8(out.QoS), State: st,
+		Topic: string(out.Topic), Payload: out.Payload, Props: out.Props.AppendTo(nil),
+		Retain: out.Retain, ExpiryUnixMs: c.inflightDeadline(expiry)}
+	if err := c.rt.AddInflight(c.epoch, m); err != nil {
 		c.b.outboundInflightFailed.Add(1)
 		c.releaseSendSlot(out.PacketID)
 		c.releaseInflightQuota(1)
-		return
+		return err
 	}
-	// 占上额度之后连接可能已经在关，或者已经被接管。这种消息不会再被
-	// 重投，留在表里就是一笔没人还的额度。
-	if c.closedRC.Load() != 0 || (c.clientID() != "" && c.b.lookup(c.clientID()) != c) {
+	// Durable sessions checkpoint before exposing a packet to the peer.
+	if err := c.checkpointLocked(); err != nil {
 		c.undoInflight(m.PacketID)
-		return
+		return err
+	}
+	if c.closedRC.Load() != 0 || (c.clientID() != "" && c.b.lookup(c.clientID()) != c) {
+		return session.ErrDetached
 	}
 	if err := c.sendForeign(out); err != nil {
 		c.b.outboundEnqueueFailed.Add(1)
-		if errors.Is(err, errPeerPacketTooLarge) || errors.Is(err, session.ErrDetached) || (c.clientID() != "" && c.b.lookup(c.clientID()) != c) {
+		if errors.Is(err, errPeerPacketTooLarge) {
 			c.undoInflight(m.PacketID)
+			return nil
 		}
-		return
+		// A durable inflight record remains recoverable even if the socket closes.
+		if c.persistSession {
+			return nil
+		}
+		return err
 	}
 	if c.closedRC.Load() == 0 {
 		c.armRetry(m.PacketID)
 	}
+	return nil
 }
 
-func (c *conn) pushQueued(msg *router.Message, qos uint8, subIDs []uint32, retain bool) {
+func (c *conn) pushQueued(msg *router.Message, qos uint8, subIDs []uint32, retain bool) error {
 	if c.rt == nil {
-		return
+		return session.ErrDetached
 	}
-	_ = c.rt.PushQueued(c.epoch, session.QueuedMsg{
-		QoS:          qos,
-		Retain:       retain,
-		Topic:        msg.Topic,
-		Payload:      msg.Payload,
-		Props:        msg.Props,
-		SubIDs:       subIDs,
-		ExpiryUnixMs: msg.ExpiryUnixMs,
-	})
+	before := c.rt.QueuedSnapshot()
+	err := c.rt.PushQueuedBounded(c.epoch, session.QueuedMsg{QoS: qos, Retain: retain,
+		Topic: msg.Topic, Payload: msg.Payload, Props: msg.Props, SubIDs: subIDs,
+		ExpiryUnixMs: msg.ExpiryUnixMs}, c.b.opt.Limiter.Limit(quota.QueuedPerSession))
+	if err != nil {
+		c.emitQuota(quota.QueuedPerSession, c.clientID())
+		return err
+	}
+	if err := c.saveCheckpointLocked(true); err != nil {
+		// A rejected append must not be written by a subsequent ordinary checkpoint.
+		if restoreErr := c.rt.ReplaceQueued(c.epoch, before); restoreErr != nil {
+			c.retryState().preserveCheckpoint = true
+		}
+		return err
+	}
+	return nil
 }
 
 // redeliverInflight 按原来的报文标识、带 DUP 重投未确认的出站消息。
@@ -137,6 +151,8 @@ func (c *conn) pushQueued(msg *router.Message, qos uint8, subIDs []uint32, retai
 // 同一进程里额度还占着，不能再占一次。进程重启后计数器是空的，
 // 重投之前先补上差额。已经过了放弃时刻的直接丢掉并归还。
 func (c *conn) redeliverInflight() {
+	c.retryState().deliveryMu.Lock()
+	defer c.retryState().deliveryMu.Unlock()
 	if c.rt == nil {
 		return
 	}
@@ -146,26 +162,47 @@ func (c *conn) redeliverInflight() {
 	if len(live) == 0 {
 		return
 	}
-	held := c.outboundHeld()
-	deficit := len(live) - int(held)
-	if deficit < 0 {
-		deficit = 0
-	}
-	sendN := int(held) + c.acquireDeficit(deficit)
-	if sendN > len(live) {
-		sendN = len(live)
-	}
-	for i, m := range live {
-		if i >= sendN {
-			// 差额没占上。发出去就没有额度托底，宁可丢掉。
-			_ = c.rt.RemoveInflight(c.epoch, m.PacketID)
+	for _, m := range live {
+		if c.closedRC.Load() != 0 {
+			return
+		}
+		// A preceding packet may have been discarded (Maximum Packet Size),
+		// freeing its quota without an ACK. Use actual occupancy, not an index.
+		retry := c.retryState()
+		retry.flowMu.Lock()
+		sentCount := len(retry.sent)
+		alreadySent := retry.sent[m.PacketID]
+		retry.flowMu.Unlock()
+		if alreadySent {
 			continue
+		}
+		// 占到的那一份额度必须与「真的发出去了」一一对应。
+		//
+		// 下面两处失败都会跳过这一条，而额度是按 clientId 计的：漏还一份
+		// 就跨连接存活（persist 只按在途表长度归还，而泄漏的那份没有对应
+		// 表项）。outboundHeld 读的就是这个计数，于是泄漏越多越早判「窗口
+		// 已满」，队列排空被永久卡住。触发场景正是这个函数存在的理由——
+		// 重连时 Receive Maximum 小于已持久化的在途条数，reserveSendSlot
+		// 必然失败。
+		acquired := false
+		if int64(sentCount) >= c.outboundHeld() {
+			if c.acquireDeficit(1) == 0 {
+				retry.pending.Store(true)
+				return
+			}
+			acquired = true
 		}
 		cur, ok := c.rt.InflightByID(m.PacketID)
 		if !ok {
+			if acquired {
+				c.releaseInflightQuota(1)
+			}
 			continue
 		}
 		if !c.reserveSendSlot(cur.PacketID) {
+			if acquired {
+				c.releaseInflightQuota(1)
+			}
 			c.retryState().pending.Store(true)
 			continue
 		}
@@ -201,6 +238,7 @@ func (c *conn) resend(m session.InflightMsg) {
 		PacketID: m.PacketID,
 		Topic:    []byte(m.Topic),
 		Payload:  m.Payload,
+		Retain:   m.Retain,
 	}
 	applyForwardProps(&p.Props, m.Props)
 	if err := c.sendForeign(p); errors.Is(err, errPeerPacketTooLarge) {
@@ -209,24 +247,33 @@ func (c *conn) resend(m session.InflightMsg) {
 }
 
 func (c *conn) onRetry(id uint16) {
+	c.retryState().deliveryMu.Lock()
+	expired := c.retryInflightLocked(id)
+	c.retryState().deliveryMu.Unlock()
+	if expired {
+		c.resumePendingInflight()
+		c.promoteQueued()
+	}
+}
+
+func (c *conn) retryInflightLocked(id uint16) bool {
 	if c.closedRC.Load() != 0 || c.b.lookup(c.clientID()) != c {
-		return
+		return false
 	}
 	m, ok := c.rt.InflightByID(id)
 	if !ok {
-		return
+		return false
 	}
 	now := c.b.opt.Now()
 	if m.ExpiryUnixMs != 0 && now >= m.ExpiryUnixMs {
 		c.undoInflight(id)
-		c.resumePendingInflight()
-		c.promoteQueued()
-		return
+		return true
 	}
 	m.Dup = true
 	c.resend(m)
 	_ = c.rt.NoteRetry(c.epoch, id)
 	c.armRetry(id)
+	return false
 }
 
 func (c *conn) armRetry(id uint16) {
@@ -303,6 +350,8 @@ func (c *conn) undoInflight(id uint16) {
 
 // promoteQueued 在一次确认腾出窗口后发出队列里的下一条。
 func (c *conn) promoteQueued() {
+	c.retryState().deliveryMu.Lock()
+	defer c.retryState().deliveryMu.Unlock()
 	if c.rt == nil {
 		return
 	}
@@ -317,7 +366,7 @@ func (c *conn) promoteQueued() {
 		if m.ExpiryUnixMs != 0 && c.b.opt.Now() >= m.ExpiryUnixMs {
 			continue
 		}
-		c.deliver(&router.Message{
+		err := c.deliverLocked(&router.Message{
 			Topic:        m.Topic,
 			Payload:      m.Payload,
 			Props:        m.Props,
@@ -325,6 +374,29 @@ func (c *conn) promoteQueued() {
 			Retain:       m.Retain,
 			ExpiryUnixMs: m.ExpiryUnixMs,
 		}, router.SubRef{ClientID: c.clientID(), QoS: m.QoS, RetainAsPub: true}, m.SubIDs)
+		if err != nil {
+			// 把队首放回去，断开清理才不会把「少了这一条」的队列落盘。
+			remaining := c.rt.QueuedSnapshot()
+			if restoreErr := c.rt.ReplaceQueued(c.epoch, append([]session.QueuedMsg{m}, remaining...)); restoreErr != nil {
+				c.retryState().preserveCheckpoint = true
+				c.emitPersistenceFailure(restoreErr)
+			}
+			// 窗口/队列/出站满都只是背压：停下这一轮，等下一次确认再推，
+			// 不要断开连接。断开的判据是**存储写不进去**。
+			if errors.Is(err, session.ErrQueuedFull) || errors.Is(err, session.ErrOutboundFull) ||
+				errors.Is(err, session.ErrDetached) {
+				return
+			}
+			c.storageFailure(err)
+			return
+		}
+		if m.QoS == 0 {
+			if err := c.checkpointLocked(); err != nil {
+				c.storageFailure(err)
+				return
+			}
+		}
+
 	}
 }
 

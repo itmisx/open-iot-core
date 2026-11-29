@@ -25,10 +25,12 @@ jobs:
       - uses: actions/checkout@v4
       - uses: actions/setup-go@v5
         with:
-          go-version: '1.24'
+          go-version-file: 'go.mod'
           cache: true
       - name: 合并门禁
         run: make gate
+      - name: 发布漏洞检查
+        run: make vuln
 
   image:
     needs: gate
@@ -131,7 +133,7 @@ jobs:
       - uses: actions/checkout@v4
       - uses: actions/setup-go@v5
         with:
-          go-version: '1.24'
+          go-version-file: 'go.mod'
           cache: true
 
       # 单二进制是这个项目的卖点之一（控制台也在里面），所以 Release

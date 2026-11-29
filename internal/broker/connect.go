@@ -32,11 +32,19 @@ type connectStages struct {
 	sessionWrites uint8
 	// writeFailed 记下其中是否有一次**基础设施**失败（写不进去）。
 	writeFailed bool
-	// writeStale 记下其中是否有一次被 epoch 围栏判为陈旧。
+	// writeStale 记下其中是否有一次被 epoch 围栏判为陈旧，或恢复用的
+	// 检查点在提交时已经变了（session.ErrCheckpointChanged）。
 	//
-	// 与 writeFailed 分开是必须的：它表示「存储里已有更新的
-	// owner」而不是共识层故障。集群的 ShardOwnership 接入后 epoch
-	// 已全局有序，该判定会拒绝 CONNECT；兼容旧 LocalOwnership 时只记数。
+	// 与 writeFailed 分开是必须的：它表示「存储里那份更新」而不是共识层
+	// 故障。集群的 ShardOwnership 接入后 epoch 已全局有序，该判定会拒绝
+	// CONNECT；兼容旧 LocalOwnership 时只记数。
+	//
+	// 检查点冲突归在这一类而不是 writeFailed：它在集群下是**常态**。
+	// 契约 05 要求连接路径本地读，而比较发生在分片的 apply 时，所以本地
+	// 副本只要还没追平就会不匹配。那次拒绝是对的（基于过旧的快照写回会
+	// 抹掉已提交的状态），代价是设备按 connect_rate_per_client 退避一秒
+	// 再来一次。把它记成基础设施失败会污染 session_write_failures_total，
+	// 而那个指标是用来回答「复制层是不是坏了」的。
 	writeStale bool
 	// certCN 只需活到 CONNECT 结果事件发出；不让它迫使完整 CertContext
 	// 在不引用证书变量的百万条空闲连接上常驻。
@@ -57,7 +65,7 @@ func (c *conn) timedSessionWrite(f func() error) error {
 	c.aux.stages.sessionWrites++
 	switch {
 	case err == nil:
-	case errors.Is(err, cluster.ErrStaleEpoch):
+	case errors.Is(err, cluster.ErrStaleEpoch), errors.Is(err, session.ErrCheckpointChanged):
 		c.aux.stages.writeStale = true
 	default:
 		c.aux.stages.writeFailed = true
@@ -201,7 +209,7 @@ func (c *conn) handleConnect(ctx context.Context, cp *packet.Connect) error {
 
 	// 恢复或新建会话。
 	loadStart := nowMonotonic()
-	st, present, storedEpoch, loadErr := c.restoreSession(ctx, cp, clientID, epoch)
+	st, present, storedEpoch, expected, loadErr := c.restoreSession(ctx, cp, clientID, epoch)
 	c.aux.stages.sessionLoadMS = msSince(loadStart)
 	if loadErr != nil {
 		// 远端 session cell 不可读时不能把“未知”当成“不存在”，否则随后
@@ -225,7 +233,13 @@ func (c *conn) handleConnect(ctx context.Context, cp *packet.Connect) error {
 		}
 	}
 	c.persistSession = st.ExpiryInterval > 0
+	// Offline entries remain in the store until atomically claimed after CONNACK.
+	st.Queued = st.PendingQueued
+	st.PendingQueued = nil
 	c.rt = session.NewRuntime(st, c.nc, c.b.opt.OutboundBuffer)
+	// cleanup owns the connection quota as soon as a runtime exists, including
+	// every rejection below. Earlier failures are still covered by the defer.
+	releaseConn = false
 	c.rt.SetOnClose(func(cluster.EvictReason) { _ = c.nc.Close() })
 
 	c.keepAliveMs = c.effectiveKeepAliveMs(cp.KeepAlive)
@@ -237,6 +251,15 @@ func (c *conn) handleConnect(ctx context.Context, cp *packet.Connect) error {
 	// 找不到旧连接了。驱逐通知仍然有用——它覆盖新连接落在另一个节点
 	// 以及运维主动踢出这两种情形。
 	prev, adopted := c.b.register(c)
+	// register 判定本次恢复读到的快照已不权威时，索引仍指向在位那条连接。
+	//
+	// 这里**不驱逐它**：驱逐加拒绝等于设备彻底掉线，而拒绝的全部意思是
+	// 「这一次重连请重来」——在位那条还能继续服务，它自己的清理会把持久
+	// 检查点标成断开。此前这两行与 register 的注释正好相反。
+	if retry := c.retry.Load(); retry != nil && retry.preserveCheckpoint {
+		return c.rejectConnect(events.ConnStoreFailed, reason.ServerUnavailable,
+			"会话交接状态已改变，请重试以重新加载持久检查点")
+	}
 	// 先切换索引，再删除旧持久记录。索引切换之后旧连接的会话写入一律
 	// 被拒（enterSessionWrite 判定失败），还在途的那一次由下面的
 	// drainSessionWrites 等到落定。反过来先 Delete，会被仍在退出的旧
@@ -275,7 +298,6 @@ func (c *conn) handleConnect(ctx context.Context, cp *packet.Connect) error {
 			return c.b.opt.Sessions.Delete(ctx, clientID, storedEpoch)
 		})
 	}
-	releaseConn = false
 
 	// 接管本节点上的同 clientId 连接时，会话的权威是它的运行时而不是存储。
 	// 快照在 register 里、索引可见之前取走。
@@ -331,9 +353,14 @@ func (c *conn) handleConnect(ctx context.Context, cp *packet.Connect) error {
 			// NewRuntime），管理面的 QueuedSnapshot 在它自己的锁里读
 			// 这个字段，在锁外改它是一条数据竞态。
 			toSave := *st
+			toSave.PendingQueued = c.rt.QueuedSnapshot()
 			toSave.Queued = nil
 			werr = c.timedSessionWrite(func() error {
-				return c.b.opt.Sessions.Save(ctx, &toSave)
+				var liveEpoch cluster.Epoch
+				if adopted && prev != nil {
+					liveEpoch = prev.epoch
+				}
+				return c.b.opt.Sessions.SaveResumed(ctx, &toSave, expected, liveEpoch)
 			})
 		}
 		// 写不进去必须拒绝；围栏判的「陈旧」在 epoch 全局有序时
@@ -356,6 +383,25 @@ func (c *conn) handleConnect(ctx context.Context, cp *packet.Connect) error {
 		// ShardOwnership（CLU-137）已使 epoch 全局有序，所以集群下
 		// 陈旧的真正含义就是「这个 clientId 已被别处的新连接接管」。
 		// AuthoritativeEpoch 仅为滚动升级与旧实现保留兼容开关。
+		if errors.Is(werr, session.ErrCheckpointChanged) {
+			// 提交时存储里那份已经不是我们读到的那份了：要么本地副本当时
+			// 还没追平（集群下的常态，契约 05 要求本地读而判定在 apply 时
+			// 做），要么旧 owner 在我们读完之后又提交了一次。两种情形的
+			// 处置相同——**不要把这份过旧的快照写回去**，连拒绝时的清理
+			// 也不要（preserveCheckpoint），否则会抹掉已提交的积压与协议
+			// 状态。设备退避一秒重连，那时副本已追平。
+			//
+			// 这里**必须**驱逐被抢占的那条：register 已经把索引指向本连接
+			// 并完成了接管，不驱逐就留下一条「活着但按 clientId 找不到」的
+			// 连接（CLU-130）。与 register 自己那条拒绝路径不同——那一处
+			// 索引根本没换，所以在位的那条要留着继续服务。
+			c.retryState().preserveCheckpoint = true
+			if prev != nil && prev != c {
+				prev.evict(reason.SessionTakenOver, cluster.EvictTakenOver)
+			}
+			return c.rejectConnect(events.ConnStoreFailed, reason.ServerUnavailable,
+				"会话检查点已变化，请重试恢复")
+		}
 		staleWrite := errors.Is(werr, cluster.ErrStaleEpoch)
 		if werr != nil && (!staleWrite || c.b.opt.AuthoritativeEpoch) {
 			// 持久会话落盘失败就不能回成功的 CONNACK（CLU-130）。
@@ -385,6 +431,22 @@ func (c *conn) handleConnect(ctx context.Context, cp *packet.Connect) error {
 				"会话无法持久化，拒绝连接以免谎称会话已持久")
 		}
 	}
+	// Validate and fence the checkpoint before any budget rejection can persist it.
+	// Local takeover transfers the old runtime's reservation in adoptLive.
+	// Bind only afterwards so a restored copy is not charged a second time.
+	// The connection remains unavailable for delivery until CONNACK.
+	queueErr := session.CheckQueuedLimit(c.b.opt.Limiter.Limit(quota.QueuedPerSession), c.rt.QueuedSnapshot())
+	if queueErr == nil {
+		queueErr = c.rt.BindQueueBudget(c.b.queueBudget)
+	}
+	if queueErr != nil {
+		if prev != nil && prev != c {
+			prev.evict(reason.SessionTakenOver, cluster.EvictTakenOver)
+		}
+		return c.rejectConnect(events.ConnThrottled, reason.QuotaExceeded,
+			"会话待发队列超限或本节点待发内存预算已用尽")
+	}
+
 	if prev != nil && prev != c {
 		prev.evict(reason.SessionTakenOver, cluster.EvictTakenOver)
 	}
@@ -400,11 +462,11 @@ func (c *conn) handleConnect(ctx context.Context, cp *packet.Connect) error {
 	if c.ver == packet.V5 {
 		c.fillConnackProps(ack, assigned, clientID)
 	}
-	if err := c.send(ack); err != nil {
+	if err := c.sendConnack(ack); err != nil {
 		return err
 	}
-	// 入队之后这条连接才算在线（MQTT-136）。出站队列是 FIFO，所以
-	// "已入队"就足以保证 CONNACK 排在后续投递的前面，不必等它写出。
+	// CONNACK is written before publishing the connection as online. Even an
+	// immediate recovery failure must not send DISCONNECT ahead of CONNACK.
 	c.acked.Store(true)
 	c.emitConn(events.ConnAccepted, reason.Success, "")
 
@@ -439,7 +501,7 @@ func (c *conn) rejectConnect(res events.ConnResult, rc reason.Code, text string)
 // 、以及用什么 epoch 去删它。
 func (c *conn) restoreSession(ctx context.Context, cp *packet.Connect,
 	clientID string, epoch cluster.Epoch,
-) (*session.State, bool, cluster.Epoch, error) {
+) (*session.State, bool, cluster.Epoch, *session.State, error) {
 	expiry := uint32(0)
 	if c.ver == packet.V5 {
 		if cp.Props.Has(packet.PropSessionExpiry) {
@@ -454,9 +516,11 @@ func (c *conn) restoreSession(ctx context.Context, cp *packet.Connect,
 	storedEpoch := cluster.ZeroEpoch
 	old, ok, err := c.loadClaimedSession(ctx, clientID, epoch)
 	if err != nil {
-		return nil, false, cluster.ZeroEpoch, err
+		return nil, false, cluster.ZeroEpoch, nil, err
 	}
+	var expected *session.State
 	if ok {
+		expected = old.Clone()
 		// 先记下旧记录的 epoch：续上会话那一支马上就会把它改成新的。
 		storedEpoch = old.Epoch
 		if !cp.CleanStart && expiry > 0 && !old.Expired(c.b.opt.Now()) {
@@ -468,7 +532,7 @@ func (c *conn) restoreSession(ctx context.Context, cp *packet.Connect,
 			old.KeepAlive = cp.KeepAlive
 			old.DisconnectUnixMs = 0
 			c.applyWill(old, cp)
-			return old, true, storedEpoch, nil
+			return old, true, storedEpoch, expected, nil
 		}
 		// 会话不再续上（clean start 或已过期）。存储里还记着的在途额度
 		// 要在这里还：这两条路径都不会走到旧连接的 persist。进程重启后
@@ -497,7 +561,7 @@ func (c *conn) restoreSession(ctx context.Context, cp *packet.Connect,
 		CreatedUnixMs:  c.b.opt.Now(),
 	}
 	c.applyWill(st, cp)
-	return st, false, storedEpoch, nil
+	return st, false, storedEpoch, expected, nil
 }
 
 type claimedSessionLoader interface {
@@ -513,24 +577,10 @@ func (c *conn) loadClaimedSession(ctx context.Context, clientID string,
 	return c.b.opt.Sessions.Load(ctx, clientID)
 }
 
-// adoptLive 从被抢占的本地连接接过会话的订阅集，返回是否接管成功。
-//
-// 为什么不回存储里读：订阅与退订只改内存里的会话状态，落盘发生在断开时
-// （见 conn.persist）。同 clientId 的新连接若从存储恢复，拿到的是上一次
-// 断开时的那份快照——本次连接期间的订阅与退订全部丢失，随后
-// replaySubscriptions 又把这份过时的集合重新装回路由表。
-//
-// 真正的问题是**设备的订阅状态被悄悄回退**：设备明明退订了，接管之后
-// 又开始收到那个主题；反之刚订阅的主题接管后收不到。记账不符只是它的
-// 症状——全局订阅配额跟着路由表走，而过时集合比当前集合或多或少，
-// 两个方向都会分叉。确定性模拟报的就是这个症状（TST-034），
-// 复现种子见 docs/TODO.md 第 4 节。
-//
-// 不改成「每次订阅都落盘」是因为那会把一次写放大加到订阅热路径上，
-// 而接管是罕见路径；把权威放在运行时则两边都不付代价。
-//
-// 订阅集、在途表、待发队列都在运行时的锁下，可以从本协程取快照。
-// 别名表仍由对方的读协程独占，不在此列。
+// adoptLive takes the latest runtime state during local takeover. Even with
+// synchronous checkpoints, an in-progress mutation may not have reached storage.
+// The caller holds the previous connection's delivery lock and the client index
+// lock, so a committed queue claim cannot be copied before its runtime update.
 func (c *conn) adoptLive(prev *conn) bool {
 	if prev == nil || prev == c || prev.rt == nil {
 		return false
@@ -565,26 +615,27 @@ func (c *conn) adoptLive(prev *conn) bool {
 	}
 	// 在途表与待发队列同样以运行时为准，不回存储读。
 	//
-	// 存储里那份是本次连接开始时落的盘。此后的投递与确认只改内存，
-	// 被抢占的连接 persist 又会提前返回，不会把更新写回去。重放存储
-	// 等于把已经确认过的再投一遍，或者把还没确认的弄丢（MQTT-106、MQTT-114）。
+	// Checkpoints can still be in flight; local handoff uses the runtime state.
 	inflight := prev.rt.InflightSnapshot()
 	if err := c.rt.ReplaceInflight(c.epoch, inflight); err != nil {
 		return false
 	}
-	if err := c.rt.ReplaceQueued(c.epoch, prev.rt.QueuedSnapshot()); err != nil {
+	if err := c.rt.AdoptQueued(c.epoch, prev.rt); err != nil {
 		return false
 	}
 	// 入站 QoS 2 的去重表同样以运行时为准：不接过来的话，设备在重连后
 	// 重发的那条 PUBLISH 会被当成新消息投第二遍。
 	//
-	// 四处 Replace 查的是同一个 c.epoch 对同一份 state，所以它们要么一起
+	// 这些状态更新查的是同一个 c.epoch 对同一份 state，所以它们要么一起
 	// 成功要么一起失败——真正的闸门是第一处。错误仍然逐处检查而不是
 	// `_ =` 掉：本仓库在 CLU-129 上为"把 epoch 错误丢掉"付过代价，而留
 	// 一处不检查的话，哪天 Replace 的前置条件不再相同就没有人会发现。
-	if err := c.rt.ReplaceInbound(c.epoch, prev.rt.InboundSnapshot()); err != nil {
+	// Replace the entire inbound state, including an empty pending set. Merging
+	// would resurrect completed publishes from the earlier storage load.
+	if err := c.rt.AdoptInbound(c.epoch, prev.rt); err != nil {
 		return false
 	}
+
 	c.seedPacketIDs(inflight)
 	return true
 }
@@ -696,62 +747,45 @@ func (c *conn) replaySubscriptions(st *session.State) {
 	}
 }
 
-// flushQueued 下发离线队列。
-//
-// 先在锁里把队列取走再投递。投递时窗口若已满会把消息重新排回去，
-// 边遍历边追加会把同一条消息再看到一遍。
+// flushQueued atomically claims offline messages into a durable online backlog.
 func (c *conn) flushQueued() {
 	if c.rt == nil {
 		return
 	}
-	// 盘上那一份是权威，内存里那一份（CONNECT 时由 Load 填进来的）丢掉。
-	//
-	// 两个理由。一是**不能重投**：队列现在是独立的记录（PrefixQueued），
-	// 只从内存取走不删盘上的，下次重连会把同一批再投一遍——而断开时的
-	// Save 带的是 nil（约定：nil 表示不碰队列），正好不会清掉它们。
-	//
-	// 「断开时带 nil」这件事**到 MQTT-135 才真的成立**。在那之前
-	// persist 直接把 CloneState 交给 Save，而 State.Clone 无条件把 Queued
-	// 做成非 nil 切片，于是那次 Save 走的是「先清空再写回内存那份」——盘上
-	// 并发追加进来的消息会被静默抹掉。这段注释当时就写着现在这句话，而实现
-	// 并不是这样：**约定写对了，实现没照着做，而两者都没有判据**。现在
-	// persist 显式传 nil 并把内存那条尾巴逐条追加（见 conn.persist），
-	// 判据是 TestQueuedSurvivesDisconnectPersist。
-	// 二是**不能漏投**：CONNECT 读盘与这里之间还可能有新的入队（设备刚
-	// 连上、登记完成之前的那个窗口），盘上那份包含它们，内存那份不包含。
-	queued, terr := c.b.opt.Sessions.TakeQueued(c.clientID())
-	if terr != nil {
-		// 取不出来只能放弃这一批：报错而不是重投（重投会把已经投过的
-		// 也再投一遍）。队列记录留在盘上，下次重连再试。
+	c.retryState().deliveryMu.Lock()
+	if !c.enterSessionWrite(nil) {
+		c.retryState().deliveryMu.Unlock()
 		return
 	}
-	// 内存里那份一并清掉：留着它，断开时的 Save 会把它重新写回盘上。
-	_ = c.rt.TakeQueued(c.epoch)
-	for i := range queued {
-		m := &queued[i]
-		if m.ExpiryUnixMs != 0 && c.b.opt.Now() >= m.ExpiryUnixMs {
-			// 过期消息在会话恢复后不再投递（PRD MQTT-071）。
-			continue
+	st := c.rt.CloneState()
+	st.PendingQueued = st.Queued
+	st.Queued = nil
+	var queued []session.QueuedMsg
+	var err error
+	if c.persistSession {
+		queued, err = c.b.opt.Sessions.ClaimQueued(st)
+		// A timeout may follow a committed transaction. Never overwrite its
+		// durable backlog with the pre-claim runtime during disconnect cleanup.
+		if err != nil {
+			c.retryState().preserveCheckpoint = true
 		}
-		// 推不动了就把剩下的压进内存队列，由后续确认经 promoteQueued
-		// 接着发——不能一股脑往出站队列里灌，理由与判据都在
-		// queueDrainBlocked。压回内存不会丢：断开时 persist 把那条尾巴
-		// 逐条写回盘上（MQTT-135）。
-		if c.queueDrainBlocked() {
-			for ; i < len(queued); i++ {
-				_ = c.rt.PushQueued(c.epoch, queued[i])
-			}
-			return
-		}
-		c.deliver(&router.Message{
-			Topic:        m.Topic,
-			Payload:      m.Payload,
-			Props:        m.Props,
-			QoS:          m.QoS,
-			Retain:       m.Retain,
-			ExpiryUnixMs: m.ExpiryUnixMs,
-		}, router.SubRef{ClientID: c.clientID(), QoS: m.QoS}, m.SubIDs)
 	}
+	if err == nil && c.persistSession {
+		err = session.CheckQueuedLimit(c.b.opt.Limiter.Limit(quota.QueuedPerSession), queued)
+		if err == nil {
+			err = c.rt.ReplaceQueued(c.epoch, queued)
+		}
+		if err != nil {
+			c.retryState().preserveCheckpoint = true
+		}
+	}
+	c.exitSessionWrite()
+	c.retryState().deliveryMu.Unlock()
+	if err != nil {
+		c.storageFailure(err)
+		return
+	}
+	c.promoteQueued()
 }
 
 // assignClientID 为空 clientId 的 MQTT 5 连接分配一个标识。
