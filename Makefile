@@ -129,23 +129,38 @@ cross:
 	done
 
 # TST-012：每次运行短时 fuzz；长时 fuzz 见 fuzz-long（按需手动，不在 CI 里，TST-239）
+#
+# **预算按迭代数而不是墙钟**（TST-258）。`-fuzztime=5s` 这种墙钟预算把这一步
+# 变成了跟时钟赛跑：Go 在开始搜索之前要先把 `$GOCACHE/fuzz` 里的整份缓存语料
+# 跑一遍（"gathering baseline coverage"），而那一步也算在预算里——机器一慢就
+# 可能在做任何有效搜索之前先到期，报的是 `context deadline exceeded`。那不是
+# 一个崩溃输入，是基建超时，而它顶着的是「门禁红了」这个信号。v0.0.2 的 release
+# 就是这么挂的（`FuzzValidateFilter`），而本机 GOMAXPROCS=2 连跑 3 次全绿。
+#
+# 换成 `Nx` 之后这一步做的是**确定的工作量**，没有时间预算也就不存在那个超时。
+# 两档迭代数按本机实测速率定（11 核，execs/秒）：解析器那几个 35 万到 56 万，
+# 而 FuzzGlobMatch 只有 2.5 万、shadow 的合并 4.4 万。用同一个数会让最慢那个
+# 拖到几十秒，所以分两档——取值让 CI（4 核，约为本机三分之一）上每个目标
+# 落在几秒量级，总时长与改之前相当。
+FUZZ_SHORT_FAST ?= 1000000x
+FUZZ_SHORT_SLOW ?= 50000x
 .PHONY: fuzz-short
 fuzz-short:
-	@$(GO) test $(PACKET_PKG) -run=XXX -fuzz=FuzzDecode -fuzztime=10s
-	@$(GO) test $(PACKET_PKG) -run=XXX -fuzz=FuzzReadFixedHeader -fuzztime=5s
-	@$(GO) test $(PACKET_PKG) -run=XXX -fuzz=FuzzValidateUTF8 -fuzztime=5s
-	@$(GO) test $(TOPIC_PKG) -run=XXX -fuzz=FuzzTrieAgreesWithPairwise -fuzztime=10s
-	@$(GO) test $(TOPIC_PKG) -run=XXX -fuzz=FuzzValidateFilter -fuzztime=5s
-	@$(GO) test $(TOPIC_PKG) -run=XXX -fuzz=FuzzValidateName -fuzztime=5s
-	@$(GO) test $(TOPIC_PKG) -run=XXX -fuzz=FuzzMatch -fuzztime=5s
-	@$(GO) test $(TOPIC_PKG) -run=XXX -fuzz=FuzzClassify -fuzztime=5s
-	@$(GO) test $(AUTHZ_PKG) -run=XXX -fuzz=FuzzParseDocument -fuzztime=10s
-	@$(GO) test $(AUTHZ_PKG) -run=XXX -fuzz=FuzzGlobMatch -fuzztime=5s
-	@$(GO) test $(AUTHZ_PKG) -run=XXX -fuzz=FuzzEvalNeverPanics -fuzztime=10s
-	@$(GO) test $(SHADOW_PKG) -run=XXX -fuzz=FuzzMergeKeepsInvariants -fuzztime=10s
-	@$(GO) test $(SHADOW_PKG) -run=XXX -fuzz=FuzzDecodeNeverPanics -fuzztime=5s
-	@$(GO) test $(SHADOW_PKG) -run=XXX -fuzz=FuzzParseRequestNeverPanics -fuzztime=5s
-	@$(GO) test $(BROKER_PKG) -run=XXX -fuzz=FuzzParseProxyV2TLVs -fuzztime=5s
+	@$(GO) test $(PACKET_PKG) -run=XXX -fuzz=FuzzDecode -fuzztime=$(FUZZ_SHORT_FAST)
+	@$(GO) test $(PACKET_PKG) -run=XXX -fuzz=FuzzReadFixedHeader -fuzztime=$(FUZZ_SHORT_FAST)
+	@$(GO) test $(PACKET_PKG) -run=XXX -fuzz=FuzzValidateUTF8 -fuzztime=$(FUZZ_SHORT_FAST)
+	@$(GO) test $(TOPIC_PKG) -run=XXX -fuzz=FuzzTrieAgreesWithPairwise -fuzztime=$(FUZZ_SHORT_FAST)
+	@$(GO) test $(TOPIC_PKG) -run=XXX -fuzz=FuzzValidateFilter -fuzztime=$(FUZZ_SHORT_FAST)
+	@$(GO) test $(TOPIC_PKG) -run=XXX -fuzz=FuzzValidateName -fuzztime=$(FUZZ_SHORT_FAST)
+	@$(GO) test $(TOPIC_PKG) -run=XXX -fuzz=FuzzMatch -fuzztime=$(FUZZ_SHORT_FAST)
+	@$(GO) test $(TOPIC_PKG) -run=XXX -fuzz=FuzzClassify -fuzztime=$(FUZZ_SHORT_FAST)
+	@$(GO) test $(AUTHZ_PKG) -run=XXX -fuzz=FuzzParseDocument -fuzztime=$(FUZZ_SHORT_SLOW)
+	@$(GO) test $(AUTHZ_PKG) -run=XXX -fuzz=FuzzGlobMatch -fuzztime=$(FUZZ_SHORT_SLOW)
+	@$(GO) test $(AUTHZ_PKG) -run=XXX -fuzz=FuzzEvalNeverPanics -fuzztime=$(FUZZ_SHORT_FAST)
+	@$(GO) test $(SHADOW_PKG) -run=XXX -fuzz=FuzzMergeKeepsInvariants -fuzztime=$(FUZZ_SHORT_SLOW)
+	@$(GO) test $(SHADOW_PKG) -run=XXX -fuzz=FuzzDecodeNeverPanics -fuzztime=$(FUZZ_SHORT_SLOW)
+	@$(GO) test $(SHADOW_PKG) -run=XXX -fuzz=FuzzParseRequestNeverPanics -fuzztime=$(FUZZ_SHORT_SLOW)
+	@$(GO) test $(BROKER_PKG) -run=XXX -fuzz=FuzzParseProxyV2TLVs -fuzztime=$(FUZZ_SHORT_SLOW)
 	@echo "fuzz-short: 通过"
 
 # fuzz-long 不在任何流水线里（TST-239、TST-242）：它是 15 个目标 × FUZZTIME

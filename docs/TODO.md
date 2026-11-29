@@ -3428,3 +3428,27 @@ TST-248）。三条的归属要分清，因为它改变了该怎么防下一次�
       于是这一步做的是确定的工作量而不是跟时钟赛跑。门禁抖动在本仓库是付过
       代价的（TST-234：连红六天被当成「CI 机器慢」），但这条要改的是一处
       刻意的设计（现在是 15 个目标 × 5–10 秒），所以先记着、征得同意再动。
+
+## 打 tag 时 release 失败的两处，原因完全不同（2026-11-29）
+
+- [x] **`gate` 挂在 `fuzz-short`：墙钟预算的抖动，已修**（TST-258）。
+      `FuzzValidateFilter` 报 `context deadline exceeded`——不是崩溃输入，是
+      Go 在「gathering baseline coverage」阶段就把 `-fuzztime=5s` 用光了。
+      预算改成迭代数（快档 100 万次、慢档 5 万次，按本机实测 execs/秒分档），
+      于是这一步做确定的工作量，不存在时间预算也就不存在那个超时。本机全程
+      34 秒（原先约 105 秒），CI 上与改之前相当。反向验证过它还有牙：把
+      「`+` 不匹配空层级」种进 `topic.Match`，`FuzzTrieAgreesWithPairwise`
+      0.07 秒就红。
+- [ ] **`image` 挂在推 ghcr.io：`denied: permission_denied: write_package`。
+      这不是代码问题，要在 GitHub 上点一下。** 证据链：包
+      `ghcr.io/itmisx/open-iot-core` 在 registry 里**已经存在**（匿名
+      `tags/list` 回 200，含 `0.0.1 / 0.0 / latest / 0.0.2`），而 v0.0.2 的
+      image 任务**根本没跑到**（gate 先红），所以那些镜像是手推上去的。
+      包由 Actions 之外创建时不会自动关联到仓库，于是 Actions 的
+      `GITHUB_TOKEN` 写它就是 `write_package` denied——workflow 里
+      `permissions: packages: write` 是对的，缺的是包那一侧的授权。
+      处置：包的 Settings → **Manage Actions access** → 把
+      `itmisx/open-iot-core` 加进去、角色 **Write**。
+      顺带记一条：仓库的 `default_workflow_permissions` 是 `read`，而
+      workflow 里显式声明了 `packages: write`，所以那一项不是病因；但如果
+      将来有哪个 workflow 忘了声明，它会以一条同样难读的 403 失败。
