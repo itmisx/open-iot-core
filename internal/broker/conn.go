@@ -678,20 +678,18 @@ func (c *conn) persist(nowMs int64) {
 	// 若不在此处判断，被抢占的旧连接会把新连接的订阅一并清掉。
 	// 这是集成测试才暴露出的问题：单独看会话层，围栏是完整的。
 	//
-	// 判定与「占住本连接的会话写入门」在同一次索引读锁里完成，而整段
-	// I/O 在锁外（enterSessionWrite 的说明讲了为什么不能持锁做完）。
-	if !c.enterSessionWrite() {
-		return
-	}
-	defer c.exitSessionWrite()
-
-	ctx := context.Background()
+	// 判定、内存记账与「占住本连接的会话写入门」都在同一次索引读锁里
+	// 完成，而 I/O 一律在锁外（enterSessionWrite 的说明讲了这条分界）。
+	//
+	// 路由表与额度的清理**必须**与接管原子，它们没有 epoch 围栏：锁外做
+	// 的话，新连接可能已经完成接管并装好订阅，而这里的 RemoveClient 按
+	// clientId 删，会把新连接那几条一起删掉——新连接收到了 SUBACK，随后
+	// 订阅凭空消失（MQTT-148）。
 	st := c.rt.CloneState()
-
-	// 非持久会话只存在于连接的运行时里，断开时不得写一条复制的 Delete：
-	// 存储里可能残留的那条旧记录，已经在 CONNECT 的索引切换之后
-	// 就删掉了（见 handleConnect）。
-	if !c.persistSession {
+	if !c.enterSessionWrite(func() {
+		if c.persistSession {
+			return
+		}
 		// 在途额度跟着消息走。清洁会话的消息不会再被重投，
 		// 额度若只在 ACK 时归还，这个 clientId 的接收窗口就空不出来了。
 		c.releaseInflightQuota(len(st.Inflight))
@@ -708,6 +706,19 @@ func (c *conn) persist(nowMs int64) {
 		// 额度自然也该继续占着。
 		c.b.opt.Limiter.Release(quota.Subscriptions, "",
 			c.b.opt.Router.RemoveClient(c.clientID()))
+	}) {
+		return
+	}
+	defer c.exitSessionWrite()
+
+	ctx := context.Background()
+
+	// 非持久会话只存在于连接的运行时里，断开时不得写一条复制的 Delete：
+	// 存储里可能残留的那条旧记录，已经在 CONNECT 的索引切换之后
+	// 就删掉了（见 handleConnect）。
+	if !c.persistSession {
+		// 归还所有权留在锁外：它可能是一次跨节点转发，而 epoch 围栏保证
+		// 迟到的 Release 不会删掉更新的 owner（见 handleConnect 的说明）。
 		_ = c.b.opt.Owners.Release(ctx, c.clientID(), c.epoch)
 	} else {
 		// 队列交给存储时走**追加**，不让 Save 整份替换（MQTT-135）。

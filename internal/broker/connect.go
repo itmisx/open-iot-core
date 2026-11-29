@@ -474,6 +474,12 @@ func (c *conn) restoreSession(ctx context.Context, cp *packet.Connect,
 		// 要在这里还：这两条路径都不会走到旧连接的 persist。进程重启后
 		// 计数器是空的，Release 钳到 0，多还无害。
 		c.releaseInflightQuota(len(old.Inflight))
+		// 入站去重额度同理（QTA-020、MQTT-149）。漏掉这一句的后果是
+		// **离线持久会话被 clean start 清掉之后额度永久挂着**：持久会话
+		// 断开时刻意不还（记录留在存储里继续生效），而这里把那条记录删了
+		// 却没还计数，于是上限取 1 时新会话第一条 QoS 2 就撞 QuotaExceeded。
+		// 活连接那一侧由 adoptLive 还，与上一行的出站是同一对关系。
+		c.releaseInboundQuota(len(old.InboundUnacked))
 	}
 	// 新会话：clean start 时须先清掉存储里可能残留的旧状态。
 	//

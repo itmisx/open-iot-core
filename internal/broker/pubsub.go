@@ -297,13 +297,16 @@ func (c *conn) handlePublish(pp *packet.Publish) error {
 	}
 	msg.StoredAtUnixMs = c.b.opt.Now()
 
-	// 保留消息的写入先于投递：新订阅者应看到最新的 retained。
+	// retained 的速率判定在这里，**写入在下面**：被拒绝的发布不得留下
+	// retained（MQTT-150）。两件事拆开排是因为它们各自要排在不同的东西
+	// 前后——判定要早（拒了就别再往下走），写入要晚（晚于一切可能拒绝
+	// 这条消息的判定），而写入仍然先于投递（新订阅者应看到最新的
+	// retained，这是它一开始放在这里的理由）。
 	if pp.Retain {
 		if !c.b.opt.Limiter.AllowGlobal(ctx, quota.RetainedRatePerTopic, name, 1) ||
 			!c.b.opt.Limiter.AllowGlobal(ctx, quota.RetainedRate, "", 1) {
 			return c.rejectPublish(pp, reason.QuotaExceeded)
 		}
-		c.b.opt.Router.Retained().Set(name, msg, c.b.opt.Router.NextVersion())
 	}
 
 	if pp.QoS == packet.QoS2 {
@@ -330,6 +333,15 @@ func (c *conn) handlePublish(pp *packet.Publish) error {
 			c.close(reason.ServerUnavailable, cluster.EvictAdministrative)
 			return err
 		}
+	}
+
+	// 到这里这条消息已经不可能再被拒绝，retained 才可以改。排在 route
+	// 之前（新订阅者应看到最新的 retained），排在上面那一段之后（入站
+	// QoS 2 的额度与去重落盘都可能拒绝它，而额度那一条是**非致命**拒绝
+	// ——连接还活着，而 retained 已经被改了，新订阅者会收到一条服务端
+	// 刚刚明确拒绝过的消息）。
+	if pp.Retain {
+		c.b.opt.Router.Retained().Set(name, msg, c.b.opt.Router.NextVersion())
 	}
 	delivered := c.b.route(c, msg, pp)
 

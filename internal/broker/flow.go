@@ -22,12 +22,22 @@ import (
 // 索引切换之后再来的写入判定失败，根本不占门。新连接只要在真正需要
 // 排序的那一处（删除旧持久记录之前）调用 drainSessionWrites 等门空出
 // 来，迟到的 Save 就不会复活一条已经删掉的记录（MQTT-142）。
-func (c *conn) enterSessionWrite() bool {
+//
+// inLock 在索引读锁**内**执行，留给那些必须与接管保持原子的记账——
+// 路由表与额度没有 epoch 围栏，放到锁外做，被抢占的旧连接就会把新连接
+// 刚装进去的订阅一起删掉（MQTT-148）。所以这里的分界不是「锁内只做
+// 判定」，而是**锁内只做内存记账、I/O 一律在锁外**：这把锁上有投递热
+// 路径的读者（deliverTo 的 b.lookup），压一轮共识在上面才是那个真问题。
+// inLock 里不得有任何 I/O。
+func (c *conn) enterSessionWrite(inLock func()) bool {
 	clients := c.b.clientShard(c.clientID())
 	clients.mu.RLock()
 	defer clients.mu.RUnlock()
 	if clients.items[c.clientID()] != c {
 		return false
+	}
+	if inLock != nil {
+		inLock()
 	}
 	c.retryState().sessionWriteMu.Lock()
 	return true
@@ -60,7 +70,7 @@ func (c *conn) saveInbound() error {
 	if !c.persistSession {
 		return nil
 	}
-	if !c.enterSessionWrite() {
+	if !c.enterSessionWrite(nil) {
 		return cluster.ErrStaleEpoch
 	}
 	defer c.exitSessionWrite()
