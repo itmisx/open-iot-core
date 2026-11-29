@@ -72,8 +72,10 @@ func (s *Server) emitAudit(actor, remote, method, path, action, target string) {
 //
 // 集群变更已经在总线上，这里只是它的一个消费者。再在成员变更处
 // 打一行日志，就会和这条分叉，以后两边各记各的。
-func (s *Server) watchAudit(ctx context.Context) {
+// 订阅由调用方建立并传进来，理由见 Run 里那段说明（OBS-161）。
+func (s *Server) watchAudit(ctx context.Context, ch <-chan events.Event, cancel func()) {
 	defer s.wg.Done()
+	defer cancel()
 
 	path := filepath.Join(s.dd.Root(), auditLogName)
 	f, err := os.OpenFile(path, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600)
@@ -82,11 +84,6 @@ func (s *Server) watchAudit(ctx context.Context) {
 		return
 	}
 	defer func() { _ = f.Close() }()
-
-	ch, cancel := s.bus.Subscribe(events.Filter{
-		Kinds: events.KindAudit.Mask() | events.KindCluster.Mask(),
-	}, auditQueueDepth)
-	defer cancel()
 
 	enc := json.NewEncoder(f)
 	for {

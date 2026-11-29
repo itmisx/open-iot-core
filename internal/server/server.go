@@ -656,10 +656,34 @@ func (s *Server) Run(ctx context.Context) error {
 	// 被拒操作的日志。在开始接受流量之前订阅，否则最初几次失败的
 	// 接入——往往正是配置刚写错的那几次——不会被记录。
 	// 审计订阅也放在这里：管理端点已经在听，测试会在就绪之后立刻写。
+	//
+	// **订阅必须在调用方协程上完成，不能留在 watchXxx 里面**（OBS-161）。
+	// `go` 一返回这里就继续往下走，而监听端口已经在听了：订阅还没建立的
+	// 那段窗口里发出的事件没有任何订阅者匹配，Emit 是非阻塞分发，于是**直接
+	// 丢掉**——不是延后投递。这条窗口原先靠「新协程通常先被调度」侥幸成立，
+	// 而把审计队列从 256 加深到 8192 之后，那次几 MB 的通道分配就足以让它
+	// 失手：CI 上 `TestAuditLogRecordsAdminWrite` 等满 30 秒拿到一个空文件，
+	// 而本机 11 核跑同一份代码全绿。所以这里把三个订阅都提到 `go` 之前——
+	// 窗口从此与「协程多久被调度到」「缓冲多大」都无关（§6.5：标准一旦立下
+	// 对全部同类生效，这三个的注释写的本来就是同一条意图）。
+	auditCh, auditCancel := s.bus.Subscribe(events.Filter{
+		Kinds: events.KindAudit.Mask() | events.KindCluster.Mask(),
+	}, auditQueueDepth)
+	rejectCh, rejectCancel := s.bus.Subscribe(events.Filter{
+		Kinds: events.KindConn.Mask() | events.KindAuthz.Mask() |
+			events.KindSubscription.Mask(),
+		// 只要授权拒绝。放行的判定事件在热路径上按采样产出，
+		// 量级与消息数同阶，不该进日志。
+		OnlyDenied: true,
+	}, 256)
+	eventCh, eventCancel := s.bus.Subscribe(events.Filter{
+		Kinds: events.KindConn.Mask() | events.KindSubscription.Mask() |
+			events.KindAuthz.Mask() | events.KindMeta.Mask() | events.KindQuota.Mask(),
+	}, 1024)
 	s.wg.Add(3)
-	go s.watchAudit(s.bgCtx)
-	go s.watchRejections(s.bgCtx)
-	go s.watchEvents(s.bgCtx.Done())
+	go s.watchAudit(s.bgCtx, auditCh, auditCancel)
+	go s.watchRejections(s.bgCtx, rejectCh, rejectCancel)
+	go s.watchEvents(s.bgCtx.Done(), eventCh, eventCancel)
 	if s.replStore != nil {
 		s.wg.Add(3)
 		go func() {

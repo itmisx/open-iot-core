@@ -24,8 +24,10 @@ const (
 	eventLogSyncBatch    = 256
 )
 
-func (s *Server) watchEvents(ctxDone <-chan struct{}) {
+// 订阅由调用方建立并传进来，理由见 Run 里那段说明（OBS-161）。
+func (s *Server) watchEvents(ctxDone <-chan struct{}, ch <-chan events.Event, cancel func()) {
 	defer s.wg.Done()
+	defer cancel()
 	path := filepath.Join(s.dd.Root(), eventLogName)
 	f, err := os.OpenFile(path, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600)
 	if err != nil {
@@ -67,12 +69,6 @@ func (s *Server) watchEvents(ctxDone <-chan struct{}) {
 	}()
 	ticker := time.NewTicker(eventLogSyncInterval)
 	defer ticker.Stop()
-
-	ch, cancel := s.bus.Subscribe(events.Filter{
-		Kinds: events.KindConn.Mask() | events.KindSubscription.Mask() |
-			events.KindAuthz.Mask() | events.KindMeta.Mask() | events.KindQuota.Mask(),
-	}, 1024)
-	defer cancel()
 
 	for {
 		select {

@@ -39,16 +39,11 @@ const rejectLogRate = 10
 const rejectLogSummary = 30 * time.Second
 
 // watchRejections 订阅事件并记录被拒的操作。
-func (s *Server) watchRejections(ctx context.Context) {
+// 订阅由调用方建立并传进来，理由见 Run 里那段说明（OBS-161）：留在这里
+// 的话，`go` 返回之后监听端口已经在听，而订阅还没建立——那段窗口里的拒绝
+// 事件直接被丢掉，而这个消费者存在的全部理由就是「配置刚写错的那几次」。
+func (s *Server) watchRejections(ctx context.Context, ch <-chan events.Event, cancel func()) {
 	defer s.wg.Done()
-
-	ch, cancel := s.bus.Subscribe(events.Filter{
-		Kinds: events.KindConn.Mask() | events.KindAuthz.Mask() |
-			events.KindSubscription.Mask(),
-		// 只要授权拒绝。放行的判定事件在热路径上按采样产出，
-		// 量级与消息数同阶，不该进日志。
-		OnlyDenied: true,
-	}, 256)
 	defer cancel()
 
 	var (
