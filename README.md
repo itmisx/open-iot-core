@@ -321,32 +321,13 @@ linux/amd64 与 linux/arm64，以非 root 运行。本地构建 `make image`。
 
 ## 🔒 安全
 
-**默认配置是安全配置**：强制 TLS、强制鉴权、视图陈旧时对新连接 fail-closed。
-不安全的选项必须显式开启，且分为三道**独立**的确认闸，不合并为单一开关 ——
-合并后，三项互不相关的风险将由一次确认同时生效：
+默认启用 TLS 和身份认证，管理 API 使用 Bearer 令牌认证。
 
-| 开关 | 确认的是什么 |
-| --- | --- |
-| `auth.acknowledge_insecure` | 接受完全不认证（`auth.mode: insecure-none`）。该模式下 MQTT 端点绑非回环地址会拒绝启动 |
-| `listeners.admin.acknowledge_public_exposure` | 接受将管理面暴露至网络，即便已配置令牌 |
-| `listeners.admin.acknowledge_plaintext_key_export` | 接受签发接口经明文 HTTP 回传设备私钥 |
+数据目录包含 CA 私钥和访问密钥，未提供应用层加密。请限制目录及备份的访问权限，
+并根据部署环境配置磁盘或存储卷加密。
 
-管理面一律要求 Bearer 令牌，不提供「无鉴权」选项。未配置令牌时整个
-`/api/admin/v1` 与 `/metrics` **不挂载** —— 请求返回 404，而非一个会响应 401
-的版本，后者相当于向攻击者确认此处存在管理面。`/healthz` 与 `/readyz` 始终可用
-且不需要令牌。
-
-**数据目录没有应用层加密**：签发 CA 私钥与兼容面 access key 的 secret 均以明文
-存放，保护仅为目录 `0700` 与文件 `0600`（`AUTH-092` —— 为简化部署而刻意去掉了
-CA 口令）。因此数据目录及其任意一份备份的泄露，等同于泄露整条信任链的签发能力
-与全部 access key。需要静态加密请在**卷那一层**实施（dm-crypt、云盘加密、
-k8s 的 etcd 静态加密）。
-
-**一处已知的不对称**：`require_sni` 默认为 `false`，而 PRD（`NET-013`、`NFR-040`）
-要求默认拒绝缺少 SNI 的连接。自建环境常无 SNI，但默认值与宽松开关当前为同一取值 ——
-此为实现与基线的偏差，而非有意的取舍。
-
-🔏 漏洞报告流程与响应时限见 [SECURITY.md](SECURITY.md)。**请勿在公开 issue 中描述漏洞细节。**
+安全配置详见[部署文档](deploy/README.md#安全配置)。漏洞报告方式见
+[SECURITY.md](SECURITY.md)，请勿在公开 issue 中披露漏洞细节。
 
 ## 📚 文档
 
