@@ -123,7 +123,12 @@ jobs:
           # 这一行是判据：PKI 是**这一次**生成的。不匹配「数据目录已
           # 初始化」——那句在跳过分支里也会打，于是一个残留的卷会让这
           # 一步照样通过（上面的 volume rm 就是为它兜的底）。
-          docker logs smoke-auto 2>&1 | grep -q "PKI 已生成"
+          #
+          # 这条字面量与 cmd/openiotd/init.go 里那句 log 是一处耦合，而它
+          # 只在打 tag 时才跑——2026-11-30 的 v0.0.8 就是这么挂的：PKI 那
+          # 一轮把日志从「PKI 已生成」改成「PKI 已初始化」，门禁全绿、镜像
+          # 推完，冒烟在最后一步红。现由 TestReleaseWorkflowWiring 逐条比对。
+          docker logs smoke-auto 2>&1 | grep -q "PKI 已初始化"
           docker rm -f smoke-auto
 
   binaries:
