@@ -176,7 +176,7 @@ for i in "${!ids[@]}"; do
   mode=join; seeds="  seeds: [\"127.0.0.1:$((BASE + 2))\"]"
   if [ "$i" = 0 ]; then mode=bootstrap; seeds=""; fi
   if [ "$MQTT_TLS" = 1 ]; then
-    mqtt_listeners="  mqtt_tls: {enabled: true, addr: \"127.0.0.1:$mqtt\", require_client_cert: true, client_ca_file: $W/$id/pki/ca-chain.pem, session_ticket_keys_file: $W/ticket.keys, post_quantum_key_exchange: $POST_QUANTUM_TLS}\n  mqtt_plain: {enabled: false}"
+    mqtt_listeners="  mqtt_tls: {enabled: true, addr: \"127.0.0.1:$mqtt\", require_client_cert: true, client_ca_file: $W/$id/pki/ca.pem, session_ticket_keys_file: $W/ticket.keys, post_quantum_key_exchange: $POST_QUANTUM_TLS}\n  mqtt_plain: {enabled: false}"
   elif [ "$MQTT_PROXY" = 1 ]; then
     mqtt_listeners="  mqtt_tls: {enabled: false}\n  mqtt_plain: {enabled: true, addr: \"127.0.0.1:$mqtt\", proxy_protocol: v2, trusted_proxies: [\"127.0.0.0/8\"], proxy_header_timeout: 3s}"
   else
@@ -224,7 +224,7 @@ JSON
   "$W/openiotd" cert issue --data-dir "$W/a" --thing mqttbench \
     --policy "$cert_policy" --out "$W/client" >/dev/null || exit 1
   if [ "$MQTT_TLS" = 1 ]; then
-    TLS_ARGS=(-tls-ca "$W/a/pki/root-ca.pem" -tls-cert "$W/client/mqttbench.pem" \
+    TLS_ARGS=(-tls-ca "$W/a/pki/ca.pem" -tls-cert "$W/client/mqttbench.pem" \
       -tls-key "$W/client/mqttbench.key" -tls-server-name localhost)
   else
     TLS_ARGS=(-proxy-v2-cert "$W/client/mqttbench.pem")

@@ -141,12 +141,9 @@ func (a *adminServer) handleSignCSR(w http.ResponseWriter, r *http.Request) {
 func (a *adminServer) signWith(ctx context.Context, w http.ResponseWriter,
 	in *issueCertRequest, sign func(pki.IssueRequest) (*pki.Issued, error),
 ) (*pki.Issued, bool) {
-	if a.s.ca == nil {
-		writeAPIError(w, http.StatusServiceUnavailable,
-			"未启用内嵌 PKI，无法签发",
-			"在配置里启用 pki，或改用外部 CA 并经 PUT /certificates/{fp} 登记证书")
-		return nil, false
-	}
+	// 这里不判「CA 在不在」：`Server.New` 加载不出签发 CA 就拒绝启动，
+	// 所以 `a.s.ca` 恒不为 nil（见那里的说明）。留一个到不了的 503 分支
+	// 会让读者以为存在「节点起着但签不了」这种状态。
 	if in.Thing == "" {
 		writeAPIError(w, http.StatusBadRequest, "须给出 thing", "绑定的设备名")
 		return nil, false

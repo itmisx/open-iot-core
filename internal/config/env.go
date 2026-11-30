@@ -39,6 +39,8 @@ var envBindings = []EnvVar{
 		c.Listeners.Admin.Addr = v
 		c.Listeners.Admin.Enabled = true
 	}},
+	{EnvPrefix + "CA_CERT_FILE", "pki.ca_cert_file", func(c *Config, v string) { c.PKI.CACertFile = v }},
+	{EnvPrefix + "CA_KEY_FILE", "pki.ca_key_file", func(c *Config, v string) { c.PKI.CAKeyFile = v }},
 	{EnvPrefix + "AUTH_MODE", "auth.mode", func(c *Config, v string) { c.Auth.Mode = AuthMode(v) }},
 	{EnvPrefix + "LOG_LEVEL", "log.level", func(c *Config, v string) { c.Log.Level = v }},
 	{EnvPrefix + "LOG_FORMAT", "log.format", func(c *Config, v string) { c.Log.Format = v }},

@@ -59,7 +59,7 @@ The node's `aws_api.region` setting is an **allow list**, not a default. A regio
 
 ## A self-signed CA must be trusted explicitly
 
-Under HTTPS the node's server certificate is signed by its own CA. The chain resides at `pki/ca-chain.pem` in the data directory, and all three SDKs provide a means of supplying it; see the respective language page.
+Under HTTPS the node's server certificate is signed by its own CA. The chain resides at `pki/ca.pem` in the data directory, and all three SDKs provide a means of supplying it; see the respective language page.
 
 ## Subsequent pages
 

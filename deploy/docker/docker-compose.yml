@@ -1,0 +1,30 @@
+name: openiotd
+
+services:
+  openiotd:
+    image: ${OPENIOTD_IMAGE:-ghcr.io/itmisx/open-iot-core:latest}
+    restart: unless-stopped
+    environment:
+      # 首次启动自动初始化，已有数据保留。
+      OPENIOTD_AUTO_INIT: "1"
+      # 自带 CA 时取消下面两行和 CA 目录挂载的注释。
+      # OPENIOTD_CA_CERT_FILE: /etc/openiotd/device-ca/ca.pem
+      # OPENIOTD_CA_KEY_FILE: /etc/openiotd/device-ca/ca.key
+    command: ["serve", "--config", "/etc/openiotd/openiotd.yaml"]
+    volumes:
+      - data:/var/lib/openiotd
+      - ./openiotd.yaml:/etc/openiotd/openiotd.yaml:ro
+      # 将左侧改为包含 ca.pem、ca.key 的绝对路径。
+      # - /absolute/path/to/device-ca:/etc/openiotd/device-ca:ro
+    ports:
+      - "127.0.0.1:${MQTT_PORT:-8883}:8883"
+      - "127.0.0.1:${ADMIN_PORT:-9090}:9090"
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O-", "http://127.0.0.1:9090/readyz"]
+      interval: 10s
+      timeout: 3s
+      retries: 6
+      start_period: 20s
+
+volumes:
+  data:

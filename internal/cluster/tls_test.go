@@ -593,7 +593,7 @@ func writeNodeFiles(t *testing.T, ca *x509.Certificate, caKey *ecdsa.PrivateKey,
 	// 得显式不带它，见 writeNodeFilesSAN 与 TestTLSPeerCertNeedsNoLocalhostSAN。
 	//
 	// 两份部署清单的脚本已经不签拨号用的名字了（CLU-103）：
-	// gen-certs.sh 只签 DNS:<节点 ID>，prepare.sh 只签 DNS:<Pod 名>。
+	// Kubernetes 的 prepare.sh 只签 DNS:<Pod 名>。
 	// 这里的默认值仍留着，是为了让「SAN 与拨号名对不上」只由上面那条
 	// 专门的用例钉住——每个用例都不带 SAN 的话，这条规则就没有一处
 	// 显式的落点，下一个人会以为那是巧合。

@@ -393,13 +393,24 @@ type BrokerConfig struct {
 	TCPKeepAlive Duration `yaml:"tcp_keepalive"`
 }
 
-// PKIConfig 是内嵌 CA 的配置。
+// PKIConfig 是签发 CA 的配置。
 type PKIConfig struct {
-	Enabled bool `yaml:"enabled"`
-	// RootCertFile 等为空时取 data dir 下的默认路径。
-	RootCertFile    string `yaml:"root_cert_file"`
-	IssuingCertFile string `yaml:"issuing_cert_file"`
-	IssuingKeyFile  string `yaml:"issuing_key_file"`
+	// CACertFile 是单张自签 CA 证书，CAKeyFile 是对应私钥。
+	// 留空则使用数据目录中的 ca.pem 和 ca.key。
+	CACertFile string `yaml:"ca_cert_file"`
+	CAKeyFile  string `yaml:"ca_key_file"`
+	// Enabled 已废弃（PKI-014 修订，2026-11-30）：签发始终启用。
+	//
+	// 留着字段的理由与下面 PassphraseFile 相同：删掉字段的话，写了这一行
+	// 的配置只会得到一句"未知字段"，那句话指向拼写错误，而真实成因是
+	// 「节点起着但不加载签发 CA」这种形态不存在了。
+	Enabled *bool `yaml:"enabled,omitempty"`
+	// RootCertFile 等三项已废弃（PKI-014 修订，2026-11-30）：两级 CA
+	// 换成单层自签 CA，配置键相应收成 ca_cert_file / ca_key_file。
+	// 同样保留字段以给出一条说得清的错误。
+	RootCertFile    string `yaml:"root_cert_file,omitempty"`
+	IssuingCertFile string `yaml:"issuing_cert_file,omitempty"`
+	IssuingKeyFile  string `yaml:"issuing_key_file,omitempty"`
 	// PassphraseFile 已废弃（AUTH-092）。
 	//
 	// CA 私钥的静态加密整条去掉了：私钥以 PEM 落盘，保护只有文件权限。
@@ -536,7 +547,6 @@ func Default() Config {
 			Admin: AdminListener{Enabled: true, Addr: "127.0.0.1:9090"},
 		},
 		PKI: PKIConfig{
-			Enabled:         true,
 			DefaultValidity: Duration(90 * 24 * time.Hour),
 			MaxValidity:     Duration(397 * 24 * time.Hour),
 			ServerHosts:     []string{"localhost", "127.0.0.1"},

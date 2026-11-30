@@ -445,12 +445,9 @@ func (c *Config) validateTLSListener(path string, l *TLSListener) error {
 			"须与 key_file 同时给出或同时留空",
 			"留空则使用 data dir 下由 `openiotd init` 生成的服务端证书")
 	}
-	// 要求客户端证书就必须有信任来源
-	if l.RequireClientCert && l.ClientCAFile == "" && !c.PKI.Enabled {
-		return fieldErr(path+".require_client_cert",
-			"为真但没有客户端证书的信任来源",
-			"请设置 client_ca_file，或启用 pki 以使用内嵌 CA 的信任池")
-	}
+	// require_client_cert 不再要求"有信任来源"这道检查：签发 CA 始终加载
+	// （PKI-014 修订），没配 client_ca_file 时用它的信任池。此前这里拦的是
+	// `pki.enabled: false` 加空 client_ca_file 那种组合，而那个键已退场。
 	return nil
 }
 
@@ -550,20 +547,33 @@ func (c *Config) validateQuota() error {
 }
 
 func (c *Config) validatePKI() error {
+	// 这四个键不存在了，但字段保留着，为的是给出一条说得清的错误而不是
+	// 一句"未知字段"——后者指向拼写错误，会让人去改拼写。house style 同
+	// CLU-195（`pki.passphrase_file`、`aws_api.keys_file` 两个先例）。
+	if c.PKI.Enabled != nil {
+		return fieldErr("pki.enabled", "证书签发始终启用，没有这个开关",
+			"删掉这一行。要用自己的 CA 就配 pki.ca_cert_file 与 pki.ca_key_file")
+	}
+	for field, v := range map[string]string{
+		"root_cert_file":    c.PKI.RootCertFile,
+		"issuing_cert_file": c.PKI.IssuingCertFile,
+		"issuing_key_file":  c.PKI.IssuingKeyFile,
+	} {
+		if v != "" {
+			return fieldErr("pki."+field, "签发 CA 是单层自签 CA，没有两级结构",
+				"改为 pki.ca_cert_file 与 pki.ca_key_file；证书只接受一张自签 CA，"+
+					"不支持中间 CA")
+		}
+	}
 	// 口令文件已不再使用（AUTH-092）。
 	//
 	// 配了也拒绝，而不是忽略：静默忽略之后，运维以为私钥是加密的，
-	// 而磁盘上那份是明文——这个误解比报错严重得多。这一条在
-	// PKI.Enabled 之前判，因为配了它的人更可能是从旧版本升上来的，
-	// 而那种配置多半同时关掉了 pki。
+	// 而磁盘上那份是明文。
 	if c.PKI.PassphraseFile != "" {
 		return fieldErr("pki.passphrase_file", "CA 私钥不再做静态加密",
 			"删掉这一行，并一并去掉环境变量 OPENIOTD_CA_PASSPHRASE。"+
 				"私钥以 PEM 落在数据目录里，靠 0600 的文件权限保护；"+
 				"需要静态加密请在卷一层解决")
-	}
-	if !c.PKI.Enabled {
-		return nil
 	}
 	if len(c.PKI.ServerHosts) == 0 {
 		return fieldErr("pki.server_hosts", "不得为空",
@@ -581,17 +591,12 @@ func (c *Config) validatePKI() error {
 				c.PKI.DefaultValidity, c.PKI.MaxValidity),
 			"默认有效期不能超过上限，否则每次签发都会被静默截断")
 	}
-	// 文件路径须成组给出：三者缺一就无法构成可用的签发 CA
-	set := 0
-	for _, f := range []string{c.PKI.RootCertFile, c.PKI.IssuingCertFile, c.PKI.IssuingKeyFile} {
-		if f != "" {
-			set++
-		}
-	}
-	if set != 0 && set != 3 {
-		return fieldErr("pki.issuing_cert_file",
-			"root_cert_file、issuing_cert_file、issuing_key_file 须同时给出或同时留空",
-			"留空则使用 data dir 下由 `openiotd init` 生成的 CA")
+	// 两者缺一都无法构成可用的签发 CA：只给证书签不出东西，只给私钥
+	// 连信任根都没有。配了一半就拒，否则表现是"配了自带 CA 却用着自动
+	// 生成的那张"，而两者在日志里长得一样。
+	if (c.PKI.CACertFile == "") != (c.PKI.CAKeyFile == "") {
+		return fieldErr("pki.ca_cert_file", "ca_cert_file 与 ca_key_file 须同时给出",
+			"两者同时留空则使用数据目录里自动生成的 ca.pem / ca.key")
 	}
 	return nil
 }
@@ -613,13 +618,10 @@ func (c *Config) validateIoT() error {
 func (c *Config) validateAuth() error {
 	switch c.Auth.Mode {
 	case AuthCert:
-		if !c.PKI.Enabled && c.Listeners.MQTTTLS.ClientCAFile == "" &&
-			c.Listeners.MQTTALPN.ClientCAFile == "" &&
-			c.Listeners.MQTTPlain.ProxyProtocol != "v2" {
-			return fieldErr("auth.mode",
-				"为 cert 但既未启用 pki 也未配置 client_ca_file",
-				"证书认证需要一个信任来源")
-		}
+		// 这里没有检查，不是漏了：cert 模式需要一个信任来源，而签发 CA
+		// 现在**始终加载**（PKI-014 修订），信任池恒定存在（见
+		// server.LoadClientCAs）。此前这里拦的是"mode: cert 但既没启用
+		// pki 也没配 client_ca_file"，而 pki.enabled 已经退场。
 	case AuthInsecureNone:
 		// 两道确认对应两种不同的风险，不合并：
 		// 一是"根本不认证"，二是"不认证且对外暴露"。

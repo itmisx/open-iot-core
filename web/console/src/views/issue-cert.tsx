@@ -186,7 +186,7 @@ function IssuedPanel(props: { t: T; issued: IssuedCert; onClose: () => void }) {
         <PemBlock
           t={t}
           label={t('issue.chainPem')}
-          filename="ca-chain.pem"
+          filename="ca.pem"
           text={issued.chainPem}
         />
 

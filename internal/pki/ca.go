@@ -48,8 +48,10 @@ type CARequest struct {
 
 // 默认的 CA 有效期。
 //
-// 根 CA 取 10 年、签发 CA 取 2 年，是为了让签发 CA 的轮换成为常规操作
-// 而不是十年一遇的事件——轮换路径只有被定期走过才是可靠的（PRD PKI-014）。
+// 本项目用的是 CreateRootCA 这一支，10 年：它既是信任根又是签发者
+// （PKI-014 修订，单层自签 CA），换掉它等于换掉整条信任链，所以不是
+// 一项常规操作。defaultIssuingValidity 只服务于 CreateIssuingCA，而那个
+// 函数已不在产品的签发路径上（见它自己的注释）。
 const (
 	defaultRootValidity    = 10 * 365 * 24 * time.Hour
 	defaultIssuingValidity = 2 * 365 * 24 * time.Hour
@@ -71,8 +73,10 @@ func serialNumber() (*big.Int, error) {
 
 // CreateRootCA 创建一个自签名的根 CA。
 //
-// 根 CA 的私钥应当离线保管：本函数把它交给调用方，由其决定存放方式
-// （PRD PKI-014 的离线根加在线签发 CA 结构）。
+// 私钥由调用方保管。这是产品实际使用的那一支：节点的签发 CA 就是这张
+// 自签证书本身（PKI-014 修订），私钥在线——自动签发要求如此，而加一层
+// 中间 CA 并不改变这一点，只多出一条要装配、备份与在设备侧拼链的路径。
+// `MaxPathLen` 因此应当传 0：这张 CA 不该再签出下级 CA。
 func CreateRootCA(req CARequest, nowMs int64) (*Bundle, error) {
 	if req.CommonName == "" {
 		return nil, ErrCommonNameRequired
@@ -99,7 +103,16 @@ func CreateRootCA(req CARequest, nowMs int64) (*Bundle, error) {
 	return &Bundle{Cert: cert, Key: key}, nil
 }
 
-// CreateIssuingCA 用根 CA 签发一个在线签发 CA。
+// CreateIssuingCA 用根 CA 签发一个下级 CA。
+//
+// **已不在产品的签发路径上**（PKI-014 修订为单层自签 CA）：server 侧的
+// configuredCA 只接受一张自签证书，两张或中间 CA 一律拒绝。留着它不是
+// 忘了删——它现在的用处是给那条规则**造反例材料**（见
+// server.TestCustomCARejectsInvalidMaterial 的 intermediate-* 几格）：
+// 没有它就只能手写 DER 模板，而那样的用例证明不了"真实的中间 CA 会被拒"。
+//
+// 要把中间 CA 接回签发路径的话，改的是 server.configuredCA 与下发给设备
+// 的链（pki.New 的 chain 参数本来就支持多张），不是这个函数。
 func CreateIssuingCA(root *Bundle, req CARequest, nowMs int64) (*Bundle, error) {
 	if root == nil || root.Cert == nil || root.Key == nil {
 		return nil, errors.New("pki: 缺少根 CA")
@@ -214,6 +227,9 @@ type CA struct {
 // New 创建一个签发 CA。
 //
 // chain 应为「签发 CA、…、根 CA」的顺序，用于下发给设备以校验服务端。
+// 本项目实际只传一张（那张自签 CA 既是签发者又是根，PKI-014 修订）；
+// 多张的能力留着，因为它决定的是下发给设备的 ChainPEM 长什么样，而
+// 「要不要支持中间 CA」是 server.configuredCA 那一层的决定。
 func New(issuer *Bundle, chain []*x509.Certificate, policy Policy, now func() int64) (*CA, error) {
 	switch {
 	case issuer == nil || issuer.Cert == nil:

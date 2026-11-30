@@ -40,7 +40,7 @@ def make_clients(endpoint, region, key_id, secret, ca_file=None):
         # 等好几秒才出现的 403。
         config=Config(retries={"max_attempts": 1}),
     )
-    # 节点用自签 CA 时要显式信任它。CA 链在数据目录的 pki/ca-chain.pem。
+    # 节点用自签 CA 时要显式信任它。CA 证书在数据目录的 pki/ca.pem。
     if ca_file:
         common["verify"] = ca_file
     return boto3.client("iot", **common), boto3.client("iot-data", **common)

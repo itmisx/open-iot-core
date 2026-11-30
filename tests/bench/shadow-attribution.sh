@@ -23,7 +23,7 @@ DURATION=${DURATION:-8s}
 WARMUP=${WARMUP:-2s}
 BASE=${BASE:-43200}
 OUT=${OUT:-/dev/null}
-# 影子分片数。生产清单（deploy/cluster/k8s 与 compose）都是 4，而默认 0 表示
+# 影子分片数。生产清单（deploy/k8s）都是 4，而默认 0 表示
 # 影子写入仍走**单个**元数据 Raft 组——两者不是同一条路径，量出来差一个量级。
 # 默认留 0 是为了能单独量出分片带来的那一截；要对标生产就显式给 4。
 # 单节点不支持：standalone 写任何 cluster.replication 配置都会被配置层拒绝
@@ -157,7 +157,7 @@ issue_bench_cert() { # $1=数据目录
 JSON
 	"$W/openiotd" cert issue --data-dir "$data" --thing mqttbench \
 		--policy "$policy" --out "$W/client" >/dev/null || die "签发影子压测证书失败"
-	TLS_ARGS=(-tls-ca "$data/pki/root-ca.pem" -tls-cert "$W/client/mqttbench.pem" \
+	TLS_ARGS=(-tls-ca "$data/pki/ca.pem" -tls-cert "$W/client/mqttbench.pem" \
 		-tls-key "$W/client/mqttbench.key" -tls-server-name localhost)
 }
 
@@ -166,7 +166,7 @@ start_single() {
 	local mqtt_listeners auth_mode=insecure-none acknowledge_insecure=true
 	if [ "$MQTT_TLS" = 1 ]; then
 		issue_bench_cert "$W/d"
-		mqtt_listeners="  mqtt_tls: {enabled: true, addr: \"127.0.0.1:${BASE}\", require_client_cert: true, client_ca_file: $W/d/pki/ca-chain.pem}
+		mqtt_listeners="  mqtt_tls: {enabled: true, addr: \"127.0.0.1:${BASE}\", require_client_cert: true, client_ca_file: $W/d/pki/ca.pem}
   mqtt_plain: {enabled: false}"
 		auth_mode=cert
 		acknowledge_insecure=false
@@ -260,7 +260,7 @@ start_cluster() {
 		local mode=join seeds="  seeds: [\"127.0.0.1:$((BASE + 12))\"]"
 		if [ "$i" = 0 ]; then mode=bootstrap; seeds=""; fi
 		if [ "$MQTT_TLS" = 1 ]; then
-			mqtt_listeners="  mqtt_tls: {enabled: true, addr: \"127.0.0.1:${mqtt}\", require_client_cert: true, client_ca_file: $W/$id/pki/ca-chain.pem}
+			mqtt_listeners="  mqtt_tls: {enabled: true, addr: \"127.0.0.1:${mqtt}\", require_client_cert: true, client_ca_file: $W/$id/pki/ca.pem}
   mqtt_plain: {enabled: false}"
 		else
 			mqtt_listeners="  mqtt_tls: {enabled: false}

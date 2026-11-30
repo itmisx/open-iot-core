@@ -80,7 +80,7 @@ const zh: Dict = {
     '这不是故障：管理面已经答复，只是上方的筛选把结果滤空了。放宽条件或清除筛选再看一次。',
   'common.clearFilter': '清除筛选',
   'common.connectCmd':
-    'mosquitto_sub -h 127.0.0.1 -p 8883 \\\n  --cert .demo/devices/sensor-01/sensor-01.pem \\\n  --key  .demo/devices/sensor-01/sensor-01.key \\\n  --cafile .demo/devices/sensor-01/ca-chain.pem \\\n  -i sensor-01 -t \'$aws/things/sensor-01/#\'',
+    'mosquitto_sub -h 127.0.0.1 -p 8883 \\\n  --cert .demo/devices/sensor-01/sensor-01.pem \\\n  --key  .demo/devices/sensor-01/sensor-01.key \\\n  --cafile .demo/devices/sensor-01/ca.pem \\\n  -i sensor-01 -t \'$aws/things/sensor-01/#\'',
 
   'gate.tagline': '自托管的设备接入与管理',
   'gate.title': '需要管理面令牌',
@@ -211,7 +211,7 @@ const zh: Dict = {
   'issue.keyOnce': '私钥只在本次出现，关闭后无法再次获取，请先保存。',
   'issue.certPem': '设备证书',
   'issue.keyPem': '设备私钥（只此一次）',
-  'issue.chainPem': 'CA 链（设备需要信任它）',
+  'issue.chainPem': 'CA 证书（设备需要信任它）',
   'issue.copy': '复制',
   'issue.copied': '已复制',
   'issue.download': '下载',
@@ -514,7 +514,7 @@ const en: Dict = {
     'This is not a failure: the admin API answered, the filter above just excluded everything. Loosen it or clear it and look again.',
   'common.clearFilter': 'Clear filter',
   'common.connectCmd':
-    'mosquitto_sub -h 127.0.0.1 -p 8883 \\\n  --cert .demo/devices/sensor-01/sensor-01.pem \\\n  --key  .demo/devices/sensor-01/sensor-01.key \\\n  --cafile .demo/devices/sensor-01/ca-chain.pem \\\n  -i sensor-01 -t \'$aws/things/sensor-01/#\'',
+    'mosquitto_sub -h 127.0.0.1 -p 8883 \\\n  --cert .demo/devices/sensor-01/sensor-01.pem \\\n  --key  .demo/devices/sensor-01/sensor-01.key \\\n  --cafile .demo/devices/sensor-01/ca.pem \\\n  -i sensor-01 -t \'$aws/things/sensor-01/#\'',
 
   'gate.tagline': 'Self-hosted device connectivity and management',
   'gate.title': 'Admin token required',
@@ -645,7 +645,7 @@ const en: Dict = {
   'issue.keyOnce': 'The private key appears only now. Save it before closing.',
   'issue.certPem': 'Device certificate',
   'issue.keyPem': 'Device private key (shown once)',
-  'issue.chainPem': 'CA chain (the device must trust it)',
+  'issue.chainPem': 'CA certificate (the device must trust it)',
   'issue.copy': 'Copy',
   'issue.copied': 'Copied',
   'issue.download': 'Download',

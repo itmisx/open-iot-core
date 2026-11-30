@@ -288,11 +288,28 @@ func TestValidationErrorsNameTheField(t *testing.T) {
 		{"还配着 CA 口令文件", func(c *Config) {
 			c.PKI.PassphraseFile = "/etc/openiotd/ca.pass"
 		}, "pki.passphrase_file"},
-		{"关了 pki 也要报出口令文件", func(c *Config) {
-			c.PKI.Enabled = false
-			c.Listeners.MQTTTLS.ClientCAFile = "/ca.pem"
-			c.PKI.PassphraseFile = "/etc/openiotd/ca.pass"
-		}, "pki.passphrase_file"},
+		// 退场的 PKI 键同样要逐条报出来（PKI-014 修订）：靠 KnownFields 报
+		// "未知字段"的话，那句话指向拼写错误，不告诉任何人该改成什么。
+		{"还配着 pki.enabled", func(c *Config) {
+			enabled := false
+			c.PKI.Enabled = &enabled
+		}, "pki.enabled"},
+		{"还配着根 CA 路径", func(c *Config) {
+			c.PKI.RootCertFile = "/pki/root-ca.pem"
+		}, "pki.root_cert_file"},
+		{"还配着签发 CA 证书路径", func(c *Config) {
+			c.PKI.IssuingCertFile = "/pki/issuing-ca.pem"
+		}, "pki.issuing_cert_file"},
+		{"还配着签发 CA 私钥路径", func(c *Config) {
+			c.PKI.IssuingKeyFile = "/pki/issuing-ca.key"
+		}, "pki.issuing_key_file"},
+		// 自带 CA 的两个路径必须成对：配一半的表现是"配了却用着自动生成的那张"。
+		{"自带 CA 只配了证书", func(c *Config) {
+			c.PKI.CACertFile = "/pki/ca.pem"
+		}, "pki.ca_cert_file"},
+		{"自带 CA 只配了私钥", func(c *Config) {
+			c.PKI.CAKeyFile = "/pki/ca.key"
+		}, "pki.ca_cert_file"},
 		// 没有接线的旋钮要报出来，不能静默接受（CLU-195）。静默接受的后果是
 		// 运维以为吊销状态每 30 秒被重新校验一遍，而那一层根本不存在。
 		{"还配着没实现的周期校验", func(c *Config) {
@@ -311,17 +328,11 @@ func TestValidationErrorsNameTheField(t *testing.T) {
 			"listeners.mqtt_tls.min_tls_version"},
 		{"只给了证书没给私钥", func(c *Config) { c.Listeners.MQTTTLS.CertFile = "/a.pem" },
 			"listeners.mqtt_tls.cert_file"},
-		{"要求客户端证书但无信任来源", func(c *Config) {
-			c.PKI.Enabled = false
-			c.Listeners.MQTTTLS.RequireClientCert = true
-			c.Auth.Mode = AuthInsecureNone
-			c.Auth.AcknowledgeInsecure = true
-		}, "listeners.mqtt_tls.require_client_cert"},
 		{"默认有效期超过上限", func(c *Config) {
 			c.PKI.MaxValidity = Duration(time.Hour)
 		}, "pki.default_validity"},
-		{"CA 文件只给了一部分", func(c *Config) { c.PKI.RootCertFile = "/r.pem" },
-			"pki.issuing_cert_file"},
+		{"CA 文件只给了一部分", func(c *Config) { c.PKI.CACertFile = "/ca.pem" },
+			"pki.ca_cert_file"},
 		{"认证方式无效", func(c *Config) { c.Auth.Mode = "oauth" }, "auth.mode"},
 		{"日志级别无效", func(c *Config) { c.Log.Level = "trace" }, "log.level"},
 		{"日志格式无效", func(c *Config) { c.Log.Format = "logfmt" }, "log.format"},
@@ -581,6 +592,59 @@ func TestEveryConfigSectionHasNonZeroDefault(t *testing.T) {
 		if !ok {
 			t.Errorf("配置段 %s 在 Default() 中没有默认值；"+
 				"落到零值的段会让对应功能被静默跳过", name)
+		}
+	}
+}
+
+func TestExternalCAEnvironment(t *testing.T) {
+	c := Default()
+	c.ApplyEnv(envOf(map[string]string{
+		"OPENIOTD_CA_CERT_FILE": "/mounted/ca.pem",
+		"OPENIOTD_CA_KEY_FILE":  "/mounted/ca.key",
+	}))
+	if c.PKI.CACertFile != "/mounted/ca.pem" || c.PKI.CAKeyFile != "/mounted/ca.key" {
+		t.Fatalf("CA paths = %+v", c.PKI)
+	}
+	if err := c.Validate(); err != nil {
+		t.Fatal(err)
+	}
+	c = Default()
+	c.ApplyEnv(envOf(map[string]string{"OPENIOTD_CA_CERT_FILE": "/mounted/ca.pem"}))
+	if err := c.Validate(); err == nil {
+		t.Fatal("unpaired CA environment accepted")
+	}
+}
+
+// TestRetiredPKIKeysExplainThemselves 钉住退场的 PKI 键给出的是**说得清的**
+// 错误，而不是一句"未知字段"。
+//
+// 这四个键删掉字段也会让启动失败，所以问题不是"会不会报"，而是报出来的
+// 那句话有没有用："未知字段"指向拼写错误，会让人去改拼写，而这几行的真实
+// 成因是选项不存在了。house style 见 CLU-195 与 aws_api.keys_file、
+// pki.passphrase_file 两个先例。
+func TestRetiredPKIKeysExplainThemselves(t *testing.T) {
+	cases := map[string]string{
+		"pki:\n  enabled: true\n":                  "始终启用",
+		"pki:\n  enabled: false\n":                 "始终启用",
+		"pki:\n  root_cert_file: /root.pem\n":      "单层自签 CA",
+		"pki:\n  issuing_cert_file: /issuer.pem\n": "单层自签 CA",
+		"pki:\n  issuing_key_file: /issuer.key\n":  "单层自签 CA",
+	}
+	for in, want := range cases {
+		cfg, err := Decode(strings.NewReader(in))
+		if err != nil {
+			t.Fatalf("%q 应当被解析接受（字段保留着）: %v", in, err)
+		}
+		err = cfg.Validate()
+		if err == nil {
+			t.Fatalf("%q 必须被拒绝", in)
+		}
+		if !strings.Contains(err.Error(), want) {
+			t.Errorf("%q 的错误没有说清成因（缺 %q）: %v", in, want, err)
+		}
+		// 顺带钉住替代方案出现在同一句里：这一句是使用者唯一会看到的。
+		if !strings.Contains(err.Error(), "ca_cert_file") {
+			t.Errorf("%q 的错误没有指出该改成什么: %v", in, err)
 		}
 	}
 }

@@ -111,10 +111,9 @@ broker:
 # 名字打错会被拒绝启动，并在错误里列出全部可用名字（QTA-109）。
 quota: {}
 pki:
-  enabled: true
-  root_cert_file: ""
-  issuing_cert_file: ""
-  issuing_key_file: ""
+  # 自带 CA 时填写这两个路径；默认自动生成单层 CA。
+  ca_cert_file: ""
+  ca_key_file: ""
   default_validity: 2160h0m0s
   max_validity: 9528h0m0s
   server_hosts:

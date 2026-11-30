@@ -18,19 +18,15 @@ import (
 func newTLSHandshakeBenchConfigs(b *testing.B) (*tls.Config, *tls.Config) {
 	b.Helper()
 	now := time.Now().UnixMilli()
+	// 单张自签 CA：握手要搬的证书链长度跟着它变，而基准要量的是节点
+	// 真实装配出来的那一种（PKI-014 修订）。
 	root, err := pki.CreateRootCA(pki.CARequest{
-		CommonName: "Benchmark Root", MaxPathLen: 1,
+		CommonName: "Benchmark CA", MaxPathLen: 0,
 	}, now)
 	if err != nil {
 		b.Fatal(err)
 	}
-	issuing, err := pki.CreateIssuingCA(root, pki.CARequest{
-		CommonName: "Benchmark Issuing", MaxPathLen: 0,
-	}, now)
-	if err != nil {
-		b.Fatal(err)
-	}
-	ca, err := pki.New(issuing, []*x509.Certificate{issuing.Cert, root.Cert},
+	ca, err := pki.New(root, []*x509.Certificate{root.Cert},
 		pki.DefaultPolicy(), func() int64 { return now })
 	if err != nil {
 		b.Fatal(err)

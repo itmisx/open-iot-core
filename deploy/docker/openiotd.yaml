@@ -1,0 +1,25 @@
+node:
+  mode: standalone
+  data_dir: /var/lib/openiotd
+
+listeners:
+  mqtt_tls:
+    enabled: true
+    addr: 0.0.0.0:8883
+    require_client_cert: true
+
+  admin:
+    enabled: true
+    addr: 0.0.0.0:9090
+    acknowledge_public_exposure: true
+
+pki:
+  # 配置 CA 证书和私钥时使用自带 CA；否则首次初始化自动生成，后续复用。
+  # 首次启动前填写设备连接的域名或 IP；修改后不会自动重签证书。
+  server_hosts:
+    - localhost
+    - 127.0.0.1
+
+log:
+  level: info
+  format: json

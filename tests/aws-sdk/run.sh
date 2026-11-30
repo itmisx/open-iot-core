@@ -18,7 +18,7 @@ DATA="${WORK}/data"
 export AWS_DEFAULT_REGION=us-east-1
 export AWS_ENDPOINT="http://127.0.0.1:${ADMIN_PORT}/api/aws"
 export MQTT_PORT
-export CA_FILE="${DATA}/pki/ca-chain.pem"
+export CA_FILE="${DATA}/pki/ca.pem"
 export WORK
 export THING=lamp-boto
 export POLICY=boto-open

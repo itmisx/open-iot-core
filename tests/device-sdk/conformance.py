@@ -62,7 +62,7 @@ def paths(thing):
     d = os.path.join(WORK, thing)
     return (os.path.join(d, f'{thing}.pem'),
             os.path.join(d, f'{thing}.key'),
-            os.path.join(d, 'ca-chain.pem'))
+            os.path.join(d, 'ca.pem'))
 
 
 def admin(method, path, body=None):
@@ -230,7 +230,7 @@ def t_revoke():
     os.makedirs(d, exist_ok=True)
     for fname, content in ((f'{name}.pem', issued['certificatePem']),
                            (f'{name}.key', issued['privateKeyPem']),
-                           ('ca-chain.pem', issued['chainPem'])):
+                           ('ca.pem', issued['chainPem'])):
         with open(os.path.join(d, fname), 'w') as f:
             f.write(content)
     os.chmod(os.path.join(d, f'{name}.key'), 0o600)

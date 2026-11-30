@@ -250,16 +250,22 @@ func New(opt Options) (*Server, error) {
 	}
 	s.rt = router.New(ropt)
 
-	if s.cfg.PKI.Enabled {
-		ca, err := LoadCA(s.dd, &s.cfg, s.now)
-		if err != nil {
-			return nil, err
-		}
-		s.ca = ca
-		s.ready.Set(compPKI, true, "")
-	} else {
-		s.ready.Set(compPKI, true, "未启用")
+	// 签发 CA **始终加载**，没有「不启用 PKI」这种形态（PKI-014 修订）。
+	//
+	// 自动签发是本项目的核心能力，而它要求签发私钥在线——换成中间 CA 也
+	// 一样在线，所以那一层只增加装配复杂度，不改变风险。由此得到一条
+	// 全仓库可依赖的不变量：**`s.ca` 恒不为 nil**，管理面与兼容面的签发
+	// 接口不必再判「CA 在不在」。加回「可选的 PKI」就要同时加回那几处
+	// 判断，否则是 nil 解引用，而全仓库没有 `recover`。
+	//
+	// 加载失败一律拒绝启动，不降级为「能起但签不了」：后者的症状是设备
+	// 侧的 503，而真因（CA 文件丢了、外部 CA 没挂进来）在节点上看不见。
+	ca, err := LoadCA(s.dd, &s.cfg, s.now)
+	if err != nil {
+		return nil, err
 	}
+	s.ca = ca
+	s.ready.Set(compPKI, true, "")
 
 	auth, err := s.buildAuthenticator()
 	if err != nil {

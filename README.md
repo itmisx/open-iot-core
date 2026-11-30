@@ -61,7 +61,7 @@ MQTT broker、设备注册、证书 PKI、Device Shadow、IoT Policy、AWS 兼�
 
 ```bash
 git clone https://github.com/itmisx/open-iot-core.git
-cd open-iot-core/deploy/standalone/compose
+cd open-iot-core/deploy/docker
 docker compose up -d
 
 # 查看登录控制台所需的管理面令牌
@@ -80,7 +80,7 @@ go build -o openiotd ./cmd/openiotd
 ./openiotd serve --data-dir ./data
 ```
 
-完整的单机、集群、Docker 与 Kubernetes 路径见[部署](#-部署)。
+完整的单机与集群部署步骤见[部署](#-部署)。
 
 <details>
 <summary><b>🧯 首次连接的常见失败原因</b> —— 返回 <code>NotAuthorized</code> 时先查此处</summary>
@@ -134,6 +134,12 @@ region 须在节点的允许列表内；凭据为控制台「访问控制」页�
 `aws_api.region` 独立用于 SigV4 验签，不受此变更影响。
 
 格式依据：[AWS IoT Core action resources](https://docs.aws.amazon.com/iot/latest/developerguide/iot-action-resources.html)。
+
+### CA 与证书
+
+默认生成单层 CA，直接签发证书。可通过 `pki.ca_cert_file` 和 `pki.ca_key_file`
+使用自己的自签 CA，仅需 `ca.pem` 和 `ca.key`；服务端 TLS 证书可独立配置。
+步骤见[部署文档](deploy/README.md#证书配置)。
 
 ## 📐 架构
 
@@ -293,31 +299,26 @@ openiotd version       打印版本
 将导致启动失败，而非被忽略。示例配置在 [`examples/openiotd.yaml`](examples/openiotd.yaml)。
 
 > [!NOTE]
-> `init` 与 `serve` 是两个步骤，**`serve` 不会自动初始化目录**：因 `data_dir` 填写
-> 错误而自动新建空集群的 `serve`，其症状为「所有设备认证失败」，而真实原因无从观察。
-> 四份部署清单中的 init 均为编排的前置步骤并带 `--if-needed`，故使用编排时仍是
-> 一条命令完成。
+> `init` 初始化数据目录，`serve` 启动已有节点，**`serve` 不会自动初始化**：
+> 因 `data_dir` 填错而自动新建空集群的 `serve`，症状是「所有设备认证失败」，
+> 而真实原因无从观察。单机 Compose 清单用镜像的 `OPENIOTD_AUTO_INIT` 把这一步
+> 收成一条命令，Kubernetes 的初始化是一个看得见的步骤，见其部署文档。
 
 ## 🐳 部署
 
-`deploy/` 按「单节点 / 集群」分两层，每份均写明提供与**不提供**的内容：
+`deploy/` 提供以下部署方式，每份文档均包含自动生成 CA 和自带 CA 的步骤：
 
 | 清单 | 说明 |
 | --- | --- |
-| [`standalone/compose/`](deploy/standalone/compose/) | 单节点，`docker compose up -d` 一条命令 |
-| [`standalone/docker/`](deploy/standalone/docker/) | 单节点，裸 docker 命令，便于嵌入既有脚本 |
-| [`cluster/compose/`](deploy/cluster/compose/) | 单机三节点，用于验证集群行为，**不是**高可用 |
-| [`cluster/k8s/`](deploy/cluster/k8s/) | 跨机三节点，**仅在单节点集群上验证过**（跨故障域部分未验证） |
+| [`docker/`](deploy/docker/) | 单节点，`docker compose up -d` 一条命令 |
+| [`k8s/`](deploy/k8s/) | 跨机三节点，**仅在单节点集群上验证过**（跨故障域部分未验证） |
 
 镜像 `ghcr.io/itmisx/open-iot-core`，由打 tag 触发的流水线构建推送，覆盖
 linux/amd64 与 linux/arm64，以非 root 运行。本地构建 `make image`。
 
-> [!CAUTION]
-> 部署前请先阅读 [`deploy/README.md`](deploy/README.md) 的「开始之前定一件事」：
-> **`pki.server_hosts`** 事后变更须重新初始化，而重新初始化
-> 等同于更换整条信任链 —— 已签发的设备证书全部作废。集群另有两项硬性约束
-> （复制链独立于设备 CA、三节点共用同一套设备 CA）在
-> [`deploy/cluster/README.md`](deploy/cluster/README.md)。
+部署前请配置设备连接的域名与 CA，见[证书配置](deploy/README.md#证书配置)。
+域名变更时更新服务端证书即可，无需更换设备 CA。集群应使用独立的复制 TLS
+证书，并让所有签发节点共享同一套设备 CA，见[集群部署](deploy/k8s/README.md)。
 
 ## 🔒 安全
 
@@ -326,8 +327,7 @@ linux/amd64 与 linux/arm64，以非 root 运行。本地构建 `make image`。
 数据目录包含 CA 私钥和访问密钥，未提供应用层加密。请限制目录及备份的访问权限，
 并根据部署环境配置磁盘或存储卷加密。
 
-安全配置详见[部署文档](deploy/README.md#安全配置)。漏洞报告方式见
-[SECURITY.md](SECURITY.md)，请勿在公开 issue 中披露漏洞细节。
+安全配置详见[部署文档](deploy/README.md#安全配置)。请勿在公开 issue 中披露漏洞细节。
 
 ## 📚 文档
 

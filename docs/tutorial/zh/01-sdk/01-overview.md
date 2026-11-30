@@ -59,7 +59,7 @@ curl -s -X POST http://127.0.0.1:9090/api/admin/v1/awskeys \
 
 ## 自签 CA 须显式信任
 
-启用 HTTPS 时，节点的服务端证书由自有 CA 签发。CA 链位于数据目录的 `pki/ca-chain.pem`，三种 SDK 均提供传入该链的入口，详见各语言页。
+启用 HTTPS 时，节点的服务端证书由自有 CA 签发。CA 链位于数据目录的 `pki/ca.pem`，三种 SDK 均提供传入该链的入口，详见各语言页。
 
 ## 后续章节
 

@@ -128,12 +128,10 @@ openssl 或网络的验收一律置于门禁之外，由改动者按下表手动
 
 `deploy/` 按「单节点 / 集群」两层组织：
 
-- `standalone/`：`docker/`（裸命令）与 `compose/`，两者共用
-  `standalone/openiotd.yaml` 一份配置。
-- `cluster/`：`compose/`（单机三容器，用于验证集群行为，**不构成高
-  可用**）与 `k8s/`（跨机三节点）。
+- `docker/`：`docker-compose.yml` 与 `openiotd.yaml`，单机统一使用 Docker Compose。
+- `k8s/`：Kubernetes 三节点部署及集群操作说明。
 
-`deploy/Dockerfile` 位于仓库根目录，四种部署方式共用。镜像由打 tag 触发
+`deploy/Dockerfile` 由各部署方式共用。镜像由打 tag 触发
 的 `.github/workflows/release.yml` 推送到 `ghcr.io/itmisx/open-iot-core`，
 推送前先过 `make gate`。本地构建用 `make image`。
 
@@ -141,12 +139,9 @@ openssl 或网络的验收一律置于门禁之外，由改动者按下表手动
 
 **共通内容只写一处，改动时不要向叶子目录复制**：
 
-- `deploy/README.md`：四种方式都成立的内容——一个一次性决定
-  （`pki.server_hosts`，事后变更须重新初始化）、数据卷是明文密钥库这件事、
-  init 与 serve 两步、探活端点、运维命令。
-- `deploy/cluster/README.md`：集群共通的内容——多数派算术、能力与边界表、
-  节点增减、复制链独立于设备 CA 且 CN 必须等于节点 ID。
-- 叶子目录只保留命令。
+- `deploy/README.md`：CA 配置、初始化、安全与通用操作。
+- `deploy/docker/README.md`：单机 Compose 部署和维护。
+- `deploy/k8s/README.md`：Kubernetes 部署、五条铁律、分片数、成员变更、升级与备份。
 
 ### 5.2 k8s 清单的验证边界
 
@@ -155,7 +150,7 @@ k8s 清单已在 **Docker Desktop 的单节点集群上实跑**（2026-10-31）�
 到哪一步。
 
 那一轮暴露了 CLU-102：复制层拨号把对端证书按 `localhost` 做主机名校验，
-而三处证书装置（验收脚本、compose 的 gen-certs、包内的 `writeNodeFiles`）
+而证书装置（验收脚本、Kubernetes 的 prepare.sh、包内的 `writeNodeFiles`）
 恰好都签了 `DNS:localhost`，于是全部测试通过而 k8s 起不来。
 **改动复制链的证书装置时不要再签入拨号所用的名字**（CLU-103）——只有当
 SAN 与拨号名字不一致时，验的才真是「按 CommonName 认身份」。
@@ -293,12 +288,12 @@ SAN 与拨号名字不一致时，验的才真是「按 CommonName 认身份」�
     `make examples-test`（不进门禁：需要 Python、JDK 与网络）。
 
 15. **数据目录里的密钥材料是明文的**（AUTH-092，2026-11-18）。签发 CA 私钥
-    以普通 PEM 落在 `pki/issuing-ca.key`，兼容面 access key 的 secret 以明文
+    以普通 PEM 落在 `pki/ca.key`，兼容面 access key 的 secret 以明文
     进复制的冷层，保护只有目录 0700 与文件 0600。CA 口令（环境变量
     `OPENIOTD_CA_PASSPHRASE` 与 `pki.passphrase_file`）与 `internal/secretbox`
     整个包一起去掉了；旧配置里写着 `pki.passphrase_file` 会被配置层拒绝。
 
-    换到的是部署与运维的简单——四种部署方式、五个验收脚本与 CI 的冒烟不必
+    换到的是部署与运维的简单——各部署方式、五个验收脚本与 CI 的冒烟不必
     再各想一遍「同一个口令怎么送进容器」，k8s 少一个 Secret。**不要把它当成
     漏实现而「补」回来**：要加强这一层就走 `KeyStore` 的 pkcs11 / kms 后端
     （CLU-030），或在卷那一层加密，而不是把口令加回应用层。
@@ -685,6 +680,40 @@ SAN 与拨号名字不一致时，验的才真是「按 CommonName 认身份」�
     **都还没有**，事件源早就有了（前者是 `emitSub`，后者是被拒的连接事件），
     缺的只是同形的消费者。不要把这一条读成「保留主题事件都有了」。
 
+33. **签发 CA 是一张自签证书、始终加载，而「半套 PKI」一律报错**
+    （PKI-014 修订、PKI-115 至 PKI-119，2026-11-30）。两级 CA（离线根加在线
+    签发 CA）退场：自动签发要求签发私钥在线，中间 CA 那一层并不改变这一点，
+    只多出要装配、要备份、要在设备侧拼链的路径。文件是 `pki/ca.pem` 与
+    `pki/ca.key`（`ca-chain.pem`、`root-ca.pem`、`issuing-ca.*` 全部退场），
+    自带 CA 走 `pki.ca_cert_file` / `ca_key_file`。
+
+    四条改动时要记住的约束：
+
+    - **自带 CA 的输入只读**，输出另走一套路径（`InitPKI` 的 localCfg）。
+      共用一套的后果是第一次 init 就把运维交进来的 CA 覆盖掉，而那不可逆。
+      数据目录里只留 CA 公共证书的副本，外部私钥不进去——k8s 那边私钥进
+      PVC 是 `prepare.sh` 的明确决定（三节点要共用同一套设备 CA），不是
+      `init` 的遗漏。
+    - **`init` 对已有 PKI 只有「原样跳过」与「报错」两种结果**（PKI-117）。
+      这修订了 CLU-104 的后半句：补齐只对「PKI 整个不在」成立，已经有一半
+      文件的目录一律报错，因为补齐要么得重新生成 CA（作废已签发的证书），
+      要么得在一个不知道怎么坏的目录上续写。推论两条——**编排里拷 PKI 必须
+      原子**（k8s 的 initContainer 先拷到 `pki.seeding` 再 rename；`cp` 拷到
+      一半被杀会留下一个永远补不齐、而守卫又不再重种的 PVC），以及**没有
+      「重签内置服务端证书」这条路**，域名变更走 `listeners.*.cert_file`。
+    - **`Server.ca` 恒不为 nil**：加载不出签发 CA 就拒绝启动，不降级为
+      「能起但签不了」。所以管理面与兼容面的签发入口不再判「CA 在不在」；
+      要加回「可选的 PKI」就得同时把那几处判断加回去，否则是 nil 解引用，
+      而全仓库没有 `recover`。
+    - **退场的四个配置键保留字段并逐条报错**（`enabled`、`root_cert_file`、
+      `issuing_cert_file`、`issuing_key_file`），house style 同第 25 条。
+
+    `internal/pki` 里的 `CreateIssuingCA` 留着，但**不在签发路径上**：它现在
+    只用来给「只接受单张自签 CA」造反例材料。端到端的 mTLS 装置
+    （`internal/broker/mtls_test.go`、TST-095）也随之改成单张自签 CA——它此前
+    建的是两级，也就是在验一个生产已经造不出来的链形状，与第 13 条是同一条
+    教训。
+
 ## 7. 实现状态
 
 状态记录截至 2026-10-31。推进顺序见 `docs/TODO.md` 第 5 节，当前边界见
@@ -857,7 +886,7 @@ leader 发放 epoch，精确订阅不进兴趣表，发送队列满即拒绝，�
 经 mesh **广播**同步而不进共识——retained 在消息热路径上，而它不需要线性
 一致。事件广播加「新对端出现时全量 dump」；覆盖判据见第 6 节第 16 条。
 每个节点都存全量，于是兼容面的 `GetRetainedMessage` 不必扇出。两条边界写在
-`deploy/cluster/README.md` 的能力表里：生效窗口是一次广播（不是零），以及
+`docs/limitations.md` 的「数据与一致性」里：生效窗口是一次广播（不是零），以及
 稳态下丢一条广播没有自愈（看 `retained_broadcast_dropped`，digest 对账是
 下一步）。会话跨节点与离线队列仍然没有，那两条与这次无关。
 

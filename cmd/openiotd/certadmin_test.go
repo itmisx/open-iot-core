@@ -189,9 +189,9 @@ func TestIssueGoesThroughAdminAPI(t *testing.T) {
 		t.Fatalf("打到管理面的请求是 %v，期望 %v", admin.calls, want)
 	}
 	for name, want := range map[string]string{
-		"dev-1.pem":    "CERT",
-		"dev-1.key":    "KEY",
-		"ca-chain.pem": "CHAIN",
+		"dev-1.pem": "CERT",
+		"dev-1.key": "KEY",
+		"ca.pem":    "CHAIN",
 	} {
 		got, err := os.ReadFile(filepath.Join(outDir, name))
 		if err != nil {

@@ -26,4 +26,4 @@
 ## 验证范围
 
 - **性能**：吞吐与延迟不作为合并门禁。环境、原始数据与测量协议见[吞吐基线](baseline/throughput.md)。含 TLS 的建连记录见 [connect-mtls.jsonl](baseline/throughput/connect-mtls.jsonl)，Docker Linux 连接密度记录见 [connect-linux-docker.jsonl](baseline/throughput/connect-linux-docker.jsonl)，后者曾达到 20 万条并发连接。尚未完成跨机器性能测试。
-- **Kubernetes**：部署清单在 Docker Desktop v1.34.1 单节点集群验证过证书与 Secret、PVC 权限、复制证书、三节点选举、跟随者写入转发、leader 强制终止后的故障转移、Pod 删除后的恢复，以及跨 Pod 持久会话和离线队列恢复。尚未验证跨故障域部署；单节点验证时移除了反亲和约束。详细记录见 [Kubernetes 部署说明](../deploy/cluster/k8s/README.md)。
+- **Kubernetes**：部署清单在 Docker Desktop v1.34.1 单节点集群验证过证书与 Secret、PVC 权限、复制证书、三节点选举、跟随者写入转发、leader 强制终止后的故障转移、Pod 删除后的恢复，以及跨 Pod 持久会话和离线队列恢复。尚未验证跨故障域部署；单节点验证时移除了反亲和约束。详细记录见 [Kubernetes 部署说明](../deploy/k8s/README.md)。

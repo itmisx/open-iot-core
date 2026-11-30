@@ -21,12 +21,16 @@ func runInit(args []string, stdout io.Writer) error {
 	f := config.NewFlags("openiotd init", os.Stderr)
 	// --if-needed 把 init 变成幂等的：已经做过的部分跳过，整体仍然成功。
 	//
-	// 它是给编排用的。compose 的 init 服务与 k8s 的 initContainer 每次
-	// 起容器都会执行一遍，而不带这个开关时第二次会以「PKI 已存在」失败。
-	// 三份清单此前各自用一段 `if [ -f manifest.json ]` 的 shell 把它绕开，
-	// 那有两个毛病：同一段守卫手工重复三遍，而且它判的是「身份文件在不在」
-	// 就跳过**全部**步骤——于是一个只建到一半的目录（比如上一次在签
-	// 服务端证书时中断）永远补不齐，而下一次启动看起来是正常跳过的。
+	// 它是给编排用的。容器入口与 k8s 的 initContainer 每次起容器都会执行
+	// 一遍，而不带这个开关时第二次会以「PKI 已存在」失败。清单里不要再用
+	// `if [ -f manifest.json ]` 那种 shell 守卫去绕开它：那是按「身份文件
+	// 在不在」跳过**全部**步骤，于是身份文件已写下、PKI 那一步失败的目录
+	// 永远补不齐，而下一次启动看起来是正常跳过的。
+	//
+	// 跳过的判据是**按步骤**的，但 PKI 这一步只认「完整且与配置一致」
+	// （server.verifyExistingPKI）：PKI 目录整个缺失时照常补建，而**只建到
+	// 一半的 PKI 一律报错，不做局部补齐**——补齐要么得重新生成 CA（等于
+	// 换掉整条信任链），要么得在一个不知道怎么坏的目录上续写。
 	//
 	// 这不与 CLU-055 冲突：那条禁止的是 **serve** 自动初始化，理由是
 	// data_dir 打错时会静默新建一个空集群。init 仍然是一个显式的步骤，
@@ -69,21 +73,17 @@ func runInit(args []string, stdout io.Writer) error {
 
 	pkiSkipped := false
 
-	if cfg.PKI.Enabled {
-		switch err := server.InitPKI(dd, &cfg, now); {
-		case err == nil:
-			log.Info("PKI 已生成", "目录", dd.Path(node.DirPKI),
-				"服务端证书主机名", cfg.PKI.ServerHosts)
-			log.Info("根 CA 私钥未落盘",
-				"说明", "根 CA 仅用于签发在线签发 CA，其私钥在本次运行后即不可达")
-		case *ifNeeded && errors.Is(err, server.ErrPKIExists):
-			// 已经有 CA 了就不动它：重建等于换掉整条信任链，
-			// 已签发的设备证书全部作废。
-			log.Info("PKI 已存在，跳过", "目录", dd.Path(node.DirPKI))
-			pkiSkipped = true
-		default:
-			return err
-		}
+	switch err := server.InitPKI(dd, &cfg, now); {
+	case err == nil:
+		log.Info("PKI 已初始化", "目录", dd.Path(node.DirPKI),
+			"服务端证书主机名", cfg.PKI.ServerHosts)
+	case *ifNeeded && errors.Is(err, server.ErrPKIExists):
+		// 已经有 CA 了就不动它：重建等于换掉整条信任链，
+		// 已签发的设备证书全部作废。
+		log.Info("PKI 已存在，跳过", "目录", dd.Path(node.DirPKI))
+		pkiSkipped = true
+	default:
+		return err
 	}
 
 	if err := writeSamplePolicy(reg); err != nil {
@@ -116,16 +116,21 @@ func runInit(args []string, stdout io.Writer) error {
 		return nil
 	}
 
+	commandConfig := fmt.Sprintf("--data-dir %q", dd.Root())
+	if f.ConfigFile != "" {
+		commandConfig += fmt.Sprintf(" --config %q", f.ConfigFile)
+	}
+
 	fmt.Fprintf(stdout, `
 数据目录已就绪：%s
 
 下一步：
   1. 签发一张设备证书
-       openiotd cert issue --data-dir %s --thing dev-001 --policy device-scoped
+       openiotd cert issue %s --thing dev-001 --policy device-scoped
   2. 启动节点
-       openiotd serve --data-dir %s
+       openiotd serve %s
 
-设备需要信任的 CA 链在：%s
+默认服务端证书对应的 CA 文件：%s
 策略文档目录：%s
 管理面令牌：  %s
 
@@ -142,8 +147,8 @@ device-scoped 策略放行的范围（按设备名收敛，各设备互不可见
 订阅 sensors/temp 这类平坦主题也会被拒——它无法按设备收敛。
 两种情况都返回 NotAuthorized，真实原因见服务端日志的
 "连接被拒"/"授权被拒"，或用控制台的策略调试器验证。
-`, dd.Root(), dd.Root(), dd.Root(),
-		dd.Path(node.DirPKI, "ca-chain.pem"), reg.PoliciesDir(), tokenPath)
+`, dd.Root(), commandConfig, commandConfig,
+		dd.Path(node.DirPKI, "ca.pem"), reg.PoliciesDir(), tokenPath)
 
 	if adminToken != "" {
 		fmt.Fprintf(stdout, `

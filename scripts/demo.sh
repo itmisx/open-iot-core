@@ -233,14 +233,14 @@ echo
 # 这里曾经把策略形状、两种会被拒的用法、排查去哪看、策略调试器的三个
 # 示例、mosquitto 命令全列了一遍，一共 54 行——而那些内容在 README 的
 # 「首次连接的常见失败原因」、docs/tutorial/zh/03-policy/03-debug.md 与
-# deploy/standalone/README.md 里各有一份。终端这第三份不但把真正要用的
+# deploy/docker/README.md 里各有一份。终端这第三份不但把真正要用的
 # 两样东西（地址与令牌）挤出了视野，而且是三份里唯一没人会想起要更新的。
 echo "  策略按设备名收敛：clientId 必须等于设备名，主题限 \$aws/things/<设备名>/*。"
 echo "  先试「订阅 \$aws/things/sensor-01/#」，它一定能通；随机 clientId 与 sensors/temp"
 echo "  这类平坦主题一律 NotAuthorized —— 与 AWS 一致，不是故障。"
 echo
 echo "  原因与排查    控制台标题栏的「使用教程」，或控制台 → 策略调试器"
-echo "  连真实设备    mosquitto 命令见 deploy/standalone/README.md"
+echo "  连真实设备    mosquitto 命令见 deploy/docker/README.md"
 echo
 echo "  Ctrl-C 停止"
 echo

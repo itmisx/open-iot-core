@@ -63,7 +63,7 @@ Start a standalone node with Docker Compose. No separate `init` command is neede
 
 ```bash
 git clone https://github.com/itmisx/open-iot-core.git
-cd open-iot-core/deploy/standalone/compose
+cd open-iot-core/deploy/docker
 docker compose up -d
 
 # Print the admin token required by the console
@@ -82,7 +82,7 @@ go build -o openiotd ./cmd/openiotd
 ./openiotd serve --data-dir ./data
 ```
 
-See [Deployment](#-deployment) for standalone, clustered, Docker and Kubernetes paths.
+See [Deployment](#-deployment) for standalone and clustered deployments.
 
 <details>
 <summary><b>🧯 Common causes of a failed first connection</b> — check here first when you get <code>NotAuthorized</code></summary>
@@ -140,6 +140,12 @@ local APIs and use defaults when omitted. China-region policies using `aws-cn` s
 a matching `iot.partition`. SigV4 verification through `aws_api.region` is unchanged.
 
 Format reference: [AWS IoT Core action resources](https://docs.aws.amazon.com/iot/latest/developerguide/iot-action-resources.html).
+
+### CA and certificates
+
+A single CA signs certificates directly. Set `pki.ca_cert_file` and `pki.ca_key_file` to use
+your own self-signed CA: just `ca.pem` and `ca.key`. Server TLS certificates can be
+configured separately. See the [deployment guide](deploy/README.md#证书配置).
 
 ## 📐 Architecture
 
@@ -307,33 +313,29 @@ Unknown fields in the configuration file cause startup to fail rather than being
 A sample configuration is in [`examples/openiotd.yaml`](examples/openiotd.yaml).
 
 > [!NOTE]
-> `init` and `serve` are two steps, and **`serve` will not initialize the directory**:
-> a `serve` that silently creates an empty cluster because `data_dir` was mistyped presents
-> as "every device fails authentication", with no way to observe the real cause. In all four
-> deployment manifests, init is a preparatory step of the orchestrator and carries
-> `--if-needed`, so with an orchestrator it is still a single command.
+> `init` initializes the data directory and `serve` starts an existing node;
+> **`serve` never initializes**. A `serve` that silently creates an empty cluster
+> because `data_dir` was mistyped presents as "every device fails authentication",
+> with no way to observe the real cause. The standalone Compose manifest folds the
+> step in via the image's `OPENIOTD_AUTO_INIT`; under Kubernetes initialization is an
+> explicit step — see that guide.
 
 ## 🐳 Deployment
 
-`deploy/` is split into standalone and cluster layers; each manifest states what it provides and what it does **not**:
+`deploy/` provides the following deployment options. Each guide covers both automatically generated and user-supplied CAs:
 
 | Manifest | Description |
 | --- | --- |
-| [`standalone/compose/`](deploy/standalone/compose/) | Single node, one `docker compose up -d` |
-| [`standalone/docker/`](deploy/standalone/docker/) | Single node, plain docker commands, easy to embed in existing scripts |
-| [`cluster/compose/`](deploy/cluster/compose/) | Three nodes on one machine, for verifying cluster behaviour — **not** high availability |
-| [`cluster/k8s/`](deploy/cluster/k8s/) | Three nodes across machines, **verified only on a single-node cluster** (the cross-failure-domain part is unverified) |
+| [`docker/`](deploy/docker/) | Single node, one `docker compose up -d` |
+| [`k8s/`](deploy/k8s/) | Three nodes across machines, **verified only on a single-node cluster** (the cross-failure-domain part is unverified) |
 
 The image is `ghcr.io/itmisx/open-iot-core`, built and pushed by a tag-triggered pipeline for
 linux/amd64 and linux/arm64, running as non-root. Build locally with `make image`.
 
-> [!CAUTION]
-> Read "One decision to make first" in [`deploy/README.md`](deploy/README.md) before deploying:
-> **`pki.server_hosts`** requires re-initialization if
-> changed afterwards, and re-initialization replaces the entire trust chain — every certificate
-> already issued becomes invalid. Clustering adds two hard constraints (the replication chain is
-> independent of the device CA; all three nodes share one device CA), documented in
-> [`deploy/cluster/README.md`](deploy/cluster/README.md).
+Configure the device endpoint names and CA before deployment; see
+[certificate configuration](deploy/README.md#证书配置). Changing a hostname requires
+an updated server certificate, not a new device CA. Cluster nodes use separate replication
+TLS credentials and share the same device CA; see the [cluster guide](deploy/k8s/README.md).
 
 ## 🔒 Security
 
@@ -343,9 +345,8 @@ The data directory contains CA private keys and access credentials, without appl
 encryption. Restrict access to the directory and its backups, and configure disk or storage-volume
 encryption as appropriate for your deployment.
 
-See the [deployment guide](deploy/README.md#安全配置) for security configuration and
-[SECURITY.md](SECURITY.md) for vulnerability reporting. Please do not disclose vulnerability
-details in public issues.
+See the [deployment guide](deploy/README.md#安全配置) for security configuration.
+Please do not disclose vulnerability details in public issues.
 
 ## 📚 Documentation
 

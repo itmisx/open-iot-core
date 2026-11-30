@@ -59,7 +59,7 @@ func NewClient(endpoint, region, keyID, secret, caFile string) (*Client, error) 
 		config.WithCredentialsProvider(
 			credentials.NewStaticCredentialsProvider(keyID, secret, "")),
 	}
-	// 节点用自签 CA 时要显式信任它。CA 链在数据目录的 pki/ca-chain.pem。
+	// 节点用自签 CA 时要显式信任它。CA 证书在数据目录的 pki/ca.pem。
 	if caFile != "" {
 		pem, err := os.ReadFile(caFile)
 		if err != nil {

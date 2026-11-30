@@ -19,6 +19,9 @@ data:
       # 成员变更之后以复制日志为准，这份配置不用跟着改（CLU-090）。
       voters: 3
       max_view_staleness: 10s
+      # 这里刻意**不写** shard_count：它一经初始化就不可改（CLU-033，记在
+      # 每个节点的 manifest.json 里），而 initContainer 的 init 不挂这份配置，
+      # 写了会在首次 serve 时报「与数据目录不一致」。
       replication:
         addr: "0.0.0.0:7946"
         # 每个 Pod 挂进来的是**自己**那张证书，路径固定。
@@ -28,17 +31,27 @@ data:
         key_file: /etc/openiotd/repl/tls.key
         ca_file: /etc/openiotd/repl/ca.crt
         pump_interval: 200ms
+        # 影子分片。同机实测 4 分片优于 8（Raft 组越多，WAL 与 fsync 竞争
+        # 越重），独立磁盘须重新量——数字与协议见 docs/baseline/throughput.md。
         shadow_shards: 4
         shadow_replication_factor: 3
+        # session_shards 取默认值 8，**一经初始化不得更改**：分片号参与
+        # 会话键的归属判定，改了之后另一个分片的快照里还含着那些键，
+        # 后果不是报错而是会话与离线队列"复活"或凭空消失（CLU-114）。
+        # 它与上面的 shard_count 不是一回事（那个是路由用的虚拟分区数）。
+        #
         # 初始成员用 headless Service 给出的稳定 DNS 名。
         # 这是 StatefulSet 而不是 Deployment 的原因之一：Pod 名字和
         # DNS 名必须稳定，否则重建一个 Pod 就等于换了一个节点身份。
+        # 复制地址还必须**跨重启稳定**：共识库把它记进数据目录，换了地址
+        # 再打开直接报 not the owner of the data directory。
         peers:
           openiotd-0: "openiotd-0.openiotd-peers:7946"
           openiotd-1: "openiotd-1.openiotd-peers:7946"
           openiotd-2: "openiotd-2.openiotd-peers:7946"
         # 副本号：共识库按 uint64 认成员，而本项目的身份是字符串节点 ID
-        # （与证书 CommonName 绑死，CLU-069）。显式写出来，不从 ID 推导。
+        # （与证书 CommonName 绑死，CLU-069）。显式写出来，不从 ID 推导
+        # ——撞号的症状是日志复制错乱，而日志里看不出跟节点 ID 有关系。
         #
         # 扩容时新 Pod 的号要接着往后排，并在调成员接口时一起给出
         # （POST /cluster/members 的 replicaId）——leader 无从知道它。
@@ -52,6 +65,14 @@ data:
         enabled: true
         addr: 0.0.0.0:8883
         require_client_cert: true
+        # 服务端证书直接读 Secret openiotd-device-ca 里的那一份，更新后
+        # 重建 Pod 生效（README 的「更新服务端证书」）。它与设备签发 CA
+        # 是两件事：这里换证书不用换设备 CA。
+        cert_file: /etc/openiotd/device-ca/server.pem
+        key_file: /etc/openiotd/device-ca/server.key
+        # 共享的 TLS session ticket 密钥环：设备被负载均衡换到另一个节点
+        # 时才能恢复会话，否则静默退化成每次全握手。不配不影响正确性。
+        # 轮换办法见 README（必须「新、旧」两行先滚到所有节点）。
         session_ticket_keys_file: /var/lib/openiotd/pki/session-ticket.keys
       admin:
         enabled: true
@@ -62,14 +83,16 @@ data:
         acknowledge_public_exposure: true
 
     pki:
-      enabled: true
       # 这里刻意**不写** server_hosts：k8s 下设备 CA 与服务端证书来自
-      # Secret openiotd-device-ca，initContainer 会用它覆盖 init 自己
-      # 生成的那一份，SAN 在 prepare.sh 跑那次 init 时就定死了。
+      # Secret openiotd-device-ca，由 initContainer 种进 PVC，SAN 在
+      # prepare.sh 跑那次 init 时就定死了。
       #
       # 所以要加对外域名改的是 prepare.sh 的 EXTRA_HOSTS（见 README
-      # 的「部署」），不是这里：这张表在本清单里**不生效**，而漏了
-      # 域名的表现是设备握手报主机名不匹配，既没有指标也没有日志。
+      # 的「准备镜像和域名」），不是这里：这张表在本清单里**不生效**，
+      # 而漏了域名的表现是设备握手报主机名不匹配，既没有指标也没有日志。
+      #
+      # 自带设备 CA 也不在这里配：prepare.sh 的 OPENIOTD_CA_DIR 负责把
+      # 它导入 Secret，各 Pod 看到的始终是数据目录里那一份。
 
     log:
       level: info

@@ -217,7 +217,7 @@ func newMeshTransport(g *TLSGroup, self NodeID, send func(NodeID, MeshPayload) e
 // QoS 1/2 刻意不在这里等对端确认（2026-11-29 撤回了那一版）。按对端异步
 // 合批是 CLU-139 把跨节点零丢弃上限从 6 万抬到 13 万条/秒的那一步，而
 // 同步等待还会让一个慢节点阻塞它后面所有对端——正是上面这行注释要避免
-// 的形状。跨节点的可靠性边界写在 deploy/cluster/README.md 的能力表里。
+// 的形状。跨节点的可靠性边界写在 docs/limitations.md 的「数据与一致性」里。
 func (t *MeshTransport) Forward(_ context.Context, to []NodeID, batch []Frame) error {
 	if len(batch) == 0 || len(to) == 0 {
 		return nil

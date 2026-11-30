@@ -65,6 +65,8 @@ func TestEveryFlagOverrides(t *testing.T) {
 // TestEveryEnvVarOverrides 逐个验证每个环境变量都真的生效。
 func TestEveryEnvVarOverrides(t *testing.T) {
 	values := map[string]string{
+		EnvPrefix + "CA_CERT_FILE":    "/ca.pem",
+		EnvPrefix + "CA_KEY_FILE":     "/ca.key",
 		EnvPrefix + "NODE_ID":         "env-node",
 		EnvPrefix + "MODE":            "join",
 		EnvPrefix + "DATA_DIR":        "/env",
@@ -90,6 +92,8 @@ func TestEveryEnvVarOverrides(t *testing.T) {
 		name string
 		ok   bool
 	}{
+		{"pki.ca_cert_file", cfg.PKI.CACertFile == "/ca.pem"},
+		{"pki.ca_key_file", cfg.PKI.CAKeyFile == "/ca.key"},
 		{"node.id", cfg.Node.ID == "env-node"},
 		{"node.mode", cfg.Node.Mode == ModeJoin},
 		{"node.data_dir", cfg.Node.DataDir == "/env"},
@@ -194,15 +198,6 @@ func TestValidateRemainingBranches(t *testing.T) {
 		{"分区为空", func(c *Config) { c.IoT.Partition = "" }, "iot.partition"},
 		{"区域为空", func(c *Config) { c.IoT.Region = "" }, "iot.region"},
 		{"账号为空", func(c *Config) { c.IoT.Account = "" }, "iot.account"},
-		{"要求客户端证书但无信任来源", func(c *Config) { c.PKI.Enabled = false },
-			"listeners.mqtt_tls.require_client_cert"},
-		// 要走到 auth 的这条分支，监听器本身不能要求客户端证书——
-		// 否则更具体的监听器错误会先触发，而那个顺序是对的
-		{"cert 模式无信任来源", func(c *Config) {
-			c.PKI.Enabled = false
-			c.Listeners.MQTTTLS.RequireClientCert = false
-			c.Listeners.MQTTALPN.Enabled = false
-		}, "auth.mode"},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
@@ -217,27 +212,6 @@ func TestValidateRemainingBranches(t *testing.T) {
 				t.Errorf("错误 = %v，期望指向 %s", err, c.field)
 			}
 		})
-	}
-}
-
-// TestPKIFilesDisabledSkipsValidation 验证关闭 PKI 时跳过其校验。
-func TestPKIFilesDisabledSkipsValidation(t *testing.T) {
-	cfg := Default()
-	cfg.PKI = PKIConfig{Enabled: false}
-	cfg.Listeners.MQTTTLS.ClientCAFile = "/ca.pem"
-	if err := cfg.Validate(); err != nil {
-		t.Errorf("关闭 PKI 且提供了信任文件时应合法: %v", err)
-	}
-}
-
-// TestPKIFilesAllThreeGiven 验证三个 CA 路径齐备时通过。
-func TestPKIFilesAllThreeGiven(t *testing.T) {
-	cfg := Default()
-	cfg.PKI.RootCertFile = "/r.pem"
-	cfg.PKI.IssuingCertFile = "/i.pem"
-	cfg.PKI.IssuingKeyFile = "/i.key"
-	if err := cfg.Validate(); err != nil {
-		t.Errorf("三个路径齐备时应合法: %v", err)
 	}
 }
 
@@ -308,5 +282,26 @@ func TestAdminListenerValidation(t *testing.T) {
 	cfg3.Listeners.Admin = AdminListener{Enabled: false, Addr: "nope"}
 	if err := cfg3.Validate(); err != nil {
 		t.Errorf("关闭的端点不应被校验: %v", err)
+	}
+}
+
+func TestCustomCAConfig(t *testing.T) {
+	for _, tc := range []struct {
+		name, cert, key string
+		valid           bool
+	}{
+		{"default", "", "", true},
+		{"pair", "/ca.pem", "/ca.key", true},
+		{"missing-key", "/ca.pem", "", false},
+		{"missing-cert", "", "/ca.key", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c := Default()
+			c.PKI.CACertFile = tc.cert
+			c.PKI.CAKeyFile = tc.key
+			if err := c.Validate(); (err == nil) != tc.valid {
+				t.Fatalf("Validate = %v", err)
+			}
+		})
 	}
 }

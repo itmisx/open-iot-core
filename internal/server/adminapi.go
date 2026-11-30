@@ -29,10 +29,6 @@ func (a *adminServer) mountAWS(mux *http.ServeMux) {
 	if !c.Enabled {
 		return
 	}
-	var issuer awsapi.CertIssuer
-	if a.s.ca != nil {
-		issuer = caIssuer{ca: a.s.ca}
-	}
 	h := awsapi.Handler{
 		Things: a.s.reg2,
 		Checker: sigv4.Checker{
@@ -47,13 +43,14 @@ func (a *adminServer) mountAWS(mux *http.ServeMux) {
 		Region:    a.s.cfg.IoT.Region,
 		Account:   a.s.cfg.IoT.Account,
 		Endpoint:  c.EndpointAddress,
-		Issuer:    issuer,
-		Shadows:   a.s.shadowSvc,
-		Publish:   a.publishData,
-		Retained:  retainedView{a.s.brk.RetainedStore()},
-		Now:       a.s.now,
-		Audit:     a.s.emitAudit,
-		Limiter:   a.s.lim,
+		// 签发 CA 恒已加载（见 Server.New），所以这里无条件接上。
+		Issuer:   caIssuer{ca: a.s.ca},
+		Shadows:  a.s.shadowSvc,
+		Publish:  a.publishData,
+		Retained: retainedView{a.s.brk.RetainedStore()},
+		Now:      a.s.now,
+		Audit:    a.s.emitAudit,
+		Limiter:  a.s.lim,
 		Online: func(thing string) bool {
 			conns, _ := a.s.brk.ListConns(broker.ConnQuery{Thing: thing, Limit: 1})
 			return len(conns) > 0

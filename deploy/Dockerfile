@@ -78,7 +78,8 @@ USER 10001:10001
 # 入口脚本给这一步留了一个**默认关闭**的开关：`OPENIOTD_AUTO_INIT=1`
 # 时，serve 之前补一次 `init --if-needed`，于是单节点的快速开始收成
 # 一条命令（NFR-105）。它是镜像这一层的变量，不是配置键——`openiotd
-# config env` 列不出它。打开它就等于接受上面那个症状，所以带编排的
-# 清单一律不设它；理由与边界见入口脚本顶部与 README。
+# config env` 列不出它。打开它就等于接受上面那个症状，所以集群清单
+# 一律不设它（那里还要求三个节点共用同一套设备 CA，各自 init 一次正好
+# 违反它）；理由与边界见入口脚本顶部与 README。
 ENTRYPOINT ["/usr/local/bin/docker-entrypoint.sh"]
 CMD ["serve"]

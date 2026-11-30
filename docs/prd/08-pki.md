@@ -19,7 +19,7 @@ PKI-001 的理由：CRL 分发对 IoT 场景不适用（设备数量大、离线
 | PKI-011 | CSR 签发（对应 `CreateCertificateFromCsr`）。设备自持私钥，为推荐路径。 | v0.1 |
 | PKI-012 | 签发策略须约束 CN、SAN、有效期、密钥用途，防止 CSR 自带任意字段被直接采纳。 | v0.1 |
 | PKI-013 | 默认证书有效期可配。默认值须显著短于 AWS 的默认，并在文档说明轮换预期。 | v0.1 |
-| PKI-014 | 支持 CA 层级：离线根 CA 加在线签发 CA。签发 CA 可轮换而不更换根。 | v0.2 |
+| PKI-014 | **单层自签 CA 直接签发**，可自动生成或由配置给出自带的 CA 证书与私钥；不支持中间 CA。原文是「离线根 CA 加在线签发 CA，签发 CA 可轮换而不更换根」（v0.2），2026-11-30 修订——理由与落地约束见本文末「实现期补充：单层 CA 与自带 CA」（PKI-115 至 PKI-119）。 | v0.1，2026-11-30 修订 |
 | PKI-015 | 签发速率默认 15/秒，走 `AllowGlobal`。签发为 CPU 密集操作，必须限速。 | v0.1 |
 
 ## 3. 证书状态
@@ -150,3 +150,20 @@ thing-a 的身份订阅成功**。`RequiresDisconnect` 当时只认状态跃迁�
 | --- | --- | --- |
 | PKI-113 | 验证证书必须由被登记的 CA 签发，且使用者通用名等于本节点的注册码。注册码是 16 字节随机数的十六进制，存在系统键，生成一次之后不变。同一 subject 默认最多 10 张。`INACTIVE` 的 CA 不能用来注册设备证书。不给出 CA 的注册不要求这张证书已经挂在某张已登记的 CA 下面。 | v0.1 |
 | PKI-114 | **运行期的命令行写操作一律经管理面；文件化注册表只负责首次启动前的预置。** 此前 `cert issue` / `cert revoke` 改的是文件化注册表，而运行中的节点看的是复制的控制面，启动时的导入（`importFileRegistry`）只补「控制面里还没有的指纹」——于是 `cert revoke` 对一张已进控制面的证书（节点起过一次就进了）**永远不生效，重启也不生效**，而命令与节点都不报错，只好用十二行提示让使用者再去调一次管理 API。这是本仓库反复踩的「第二个真相」（同一形状见 CLU-072）。现在：节点在运行时两条命令都经 `/api/admin/v1` 生效（吊销即时断连，满足 PKI-030），令牌走 `server.ResolveAdminToken`（与服务端同一个函数，优先级只该有一处定义），地址取 `listeners.admin.addr` 并把通配地址换成回环（CLI 与节点总在同一台机器上）。**不让 CLI 直接写控制面的存储**：那份存储归运行中的进程独占（bbolt 文件锁），而集群下它是复制的——在一个节点上离线写入等于绕过共识，另外两个节点永远看不到。四条实现约束：(1) **只有「拨不通」才回落离线**（按 `net.OpError` 的 `Op == "dial"` 判，不比对 errno——本项目要交叉编译），HTTP 层失败一律报错，否则令牌配错会变成「悄悄写进了文件而节点不知道」；(2) **`cert revoke` 不回落**，节点没起时报错并指出 `--offline`——离线标记只在「本节点从未启动过」时有意义，而命令无从判断是不是那种情形；`cert issue` 回落，因为那是预置阶段的正常情形（五个验收脚本与 `make demo` 都在 serve 之前签证书）；(3) **两条路径要对齐到细节**：管理面要求证书绑定的设备先存在，而文件化注册表里设备是随证书隐含创建的（导入时补建），所以经管理面签发前要「设备不存在就补一条」，否则同一条命令在节点起着时报「设备不存在」、没起时成功；文件名与权限走 `server.WriteDeviceFiles` 一处定义，不一致的后果是同一条命令按路径给出不同的文件名，而教程与验收脚本按名字找文件；(4) **审计不得两边都记**（OBS-143 修订）：经管理面那条由服务端记（发起者 `admin`），只有离线那条由 CLI 追加（发起者 `cli`），两边都记会在同一个动作上留下两行而其中一行的发起者是错的。判据：`TestRevokeGoesThroughAdminAPI`、`TestRevokeDoesNotFallBackOnHTTPError`、`TestIssueGoesThroughAdminAPI`、`TestIssueFallsBackWhenNodeDown`，以及一次真机验证（起真节点，CLI 吊销后控制面里立即是 `REVOKED`，CLI 签发的证书不必重启即出现在控制面）。 | v0.1 |
+
+## 实现期补充：单层 CA 与自带 CA（2026-11-30）
+
+PKI-014 由「离线根加在线签发 CA」修订为单层自签 CA。理由不是两级做不出来，而是
+**它换不到对应的安全性质**：自动签发是本项目的核心能力（PKI-010、PKI-011），签发
+私钥因此必须在线；加一层中间 CA 之后在线的那把私钥照样能签出任意设备证书，泄露
+的后果一样，换到的只是"重建信任链时根不用换"，而代价是每个部署都要多装配、多备份、
+多在设备侧拼一次链。真正能把私钥挪下线的是「由应用自己签发」那条路（尚未实现），
+不是中间 CA。
+
+| ID | 需求 | 状态 |
+| --- | --- | --- |
+| PKI-115 | **签发 CA 是一张自签证书，加载时逐项校验。** `ca.pem` 只许含一张证书；校验覆盖：`BasicConstraintsValid`、`IsCA`、`KeyUsageCertSign`、自签（subject 等于 issuer 且自验签通过）、当前时间在有效期内、证书与私钥公钥一致。多张或中间 CA 一律拒绝——不是"暂不支持"而是明确拒绝，否则第一张与最后一张谁是签发者、下发给设备的链含几张，都会成为各部署各猜一次的事。判据：`TestCustomCARejectsInvalidMaterial` 的九格（含 intermediate-chain、intermediate-only、wrong-root）。`internal/pki` 仍保留 `CreateIssuingCA`，用途只是给这条规则造反例材料，不在签发路径上。 | v0.1 |
+| PKI-116 | **自带 CA 的输入只读。** `pki.ca_cert_file` / `pki.ca_key_file` 须成对给出（配一半即拒，否则表现是"配了自带 CA 却用着自动生成的那张"）。`init` 一个字节都不写回那两个文件，数据目录里只留一份 CA 公共证书的副本供设备取用，**外部私钥不复制进数据目录**。输入路径与输出路径在实现里是两套（`InitPKI` 的 localCfg），共用一套的后果是第一次 init 就把运维交进来的 CA 覆盖掉，而那不可逆。判据：`TestCustomCATLS`、`TestCustomCAConfigCLI` 都在命令跑完之后比对外部文件的字节。 | v0.1 |
+| PKI-117 | **`init` 对已有 PKI 只有两种结果：原样跳过，或报错。** 回 `ErrPKIExists`（`--if-needed` 要的那个信号）要求三件事同时成立：加载得出 CA、数据目录里那份 CA 副本与当前配置是同一个、服务端证书与私钥配得上。缺一就报错而**不补齐**：补齐要么得重新生成 CA（换掉整条信任链，已签发的证书全部作废），要么得在一个不知道怎么坏的目录上续写。因此这几条错误必须自带处置办法——这一步跑在编排里，人能看到的通常只有那一句。推论两条：编排里拷贝 PKI 必须原子（先拷到临时目录再 rename，见 k8s 清单的 initContainer），以及**没有「重签内置服务端证书」这条路**，域名变更走 `listeners.*.cert_file`。判据：`TestInitDoesNotReplacePartialPKI`、`TestInitIfNeededCreatesMissingPKI`。本条修订 CLU-104 的后半句（"半成品会被补齐"只对"PKI 整个不在"成立）。 | v0.1 |
+| PKI-118 | **文件名与导出名统一为 `ca.pem` / `ca.key` / `server.pem` / `server.key`，设备侧导出 `ca.pem`。** 两级时代的 `root-ca.pem`、`issuing-ca.*`、`ca-chain.pem` 全部退场。兼容面与管理面的 `chainPem` 字段名不变（API 形状是冻结契约，ARCH-056），当前返回单张 CA 证书。容器经 `OPENIOTD_CA_CERT_FILE` / `OPENIOTD_CA_KEY_FILE` 给同一对路径；Compose 以只读目录持续挂载外部 CA，Kubernetes 由 `prepare.sh` 把 CA 与私钥导入 Secret 再种进各 Pod 的 PVC（三节点必须共用同一套设备 CA，NFR-103，所以那一份私钥必须进 PVC——这是部署脚本的明确决定，不是 `init` 的遗漏）。 | v0.1 |
+| PKI-119 | **`pki.enabled` 退场：签发始终启用，启动必定加载签发 CA。** 加载不出就拒绝启动，不降级为"能起但签不了"——后者的症状是设备侧 503，而真因（CA 文件丢了、外部 CA 没挂进来）在节点上看不见。由此得到一条可依赖的不变量：`Server.ca` 恒不为 nil，管理面与兼容面的签发入口不再判「CA 在不在」。四个退场的配置键（`enabled`、`root_cert_file`、`issuing_cert_file`、`issuing_key_file`）**保留字段并逐条给出说得清的错误**，不删字段让 `KnownFields` 报「未知字段」——house style 见 CLU-195。判据：`TestRetiredPKIKeysExplainThemselves`。 | v0.1 |

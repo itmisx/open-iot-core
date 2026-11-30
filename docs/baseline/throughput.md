@@ -495,8 +495,8 @@ CLU-193 之前的代码**，须按 TST-236 重跑才能更换。
 **三节点现在高于单节点，而未启用分片时低一个量级。** `shadow_shards: 0`（默认）
 下影子写走单条元数据日志，2026-11-23 那一轮量到并发 50 为高点 337 条/秒（本轮
 未重测这一档），此后随并发**下降**
-（并发 400 为 219，p50 1.4 秒）——单条日志饱和后纯排队。`deploy/cluster` 的
-compose 与 k8s 清单都配了 `shadow_shards: 4`，所以集群部署拿到的是上表那一档；
+（并发 400 为 219，p50 1.4 秒）——单条日志饱和后纯排队。`deploy/k8s` 的清单
+配了 `shadow_shards: 4`，所以集群部署拿到的是上表那一档；
 但**单节点默认不启用分片这件事不影响单节点那一栏**，它根本不进共识。
 合批比在 4 分片下为 225–242 条逻辑写／条物理日志（本轮三轮分别是 242.4、226.5、
 225.5），说明合批上限从 64 放宽到 256（`shadowProposalBatchMax`）确实用上了
@@ -1291,14 +1291,10 @@ conntrack的80%预检；要继续抬高该同VM阶梯必须先扩宿主conntrack
 是**无效环境结果**，原始行保留但不作为基线。`connect-stage-ab.sh`过去仅警告后
 退出0，现要求全部broker仍存活且全节点结束指标完整，否则整轮硬失败。
 
-生产部署侧另补了五节点容量overlay：基础Kubernetes清单此前用`command`直接启动
-二进制，实际绕过镜像入口的cgroup `GOMEMLIMIT`保护，现已修正并有接线门禁。
-`deploy/cluster/k8s-million`渲染为5节点、session/shadow 8分片RF=3、每Pod
-8 CPU/32GiB请求与40GiB上限、100GiB卷，并把设备入口拆成只暴露8883、
-`externalTrafficPolicy: Local`的LoadBalancer。它消除的是部署层OOM与额外转发
-风险，不是性能成绩；五机共同保持窗口仍是最终证据。旧聚合器却只接受五个
-不同MQTT目标并把loadgen片与broker节点逐片配对，与这套单LoadBalancer清单
-互相矛盾。现在验收材料显式区分`direct`与`shared-lb`：后者允许五片共用同一
+基础 Kubernetes 清单此前用 `command` 直接启动二进制，绕过了镜像入口的
+cgroup `GOMEMLIMIT` 设置，现已修正并有接线测试。
+
+现在验收材料显式区分`direct`与`shared-lb`：后者允许五片共用同一
 生产入口，但必须从五个不同内部ADMIN/node_id同时采集，且五节点连接峰值之和
 不低于一百万held。小型装置中4+6峰值覆盖两个5连接片可以通过，4+5会失败；
 共享LB证据不能用direct模式冒充。五节点开跑前连接基线还必须全为0，避免生产

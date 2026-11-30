@@ -969,7 +969,7 @@ PRD 本来就那么规定的：CLU-021 与 CLU-053 把热视图定义成热路�
 
 ### k8s 清单首次真集群验证与一个真缺陷（2026-10-31）
 
-在 Docker Desktop 的单节点 Kubernetes（v1.34.1）上把 `deploy/cluster/k8s/`
+在 Docker Desktop 的单节点 Kubernetes（v1.34.1）上把 `deploy/k8s/`
 实跑了一遍。
 
 - [x] 已验证：`prepare.sh` 出证书与四个 Secret、`kubectl apply -f .` 的顺序、
@@ -1001,7 +1001,7 @@ PRD 本来就那么规定的：CLU-021 与 CLU-053 把热视图定义成热路�
       `DNS:${id}, DNS:localhost, IP:127.0.0.1` 收成只有 `DNS:${id}`；
       `k8s/prepare.sh` 收成只有 `DNS:<Pod 名>`（拨号用的是
       `<Pod 名>.openiotd-peers`，刻意对不上）。三处注释里复述那条错规则的
-      句子（含 `deploy/cluster/README.md`、`node-*.yaml` 与
+      句子（含 `deploy/k8s/README.md`、`node-*.yaml` 与
       `examples/openiotd.yaml`）一并改掉
 - [x] **TST-149** 回归用例两条，都验过能证伪：退回旧实现时
       `TestTLSPeerCertNeedsNoLocalhostSAN` 报「15s 内没有选出 leader」
@@ -1062,7 +1062,7 @@ PRD 本来就那么规定的：CLU-021 与 CLU-053 把热视图定义成热路�
       断连」，所以后者更诚实。**这是一处与 UI 无关的「后端做完、命令行
       没跟上」**，和仓库里那类接线缺口同一个形状
 - [x] 集群侧原先没有任何备份与恢复的说明（单机侧有，属同类不补就是双标）。
-      补在 `deploy/cluster/README.md`，并写明「单独恢复一个节点起不来」
+      补在 `deploy/k8s/README.md`，并写明「单独恢复一个节点起不来」
       （成员列表在 raft 状态里，一个成员凑不出多数派，而成员变更本身也要
       多数派）与「这条路径没有验收覆盖」
 
@@ -1280,7 +1280,7 @@ X.509，CA 必须先存在。但「裸 `docker run` 要两条命令」这一半�
       数据目录，换了地址再打开直接报 `not the owner of the data directory`。
       k8s 清单用 Pod 的稳定 DNS 名、compose 用服务名，两者都满足；但"改一下
       `cluster.replication.addr` 再重启"从此是起不来的操作，而不是改了就生效。
-      换库落地时要写进 `deploy/cluster/README.md` 的铁律那一节
+      换库落地时要写进 `deploy/k8s/README.md` 的铁律那一节
 - [x] **`IOnDiskStateMachine` 适配器**（`internal/cluster/dragonmachine.go`）：
       `Open` 回报冷层里的 applied index，`Update` 在返回前把状态与 index 一起
       落盘（选的是 dragonboat 契约里的第一种做法，代价是吞吐、换到的是重启后
@@ -1412,7 +1412,7 @@ X.509，CA 必须先存在。但「裸 `docker run` 要两条命令」这一半�
 
 - [x] `deploy/cluster/compose` 三容器：三个 healthy、选出 leader、在 a 上写
       b/c 读得到、停掉 leader 后重选并继续写入
-- [x] `deploy/cluster/k8s` 在 Docker Desktop 单节点上（摘反亲和）：三个 Pod
+- [x] `deploy/k8s` 在 Docker Desktop 单节点上（摘反亲和）：三个 Pod
       就绪、跨 Pod 读写、删掉 leader 的 Pod 后重选
 - [x] **「被删的 Pod 重建后追平」这一条当时写错了**，2026-11-20 第二轮反复
       压它时稳定复现为 CrashLoopBackOff，查出 CLU-118 与 CLU-119 两个真缺陷
@@ -1704,7 +1704,7 @@ make gate
       回到 Ready**"（TST-162）。CLU-118 与 CLU-119 都只在"一个节点重启、
       其余节点仍在"这个场景下显形，而三进程验收碰不到——那里杀掉的节点不会
       被自动拉起来。上一轮 k8s 实测写下的"被删的 Pod 重建后追平"是错的，
-      已在 `deploy/cluster/k8s/README.md` 里纠正并说明错在哪
+      已在 `deploy/k8s/README.md` 里纠正并说明错在哪
 
 ## 总览列出全部生效配额（2026-11-20）
 
@@ -1834,7 +1834,7 @@ CLU-038 要的是长连接，所以这是缺陷不是取舍。
 - [x] 同节点也加阶梯 — 它与单节点走同一条路径，不压到同一个高度的话，
       「单节点 15 万、同节点 10 万」会被读成「集群把同节点吞吐压低了」
 - [x] 两组之间插入冷却（TST-169，`COOLDOWN` 默认 60 秒）— 见下面第 2 条
-- [x] 两份 README 与 `deploy/cluster/README.md` 按「零丢弃上限」重写，并显式
+- [x] 两份 README 与 `deploy/k8s/README.md` 按「零丢弃上限」重写，并显式
       区分两类数字：标「零丢弃上限」的是阶梯量出的上限，写「压 X → 投递 X」
       的是**下界**（QoS 1 与扇出两行仍是下界，没有为它们做阶梯）
 - [x] PRD 补 TST-167 至 TST-169，并修订 TST-164（原文那句「相差两个数量级」
@@ -2389,13 +2389,8 @@ QoS 1 压 10 万零丢弃（p50 14.9 ms）、扇出 10 万条/秒、建连 7840 
 	  只警告“3/5节点有指标”并退出0；现已把全部broker存活和全节点结束指标改为
 	  硬门禁。该轮40,032/s原始行保留作失败证据，不计入有效性能结果。
 
-- [x] **五节点Kubernetes容量overlay与GOMEMLIMIT接线（TST-211）。** 原
-	  StatefulSet用`command`直接`exec openiotd`，绕开镜像ENTRYPOINT，也绕开
-	  cgroup内存上限推导`GOMEMLIMIT=75%`的保护；已改为显式经过入口脚本并加
-	  Go门禁。新增`deploy/cluster/k8s-million`：固定5成员、session/shadow均8分片
-	  RF=3，每Pod请求8 CPU/32GiB、40GiB内存上限、100GiB卷，MQTT单独使用只暴露
-	  8883且`externalTrafficPolicy: Local`的LoadBalancer。kubectl kustomize实渲染
-	  通过，配置/资源/入口均有静态门禁；真实能力仍只认五机mTLS密度结果。
+- [x] **Kubernetes GOMEMLIMIT 接线（TST-211）。** StatefulSet 显式经过
+      镜像入口脚本，按 cgroup 内存上限设置 Go 内存软限制，并有接线测试。
 
 - [x] **持久建连结束快照等待完整排空（TST-212）。** 6,000 次 CONNECT 的
 	  `session_writes_total` 是 6,000，但旧脚本曾在客户端关闭后立即抓到
@@ -2756,9 +2751,9 @@ QoS 1 压 10 万零丢弃（p50 14.9 ms）、扇出 10 万条/秒、建连 7840 
 	  `docs/baseline/throughput.md`（两张结果表、百万设备余量表、新增一节
 	  「影子：单节点 1.43 万/秒，三节点 4 分片 1.53 万/秒」、CLU-127/154 那一节
 	  里已过期的三条推论）、`CLAUDE.md` 第 6 节第 19 条、
-	  `deploy/cluster/README.md` 的能力表与分片数选择。原始 JSONL 入
+	  `deploy/k8s/README.md` 的能力表与分片数选择。原始 JSONL 入
 	  `docs/baseline/throughput/shadow-leaderroute-{n1,n3-sh4,n3-unsharded}.jsonl`。
-	  `deploy/cluster/README.md` 里 4 分片对 8 分片那段 A/B 是合批上限 64 时期
+	  `deploy/k8s/README.md` 里 4 分片对 8 分片那段 A/B 是合批上限 64 时期
 	  的，8 分片未在新代码下重测，所以那段改成「结论是 4 优于 8，而不是那两个
 	  绝对值」
 
@@ -2854,7 +2849,7 @@ QoS 1 压 10 万零丢弃（p50 14.9 ms）、扇出 10 万条/秒、建连 7840 
 	  是否空闲极其敏感」一条）、`docs/baseline/throughput.md`（新增首节
 	  「第一轮因机器不静而作废」、两张结果表、三条路径表、建连与影子两节、百万
 	  设备余量表、与内存基线那一节）、`CLAUDE.md` 第 6 节第 19 条与第 7.7 节的
-	  当前公开值、`deploy/cluster/README.md` 的能力表与建连速率行、
+	  当前公开值、`deploy/k8s/README.md` 的能力表与建连速率行、
 	  `tests/bench/README.md` 的三个阶梯旋钮说明。原始 JSONL 入
 	  `docs/baseline/throughput/`：`standalone.jsonl`、`cluster.jsonl`、
 	  `standalone-ladder-ext.jsonl`、`cluster-ladder-ext.jsonl`、
@@ -3349,7 +3344,7 @@ TST-248）。三条的归属要分清，因为它改变了该怎么防下一次�
       `latest` 加 `IfNotPresent`：三个 Pod 各自在不同时刻拉过镜像、之后谁重启都
       不再看有没有新的，而 kubectl 里三行镜像名一模一样。在一般项目里只是不整洁，
       在这里是数据问题——会话复制命令会增删，旧版本应用不了新命令。改为
-      `imagePullPolicy: Always` 并写明生产要钉版本；`deploy/cluster/README.md`
+      `imagePullPolicy: Always` 并写明生产要钉版本；`deploy/k8s/README.md`
       加第 5 条铁律说清升级怎么做（顺带修掉「三条铁律」下面有四条）。
 - [x] **持久订阅者的 QoS 1 单独登一行**（TST-256） — 压测器的消息面场景一律
       clean session，所以公开的 225,005 / 99,997 条/秒量的是**零会话写入**那条
@@ -3543,3 +3538,55 @@ TST-248）。三条的归属要分清，因为它改变了该怎么防下一次�
       事件源早就有（`emitSub` 的 `KindSubscription`，字段齐备），缺的只是与
       presence 同形的那个消费者。这一条单独记，是因为 OBS-010 落地之后最容易
       发生的误读就是「保留主题事件都有了」。
+
+### CA 部署适配（2026-11-30）
+
+- [x] 单机 Compose 在主清单中提供自带 CA 环境变量和挂载配置。
+- [x] 集群初始化先分发共享 PKI，避免各节点生成后再丢弃临时 CA。
+- [x] Kubernetes 准备脚本支持导入自带 CA，并使用独立临时卷。
+- [x] 部署文档提供两种 CA 来源的完整步骤，默认 HTTP 管理面使用 CSR 签发示例。
+- [x] 集群部署仅保留 Kubernetes，移除 Compose 模拟部署。
+- [x] 移除 `pki.enabled` 配置和关闭分支，证书签发始终启用。
+
+### Kubernetes 部署复核（2026-11-30）
+
+- [x] 固定三节点与命名空间，准备脚本显式生成有效复制 CA。
+- [x] 生成材料完整后再保存，Secret 仅创建；重试复用材料，冲突不覆盖。
+- [x] StatefulSet 使用 OnDelete，文档提供停服统一升级步骤。
+- [x] 服务端 TLS 证书从 Secret 读取，支持仅更新服务端证书后重建 Pod。
+
+### 单层 CA 与自带 CA（PKI-014 修订、PKI-115 至 PKI-119，2026-11-30）
+
+记法按本文「状态约定」：`[x]` 要求已实现、有测试覆盖、`make gate` 通过三者同时成立。
+
+- [x] 两级 CA（离线根加在线签发 CA）退场，改为一张自签 CA 直签服务端与设备证书。
+      理由不是做不出两级，而是**它换不到对应的安全性质**：自动签发要求签发私钥
+      在线，中间 CA 之后在线那把私钥照样能签出任意设备证书。要把私钥挪下线得靠
+      「应用自己签发」那条路（未实现）。记在 PKI-014 与 PKI-115。
+- [x] 自带 CA（`pki.ca_cert_file` / `ca_key_file`，环境变量同名）：成对校验，证书
+      只许一张自签 CA，校验 CA 权限、有效期、自签与私钥匹配；**输入只读**，外部
+      私钥不进数据目录（PKI-116）。判据 `TestCustomCATLS`、
+      `TestCustomCARejectsInvalidMaterial`（九格）、`TestCustomCAConfigCLI`。
+- [x] `init` 对已有 PKI 只有「原样跳过」与「报错」两种结果（PKI-117），修订
+      CLU-104 的后半句。推论：编排里拷 PKI 必须原子（k8s initContainer 改成先拷到
+      `pki.seeding` 再 rename），且**没有「重签内置服务端证书」这条路**。判据
+      `TestInitDoesNotReplacePartialPKI`、`TestInitIfNeededCreatesMissingPKI`。
+- [x] 文件名统一为 `ca.pem` / `ca.key` / `server.pem` / `server.key`，设备导出
+      `ca.pem`（PKI-118）。五个验收脚本、控制台文案与下载名、三份 SDK 示例、
+      教程正文同步；`chainPem` 这个 API 字段名不动（冻结契约）。
+- [x] `pki.enabled` 退场，启动必定加载签发 CA，加载不出即拒绝启动；由此
+      `Server.ca` 恒不为 nil，管理面与兼容面不再判「CA 在不在」（PKI-119）。
+      四个退场键**保留字段并逐条给出说得清的错误**（house style 同 CLU-195），
+      判据 `TestRetiredPKIKeysExplainThemselves`。
+- [x] 端到端 mTLS 装置（`internal/broker/mtls_test.go`、握手基准）改成单张自签 CA
+      ——它此前建的是两级，也就是在验一个生产已经造不出来的链形状（TST-095 修订，
+      与第 13 条同一条教训）。`internal/pki.CreateIssuingCA` 保留，用途只剩给
+      「只接受单张自签 CA」造反例材料。
+- [x] k8s 清单内嵌配置新增一条可加载性门禁（`TestClusterK8sConfigIsLoadable`）：
+      它顺带拦「只剩注释的小节」——`pki:` 下面一行配置都不剩时那个键的值是 null，
+      而 null 与"没写这个键"在解析器那里不是一回事。
+- [x] 门禁外的四项验收在本机跑过（2026-11-30）：`make cluster-test` 全部通过
+      （含杀 leader、成员变更、跨三节点的持久会话与离线队列）、`make console-e2e`
+      37/37、`tests/aws-sdk/run.sh` 通过、`tests/device-sdk/run.sh` 18/18。
+      这几项验的正是改名碰到的面：设备侧的 `ca.pem`、控制台的下载名、
+      兼容面与真实 Device SDK 的信任文件。

@@ -3,6 +3,10 @@
 # 三个节点的多数派是 2：同时下掉两个就失去多数派，写入全部返回 503
 # （读取仍然正常，CLU-042 的取舍）。没有这条，一次 `kubectl drain`
 # 就可能一口气带走两个。
+#
+# 它管的是**驱逐**（drain、节点维护），不管主动缩容——升级那条路径是
+# 手工缩到 0 再回到 3（CLU-197，见 README），PDB 不会挡住它，也不该被
+# 理解成"任何升级都可以滚着做"。
 apiVersion: policy/v1
 kind: PodDisruptionBudget
 metadata:

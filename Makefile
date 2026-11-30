@@ -291,7 +291,7 @@ clean:
 	@find . -name '*.test' -not -path '*/node_modules/*' -delete
 	@rm -rf $(CONSOLE_DIR)/dist
 	@find . -name .DS_Store -not -path '*/node_modules/*' -delete
-	@rm -rf deploy/cluster/compose/pki deploy/cluster/k8s/pki
+	@rm -rf deploy/k8s/pki
 	@echo "clean: 已清理可再生产物（入库的控制台产物、node_modules 与 .demo 不动）"
 
 # ---------- 控制台 ----------

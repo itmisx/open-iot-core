@@ -13,5 +13,5 @@ mvn -q compile exec:java
 `tutorial:begin` / `tutorial:end` 标记就是那一页引用的锚点，别随手删。
 
 自签 CA：这一份没有按请求装信任库，JVM 的信任库是进程级的——用
-`keytool -importcert -cafile` 把节点的 `pki/ca-chain.pem` 导进去，
+`keytool -importcert -cafile` 把节点的 `pki/ca.pem` 导进去，
 或者先用 HTTP 的管理面跑通。

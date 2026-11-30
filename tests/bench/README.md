@@ -51,7 +51,7 @@ BROKERS=10.0.0.11:8883,10.0.0.12:8883,10.0.0.13:8883,10.0.0.14:8883,10.0.0.15:88
 ADMINS=http://10.0.0.11:9090,http://10.0.0.12:9090,http://10.0.0.13:9090,http://10.0.0.14:9090,http://10.0.0.15:9090 \
 TOKEN_FILES=/secure/n1.token,/secure/n2.token,/secure/n3.token,/secure/n4.token,/secure/n5.token \
 HOST_EVIDENCE_FILES=/evidence/n1.json,/evidence/n2.json,/evidence/n3.json,/evidence/n4.json,/evidence/n5.json \
-TLS_CA=/secure/root-ca.pem TLS_CERT=/secure/device.pem TLS_KEY=/secure/device.key \
+TLS_CA=/secure/ca.pem TLS_CERT=/secure/device.pem TLS_KEY=/secure/device.key \
 TLS_SERVER_NAME=mqtt.example.internal PREFIX=connect-prod-gate SETUP=0 \
 tests/bench/connect-production-linux.sh
 ```
@@ -216,7 +216,7 @@ BROKERS=10.0.0.11:8883,10.0.0.12:8883,10.0.0.13:8883,10.0.0.14:8883,10.0.0.15:88
 ADMINS=http://10.0.0.11:9090,http://10.0.0.12:9090,http://10.0.0.13:9090,http://10.0.0.14:9090,http://10.0.0.15:9090 \
 TOKEN_FILES=/secure/n1.token,/secure/n2.token,/secure/n3.token,/secure/n4.token,/secure/n5.token \
 HOST_EVIDENCE_FILES=/evidence/n1.json,/evidence/n2.json,/evidence/n3.json,/evidence/n4.json,/evidence/n5.json \
-TLS_CA=/secure/root-ca.pem TLS_CERT=/secure/device.pem TLS_KEY=/secure/device.key \
+TLS_CA=/secure/ca.pem TLS_CERT=/secure/device.pem TLS_KEY=/secure/device.key \
 TLS_SERVER_NAME=mqtt.example.internal SETUP=0 EXPECTED_SHADOW_API_RATE=0 \
 tests/bench/shadow-production-linux.sh
 ```

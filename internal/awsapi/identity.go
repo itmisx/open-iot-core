@@ -481,7 +481,7 @@ func (h Handler) createFromCSR(w http.ResponseWriter, r *http.Request) {
 
 func (h Handler) issue(w http.ResponseWriter, r *http.Request, csr []byte) {
 	if h.Issuer == nil {
-		writeAWSError(w, "ServiceUnavailableException", "未启用内嵌 PKI，无法签发")
+		writeAWSError(w, "ServiceUnavailableException", "签发 CA 未加载，无法签发")
 		return
 	}
 	active, msg := queryBool(r.URL.Query(), "setAsActive", true)

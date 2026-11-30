@@ -23,6 +23,14 @@ spec:
 #
 #    注意只有 leader 能接受元数据写入，但**不需要**在这里做 leader
 #    路由：跟随者会把写入转给 leader 并等它应用完再返回（CLU-071）。
+#
+#    「由一个 Service 分到三个 Pod」这件事是几处设计的前提，别当成细节：
+#    控制台用户与兼容面 access key 因此必须进复制的冷层（AUTH-093、
+#    AUTH-086）——放在节点本地文件里的话，在 a 上建的号打到 b 是 401
+#    （表现为「登录时好时坏」），而删号只在一个节点生效。
+#
+#    远程设备接入不要直接把这个 Service 改成公网 LoadBalancer：它同时
+#    含管理端口 9090。另给一个只暴露 8883 的入口（见 README）。
 apiVersion: v1
 kind: Service
 metadata:

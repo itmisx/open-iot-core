@@ -557,7 +557,7 @@ sleep 1.5
 python3 tests/cluster/fanout.py 127.0.0.1 \
 	"$(port_for 0 0)" "$(port_for 1 0)" "${ADMIN_PORTS[2]}" \
 	"$(cat "${WORK}/c/admin-token")" \
-	"${WORK}/a/pki/ca-chain.pem" "${WORK}" || die "Admin 扇出失败"
+	"${WORK}/a/pki/ca.pem" "${WORK}" || die "Admin 扇出失败"
 pass "从 c 上看到了连在 a 与 b 上的两条连接"
 
 say "跨节点的共享订阅组（MQTT-096、MQTT-116）"
@@ -581,7 +581,7 @@ say "设备上下线事件跨节点（OBS-010、OBS-166）"
 python3 tests/cluster/presence.py \
 	"${ADMIN_PORTS[1]}" "$(cat "${WORK}/b/admin-token")" \
 	127.0.0.1 "$(port_for 0 0)" \
-	"${WORK}/a/pki/ca-chain.pem" \
+	"${WORK}/a/pki/ca.pem" \
 	"${WORK}/presence-dev/presence-dev.pem" \
 	"${WORK}/presence-dev/presence-dev.key" \
 	presence-dev 2.5 || die "presence 事件没有跨节点"
@@ -590,7 +590,7 @@ pass "a 上设备的上下线事件投到了 b 上的订阅者，断开原因可
 say "会话围栏：同一 clientId 连到另一个节点（CLU-081）"
 python3 tests/cluster/fencing.py 127.0.0.1 \
 	"$(port_for 0 0)" "$(port_for 1 0)" \
-	"${WORK}/a/pki/ca-chain.pem" \
+	"${WORK}/a/pki/ca.pem" \
 	"${WORK}/fence-dev/fence-dev.pem" "${WORK}/fence-dev/fence-dev.key" \
 	fence-dev || die "会话围栏失败"
 pass "a 上的旧连接被断开，b 上的新连接健康"
@@ -602,7 +602,7 @@ say "持久会话与离线队列跨节点（CLU-111 至 CLU-117）"
 # session present = 1 与那条补发的消息都只能来自复制。
 python3 tests/cluster/session.py prime 127.0.0.1 \
 	"$(port_for 0 0)" \
-	"${WORK}/a/pki/ca-chain.pem" \
+	"${WORK}/a/pki/ca.pem" \
 	"${WORK}/queue-dev/queue-dev.pem" "${WORK}/queue-dev/queue-dev.key" \
 	queue-dev '$aws/things/queue-dev/#' \
 	"${ADMIN_PORTS[1]}" "$(cat "${WORK}/b/admin-token")" 2.0 \
@@ -613,7 +613,7 @@ sleep 1.5
 
 python3 tests/cluster/session.py verify 127.0.0.1 \
 	"$(port_for 2 0)" \
-	"${WORK}/a/pki/ca-chain.pem" \
+	"${WORK}/a/pki/ca.pem" \
 	"${WORK}/queue-dev/queue-dev.pem" "${WORK}/queue-dev/queue-dev.key" \
 	queue-dev "${WORK}/queued-payload" || die "会话或离线队列没有跨节点"
 pass "会话与离线队列跨到了第三个节点（c 从没见过这个设备）"

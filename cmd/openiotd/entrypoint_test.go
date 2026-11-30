@@ -38,7 +38,7 @@ func entrypointPath(t *testing.T) string {
 // 绕开镜像入口。入口不只处理可选 init，还负责按 cgroup 设置 GOMEMLIMIT；
 // 百万连接节点绕开它会在 Go runtime 来得及回收前被 OOM killer 直接杀掉。
 func TestKubernetesMainContainerPreservesEntrypoint(t *testing.T) {
-	p, err := filepath.Abs(filepath.Join("..", "..", "deploy", "cluster", "k8s", "30-statefulset.yaml"))
+	p, err := filepath.Abs(filepath.Join("..", "..", "deploy", "k8s", "30-statefulset.yaml"))
 	if err != nil {
 		t.Fatal(err)
 	}

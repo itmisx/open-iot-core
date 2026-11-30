@@ -45,12 +45,16 @@ coverage.html
 .vscode/
 .demo/
 
-# 部署示例生成的 TLS 材料。
+# 部署脚本生成的 TLS 材料。
 #
-# gen-certs.sh 产出的是**真私钥**。它在仓库目录里，离被 git add -A
-# 顺手带进历史只差一步，而私钥一旦进了历史就只能换掉整条信任链。
-/deploy/cluster/compose/pki/
-/deploy/cluster/k8s/pki/
+# prepare.sh 产出的是**真私钥**（复制 CA、三张节点证书、设备 CA 与管理
+# 令牌）。它们落在仓库目录里，离被 `git add -A` 顺手带进历史只差一步，
+# 而私钥一旦进了历史就只能换掉整条信任链。下面四条分别对应 OUT 目录、
+# 失败时留下的锁、生成期的临时目录与 Secret 的渲染目录。
+/deploy/k8s/pki/
+/deploy/k8s/pki.lock/
+/deploy/k8s/pki.tmp.*/
+/deploy/k8s/pki.secrets.*/
 
 # demo
 .demo

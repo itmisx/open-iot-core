@@ -11,7 +11,7 @@
 #   BROKER=10.0.0.10:8883
 #   ADMIN=http://10.0.0.10:9090
 #   TOKEN_FILE=/secure/admin-token
-#   TLS_CA=/secure/root-ca.pem TLS_CERT=/secure/device.pem TLS_KEY=/secure/device.key
+#   TLS_CA=/secure/ca.pem TLS_CERT=/secure/device.pem TLS_KEY=/secure/device.key
 #   TLS_SERVER_NAME=mqtt.example.internal
 #   SOURCE_IPS=10.1.0.11,10.1.0.12,...   # 默认端口范围按 80% 余量通常至少 9 个
 #   ADMIN_SOURCE_IP=10.1.0.250                # 可选；管理采样独占源地址/端口池

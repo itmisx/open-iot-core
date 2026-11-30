@@ -42,8 +42,11 @@ func IssueDevice(cfg *config.Config, ca *pki.CA, reg *Registry,
 	req IssueDeviceRequest,
 ) (IssueDeviceResult, error) {
 	var res IssueDeviceResult
+	// 这一条守的是导出函数的入参，不是「PKI 可以不启用」那种形态：节点侧
+	// 的签发 CA 恒已加载（见 Server.New）。留着是因为本函数是导出的，
+	// 拿不到 CA 的调用方应当得到一条错误而不是 nil 解引用。
 	if ca == nil {
-		return res, fmt.Errorf("未启用内嵌 PKI，无法签发")
+		return res, fmt.Errorf("调用方未提供签发 CA")
 	}
 	if req.Thing == "" {
 		return res, fmt.Errorf("须给出设备名（--thing）")
@@ -124,7 +127,7 @@ func WriteDeviceFiles(outDir, thing string, certPEM, keyPEM, chainPEM []byte) (
 	res = IssueDeviceResult{
 		CertPath:  filepath.Join(outDir, thing+".pem"),
 		KeyPath:   filepath.Join(outDir, thing+".key"),
-		ChainPath: filepath.Join(outDir, "ca-chain.pem"),
+		ChainPath: filepath.Join(outDir, "ca.pem"),
 	}
 	writes := []struct {
 		path string

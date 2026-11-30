@@ -97,11 +97,10 @@ func newTestRig(t *testing.T, mut func(*config.Config)) *testRig {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if cfg.PKI.Enabled {
-		if err := InitPKI(dd, &cfg, time.Now().UnixMilli()); err != nil {
-			t.Fatal(err)
-		}
+	if err := InitPKI(dd, &cfg, time.Now().UnixMilli()); err != nil {
+		t.Fatal(err)
 	}
+
 	reg := NewRegistry(dd.Root())
 	if err := reg.EnsureDirs(); err != nil {
 		t.Fatal(err)
@@ -190,7 +189,7 @@ func (r *testRig) stop() {
 // trustPool 返回信任服务端证书所需的证书池。
 func (r *testRig) trustPool() *x509.CertPool {
 	r.t.Helper()
-	data, err := os.ReadFile(r.dd.Path(node.DirPKI, fileChain))
+	data, err := os.ReadFile(r.dd.Path(node.DirPKI, fileCACert))
 	if err != nil {
 		r.t.Fatal(err)
 	}
@@ -796,10 +795,10 @@ func TestIssueDeviceValidation(t *testing.T) {
 			}
 		})
 	}
-	// 未启用 PKI
+	// 调用方没给 CA（节点侧不会出现——签发 CA 恒已加载——但这是导出函数）
 	if _, err := IssueDevice(&r.cfg, nil, reg,
 		IssueDeviceRequest{Thing: "t", Policy: "device"}); err == nil {
-		t.Error("未启用 PKI 时应报错")
+		t.Error("没有签发 CA 时应报错")
 	}
 }
 
@@ -817,7 +816,7 @@ func TestNewValidatesOptions(t *testing.T) {
 	//
 	// 此前这一格用的是"错误的口令"，口令随 AUTH-092 去掉之后，
 	// 唯一还能让 LoadCA 失败的输入就是文件本身不可读。
-	keyPath := filepath.Join(r.dd.Path(node.DirPKI), "issuing-ca.key")
+	keyPath := filepath.Join(r.dd.Path(node.DirPKI), "ca.key")
 	saved, rerr := os.ReadFile(keyPath)
 	if rerr != nil {
 		t.Fatal(rerr)
@@ -896,7 +895,7 @@ func TestLoadClientCAs(t *testing.T) {
 	}
 
 	// 显式信任文件
-	l.ClientCAFile = r.dd.Path(node.DirPKI, fileChain)
+	l.ClientCAFile = r.dd.Path(node.DirPKI, fileCACert)
 	if pool, err := LoadClientCAs(r.dd, &r.cfg, &l, nil); err != nil || pool == nil {
 		t.Errorf("应从文件载入: %v", err)
 	}
@@ -941,15 +940,14 @@ func TestResolvePKIPathsHonorsConfig(t *testing.T) {
 	r := newTestRig(t, nil)
 	cfg := r.cfg
 	def := resolvePKIPaths(r.dd, &cfg)
-	if !strings.Contains(def.issuingKey, node.DirPKI) {
-		t.Errorf("默认签发私钥路径 = %q，应在 pki 目录下", def.issuingKey)
+	if !strings.Contains(def.caKey, node.DirPKI) {
+		t.Errorf("默认签发私钥路径 = %q，应在 pki 目录下", def.caKey)
 	}
 
-	cfg.PKI.RootCertFile = "/custom/root.pem"
-	cfg.PKI.IssuingCertFile = "/custom/issuing.pem"
-	cfg.PKI.IssuingKeyFile = "/custom/issuing.key"
+	cfg.PKI.CACertFile = "/custom/ca.pem"
+	cfg.PKI.CAKeyFile = "/custom/ca.key"
 	got := resolvePKIPaths(r.dd, &cfg)
-	if got.root != "/custom/root.pem" || got.issuingKey != "/custom/issuing.key" {
+	if got.caCert != "/custom/ca.pem" || got.caKey != "/custom/ca.key" {
 		t.Errorf("未采用配置中的路径: %+v", got)
 	}
 	// 服务端证书路径不受 CA 路径配置影响
@@ -962,7 +960,7 @@ func TestLoadCAErrors(t *testing.T) {
 	r := newTestRig(t, nil)
 	// 私钥文件被换成垃圾：解析失败要报错，不能把垃圾当私钥往下传
 	// （此前这里还有"口令错误"与"缺少口令"两格，随 AUTH-092 去掉）
-	keyPath := filepath.Join(r.dd.Path(node.DirPKI), "issuing-ca.key")
+	keyPath := filepath.Join(r.dd.Path(node.DirPKI), "ca.key")
 	if err := os.WriteFile(keyPath, []byte("not a pem"), 0o600); err != nil {
 		t.Fatal(err)
 	}
@@ -972,9 +970,8 @@ func TestLoadCAErrors(t *testing.T) {
 	}
 	// 证书文件缺失
 	cfg := r.cfg
-	cfg.PKI.RootCertFile = filepath.Join(t.TempDir(), "nope.pem")
-	cfg.PKI.IssuingCertFile = cfg.PKI.RootCertFile
-	cfg.PKI.IssuingKeyFile = cfg.PKI.RootCertFile
+	cfg.PKI.CACertFile = filepath.Join(t.TempDir(), "nope.pem")
+	cfg.PKI.CAKeyFile = cfg.PKI.CACertFile
 	if _, err := LoadCA(r.dd, &cfg,
 		func() int64 { return time.Now().UnixMilli() }); err == nil {
 		t.Error("证书文件缺失应报错")
@@ -984,9 +981,8 @@ func TestLoadCAErrors(t *testing.T) {
 	if err := os.WriteFile(bad, []byte("not a cert"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	cfg.PKI.RootCertFile = bad
-	cfg.PKI.IssuingCertFile = bad
-	cfg.PKI.IssuingKeyFile = bad
+	cfg.PKI.CACertFile = bad
+	cfg.PKI.CAKeyFile = bad
 	if _, err := LoadCA(r.dd, &cfg,
 		func() int64 { return time.Now().UnixMilli() }); err == nil {
 		t.Error("证书内容非法应报错")

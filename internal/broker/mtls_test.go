@@ -36,21 +36,20 @@ func newTLSRig(t *testing.T, auth Authenticator, opt TLSOptions) *tlsRig {
 	t.Helper()
 	r := newRig(t, auth, nil)
 
+	// 单张自签 CA，与节点实际装配出来的形状一致（PKI-014 修订，TST-095）。
+	//
+	// 这里曾经建「根 CA 加签发 CA」两级，而 server.configuredCA 现在只接受
+	// 一张自签证书——也就是说那套装置验的是生产造不出来的链形状。这一条
+	// 与第 13 条（签名那类规则自对自的用例没有证明力）是同一个教训：端到端
+	// 用例的装置必须和产品装配出来的东西一样，否则它证明的是别的东西。
 	root, err := pki.CreateRootCA(pki.CARequest{
-		CommonName: "Test Root CA", Organization: "Acme", MaxPathLen: 1,
+		CommonName: "Test Root CA", Organization: "Acme", MaxPathLen: 0,
 	}, wallNowMs())
 	if err != nil {
-		t.Fatalf("创建根 CA 失败: %v", err)
-	}
-	issuing, err := pki.CreateIssuingCA(root, pki.CARequest{
-		CommonName: "Test Issuing CA", MaxPathLen: 0,
-	}, wallNowMs())
-	if err != nil {
-		t.Fatalf("创建签发 CA 失败: %v", err)
+		t.Fatalf("创建 CA 失败: %v", err)
 	}
 	policy := pki.DefaultPolicy()
-	ca, err := pki.New(issuing, []*x509.Certificate{issuing.Cert, root.Cert},
-		policy, wallNowMs)
+	ca, err := pki.New(root, []*x509.Certificate{root.Cert}, policy, wallNowMs)
 	if err != nil {
 		t.Fatalf("创建 CA 失败: %v", err)
 	}

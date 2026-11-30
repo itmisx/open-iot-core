@@ -125,6 +125,7 @@ func TestWriteSamplePolicyIsIdempotentAndValid(t *testing.T) {
 // 这条测试守的是文档与实现的一致性：usage 里那三行命令是新用户照着
 // 敲的第一件事，它们任何一步失败，用户对这个项目的第一印象就是坏的。
 func TestFirstRunSequence(t *testing.T) {
+	isolateFromLocalNode(t)
 	dir := filepath.Join(t.TempDir(), "data")
 
 	var out, errb strings.Builder
@@ -137,16 +138,12 @@ func TestFirstRunSequence(t *testing.T) {
 		t.Errorf("init 未给出后续指引:\n%s", out.String())
 	}
 	for _, f := range []string{
-		"manifest.json", "pki/ca-chain.pem", "pki/server.pem",
-		"pki/issuing-ca.key", "policies/device-scoped.json",
+		"manifest.json", "pki/ca.pem", "pki/server.pem",
+		"pki/ca.key", "policies/device-scoped.json",
 	} {
 		if _, err := os.Stat(filepath.Join(dir, f)); err != nil {
 			t.Errorf("init 未产出 %s: %v", f, err)
 		}
-	}
-	// 根 CA 私钥绝不能落盘
-	if _, err := os.Stat(filepath.Join(dir, "pki/root-ca.key")); err == nil {
-		t.Error("根 CA 私钥不得落盘（PRD PKI-014）")
 	}
 
 	// 2. cert issue
@@ -223,6 +220,7 @@ func TestFirstRunSequence(t *testing.T) {
 // 注册表里的一行，审计文件里什么都没有。失败的命令也不记：否则一次
 // 打错策略名的签发会变成"签发成功"。
 func TestCertCommandsWriteAudit(t *testing.T) {
+	isolateFromLocalNode(t)
 	dir := filepath.Join(t.TempDir(), "data")
 	if code := run([]string{"init", "--data-dir", dir, "--log-level", "error"},
 		io.Discard, io.Discard); code != 0 {
@@ -356,6 +354,21 @@ func readAuditLines(t *testing.T, path string) []auditRow {
 	return rows
 }
 
+// isolateFromLocalNode 把管理面地址指到一个不会有人监听的端口。
+//
+// `cert issue` / `cert revoke` 在节点运行时经管理面生效（PKI-114），而
+// 地址取的是 `listeners.admin.addr` 的默认值 `127.0.0.1:9090`——开发机上
+// 常常真有一个节点在那儿听着。不隔离的后果不只是"测试红"：`cert issue`
+// 会真的在那个节点上建出一个 Thing 和一张证书，而红的原因（令牌不对）
+// 与被测行为毫无关系。
+//
+// **凡是跑 cert 子命令的测试都要先调它一次。** 端口 0 不可能被监听，于是
+// 拨号立刻失败，命令按既定逻辑回落到离线签发。
+func isolateFromLocalNode(t *testing.T) {
+	t.Helper()
+	t.Setenv("OPENIOTD_ADMIN_ADDR", "127.0.0.1:0")
+}
+
 func mustAuditText(t *testing.T, path string) string {
 	t.Helper()
 	b, err := os.ReadFile(path)
@@ -392,7 +405,7 @@ func TestInitIfNeededIsIdempotent(t *testing.T) {
 	if code := run(args, &out, &errb); code != 0 {
 		t.Fatalf("首次 init --if-needed 失败: %s", errb.String())
 	}
-	caPath := filepath.Join(dir, "pki", "issuing-ca.key")
+	caPath := filepath.Join(dir, "pki", "ca.key")
 	first := mustAuditText(t, caPath)
 
 	// 第二次：必须成功，且不能动已有的 CA。
@@ -417,7 +430,7 @@ func TestInitIfNeededIsIdempotent(t *testing.T) {
 	}
 }
 
-// TestInitIfNeededCompletesPartialDir 验证 --if-needed 会补齐只建到一半的目录。
+// TestInitIfNeededCreatesMissingPKI 验证 --if-needed 会为缺 PKI 的目录补建。
 //
 // 来路是 PKI 那一步中断：身份文件与策略目录已经建好，PKI 没有。这里用
 // 一个占住 `pki` 位置的同名文件制造这个中断（原先用的是"第一次忘了给
@@ -426,7 +439,11 @@ func TestInitIfNeededIsIdempotent(t *testing.T) {
 //
 // 这正是 `if [ -f manifest.json ]` 那种守卫做不到的——它看见身份文件就
 // 跳过全部步骤，于是那个目录永远补不齐，而下一次启动看起来是正常跳过的。
-func TestInitIfNeededCompletesPartialDir(t *testing.T) {
+//
+// 补建只对「PKI 整个不在」成立。**已经有一半 PKI 文件的目录一律报错**，
+// 那一侧由 server.TestInitDoesNotReplacePartialPKI 钉住：在一个已经有
+// CA 的目录上续写，判不出哪一半还可信。
+func TestInitIfNeededCreatesMissingPKI(t *testing.T) {
 	dir := filepath.Join(t.TempDir(), "data")
 
 	// 第一次：pki 的位置被一个同名文件占住，建 PKI 这一步失败，
@@ -455,7 +472,7 @@ func TestInitIfNeededCompletesPartialDir(t *testing.T) {
 		io.Discard, &errb); code != 0 {
 		t.Fatalf("--if-needed 应当补齐半初始化的目录: %s", errb.String())
 	}
-	if _, err := os.Stat(filepath.Join(dir, "pki", "issuing-ca.key")); err != nil {
+	if _, err := os.Stat(filepath.Join(dir, "pki", "ca.key")); err != nil {
 		t.Errorf("PKI 应当已被补齐: %v", err)
 	}
 }
@@ -655,6 +672,7 @@ func TestSamplePolicyDeniesUnattachedDevice(t *testing.T) {
 // 没有权限而失败，要么在 ./data **另建一套 CA**，签出来的证书连不上
 // 正在跑的节点——而两边都不报错。
 func TestDataDirEnvAppliesToEverySubcommand(t *testing.T) {
+	isolateFromLocalNode(t)
 	dir := t.TempDir()
 	t.Setenv("OPENIOTD_DATA_DIR", dir)
 	// 切到一个没有 data 子目录的工作目录：子命令若忽略环境变量，

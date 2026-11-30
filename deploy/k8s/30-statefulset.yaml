@@ -17,6 +17,13 @@ metadata:
 spec:
   serviceName: openiotd-peers
   replicas: 3
+  # OnDelete：改了模板**不会**自动滚动重启（CLU-197）。
+  #
+  # 跨越一次复制命令变更的升级必须是协调升级：旧版本应用不了新命令，
+  # 而默认的 RollingUpdate 恰恰制造一段混版本的时间。升级步骤（缩到 0、
+  # 备份、统一换版本）在 README 的「升级与备份」。
+  updateStrategy:
+    type: OnDelete
   podManagementPolicy: Parallel # 选举需要大家同时在场，逐个起会卡在第一个
   selector:
     matchLabels:
@@ -41,11 +48,19 @@ spec:
               topologyKey: kubernetes.io/hostname
 
       initContainers:
-        # 数据目录第一次使用时初始化。
+        # 数据目录第一次使用时：先把共享的设备 CA 种进去，再初始化身份。
         #
-        # 单列一步而不是让 serve 自动初始化，跟着 CLU-055：serve 遇到
+        # 顺序是刻意的。三个节点必须共用同一套**设备** CA（NFR-103）：
+        # 设备证书由任一节点签发，而它可能连到任意一个 Pod——各节点自备
+        # CA 的话，一台设备只能连上签发它的那个，其余节点 mTLS 直接握手
+        # 失败。所以 CA 先到位，`init` 看到的就是一套完整的 PKI 并原样
+        # 跳过；反过来（先 init 再覆盖）会先生成一套没人要的 CA。
+        #
+        # 单列这一步而不是让 serve 自动初始化，跟着 CLU-055：serve 遇到
         # 未初始化的目录必须明确报错。这里放进 initContainer 是安全的，
         # 因为目录是 PVC 明确挂进来的，不存在"路径打错"那种情形。
+        # 也**不要给集群的 Pod 设 OPENIOTD_AUTO_INIT**：那个开关让容器在
+        # serve 之前自己 init 一次，于是每个节点各建一套设备 CA。
         - name: init
           image: ghcr.io/itmisx/open-iot-core:latest
           # Always 而不是 IfNotPresent（CLU-197）。
@@ -64,21 +79,39 @@ spec:
           command: ["/bin/sh", "-ec"]
           args:
             - |
-              # --if-needed：initContainer 每次起 Pod 都会跑一遍，
-              # 已经做过的部分跳过。不自己写 `if [ -f manifest.json ]`
-              # 那种守卫：它判的是身份文件在不在就跳过**全部**步骤，
-              # 于是一个只建到一半的目录永远补不齐，而下一次启动看起来
-              # 是正常跳过的。
+              # 种到临时目录再整体改名。
+              #
+              # `cp` 不是原子的：拷到一半被杀之后留下的是一个「有 pki 目录
+              # 但不完整」的 PVC，而 `init` 对不完整的 PKI 一律报错（它不在
+              # 一个不知道怎么坏的目录上续写），于是这个 Pod 从此起不来，
+              # 而 `if [ ! -e pki ]` 那个守卫也再不会重新种一次。同目录内的
+              # mv 是 rename，要么看见完整的 pki，要么看不见。
+              if [ ! -e /var/lib/openiotd/pki ]; then
+                rm -rf /var/lib/openiotd/pki.seeding
+                mkdir -p /var/lib/openiotd/pki.seeding
+                cp -L /etc/openiotd/device-ca/* /var/lib/openiotd/pki.seeding/
+                chmod 600 /var/lib/openiotd/pki.seeding/ca.key \
+                          /var/lib/openiotd/pki.seeding/server.key
+                mv /var/lib/openiotd/pki.seeding /var/lib/openiotd/pki
+              fi
+              # 已有 PVC 的 CA 必须与 Secret 里那一份相同，否则这个节点签出
+              # 的证书在别的节点上连不上，而症状只在设备侧出现。
+              cmp /etc/openiotd/device-ca/ca.pem /var/lib/openiotd/pki/ca.pem || {
+                echo "PVC 里的设备 CA 与 Secret 不一致：这个 PVC 是用另一套 CA 初始化的。" >&2
+                echo "不要靠删 PVC 去'修'它——那会丢掉本节点的 raft 数据与会话。" >&2
+                exit 1
+              }
+              # --if-needed：initContainer 每次起 Pod 都会跑一遍，已经做过的
+              # 部分跳过。不自己写 `if [ -f manifest.json ]` 那种守卫：它判的
+              # 是身份文件在不在就跳过**全部**步骤。
+              #
+              # 刻意**不挂** --config：这份 ConfigMap 没有 node.mode（它由主
+              # 容器按序号经环境变量给出），而带着 cluster.replication 的
+              # standalone 配置会被配置层拒绝。服务端证书的 SAN 不受影响——
+              # CLU-106 要的那张 server_hosts 由 prepare.sh 在签发时给过了，
+              # 这里的 PKI 是整套种进来的，init 只补身份与策略目录。
               openiotd init --data-dir /var/lib/openiotd --node-id "$POD_NAME" --if-needed
-              # 三个节点必须共用同一套**设备** CA：设备证书由任一节点
-              # 签发，而它可能连到任意一个 Pod——CA 不同则 mTLS 直接
-              # 握手失败。所以用预先建好的那一份覆盖 init 生成的。
-              # 这份 Secret 由 prepare.sh 生成，见 README 的「部署」。
-              rm -rf /var/lib/openiotd/pki
-              mkdir -p /var/lib/openiotd/pki
-              cp -L /etc/openiotd/device-ca/* /var/lib/openiotd/pki/
-              chmod 600 /var/lib/openiotd/pki/issuing-ca.key /var/lib/openiotd/pki/server.key
-              # 管理面令牌也统一，否则三个 Pod 三个令牌
+              # 管理面令牌也统一，否则三个 Pod 三个令牌。
               cp -L /etc/openiotd/admin/admin-token /var/lib/openiotd/admin-token
               chmod 600 /var/lib/openiotd/admin-token
           env:
@@ -98,26 +131,12 @@ spec:
 
       containers:
         - name: openiotd
-          # 清单里写的是 latest，便于试跑。**生产请钉具体版本**：
-          # latest 配 IfNotPresent 既不会自动更新，又让"这三个 Pod 跑的
-          # 是哪一版"取决于各节点上碰巧缓存了什么。升级方式见 README。
-          # 这两处镜像不认 OPENIOTD_IMAGE（那个变量只对三份 docker
-          # 清单与 prepare.sh 的临时容器有效），要换就改清单或用
-          # `kubectl set image`。
+          # 清单里写的是 latest，便于试跑。**生产请钉具体版本**，与上面那个
+          # initContainer 一起钉。这两处镜像不认 OPENIOTD_IMAGE（那个变量只
+          # 对 Compose 与 prepare.sh 的临时容器有效），要换就改清单或用
+          # `kubectl set image`（README 的第 3 步与升级一节都是这么写的）。
           image: ghcr.io/itmisx/open-iot-core:latest
-          # Always 而不是 IfNotPresent（CLU-197）。
-          #
-          # 配 `latest` 时 IfNotPresent 的后果是**三个 Pod 可以长期跑不同的
-          # 版本**：各自在不同时刻拉过镜像，之后谁重启都不再去看有没有新的，
-          # 而 kubectl 里三行镜像名一模一样，看不出来。在一般项目里这只是
-          # 不整洁，在这里是数据问题——会话复制命令会增删（见
-          # docs/mqtt-reliability.md 的「升级」），旧版本应用不了新命令，
-          # 而混版本运行不被支持。
-          #
-          # **生产应当把上面那行的 `latest` 换成具体版本**，两个容器一起换：
-          # 那是唯一能让「三个节点跑的是同一个二进制」成为确定事实的办法。
-          # 这里留 latest 是为了让上手的那条命令不依赖某个具体版本号。
-          imagePullPolicy: Always
+          imagePullPolicy: Always # 理由同上（CLU-197）
           # mode 按 Pod 序号算：0 号发起选举，其余 join。
           #
           # 只有第一次启动时它才有意义（之后以落盘的 raft 状态为准），
@@ -137,7 +156,8 @@ spec:
               export OPENIOTD_NODE_ID="$POD_NAME"
               # command 会覆盖镜像 ENTRYPOINT；必须显式重新经过入口脚本，
               # 否则它按 cgroup 自动设置 GOMEMLIMIT 的保护在 k8s 完全失效，
-              # 大连接堆会直接撞到 cgroup OOM。
+              # 大连接堆会直接撞到 cgroup OOM。有一条接线测试钉着这一行
+              # （TestKubernetesMainContainerPreservesEntrypoint）。
               exec /usr/local/bin/docker-entrypoint.sh serve --config /etc/openiotd/openiotd.yaml
           env:
             - name: POD_NAME
@@ -181,6 +201,11 @@ spec:
           volumeMounts:
             - name: data
               mountPath: /var/lib/openiotd
+            # 服务端证书直接从 Secret 读（见 10-config.yaml 的 cert_file），
+            # 所以主容器也要挂它：轮换证书时只 patch Secret 再重建 Pod。
+            - name: device-ca
+              mountPath: /etc/openiotd/device-ca
+              readOnly: true
             - name: config
               mountPath: /etc/openiotd/openiotd.yaml
               subPath: openiotd.yaml
