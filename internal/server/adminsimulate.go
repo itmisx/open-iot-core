@@ -117,7 +117,7 @@ func (a *adminServer) handleSimulate(w http.ResponseWriter, r *http.Request) {
 			Name: v.Name, Value: v.Value, Resolved: v.Resolved,
 		})
 	}
-	resp.Advice = simulateAdvice(decision, act, &in, &trace, sets)
+	resp.Advice = simulateAdvice(decision, act, &in, &trace, sets, authzEnv(&a.s.cfg))
 	writeJSON(w, http.StatusOK, resp)
 }
 
@@ -219,7 +219,7 @@ func (a *adminServer) resolveSubject(in *simulateRequest) (
 // 这是策略调试器区别于"打印判定结果"的地方：告诉用户下一步做什么，
 // 而不是让他对着一个 Deny 自己猜。
 func simulateAdvice(d authz.Decision, act authz.Action, in *simulateRequest,
-	tr *authz.Trace, sets []*authz.CompiledSet,
+	tr *authz.Trace, sets []*authz.CompiledSet, env authz.Env,
 ) []string {
 	if d == authz.Allow {
 		return nil
@@ -260,8 +260,10 @@ func simulateAdvice(d authz.Decision, act authz.Action, in *simulateRequest,
 	resType := act.ResourceType()
 	out = append(out, fmt.Sprintf(
 		"没有任何语句匹配。需要一条 Allow，其 Action 含 %s，"+
-			"且 Resource 匹配 arn:aws:iot:<区域>:<账号>:%s/%s",
-		act.String(), resType, in.Resource))
+			"且 Resource 匹配 arn:%s:iot:*:*:%s/%s",
+		act.String(), env.Partition, resType, in.Resource))
+	out = append(out, "私有部署中 ARN 的区域和账号不参与 Allow 或 Deny 匹配，无需配置 iot.region 或 iot.account；"+
+		"分区仍须匹配 iot.partition，资源类型、路径、策略变量和条件仍参与判定。")
 	if act == authz.ActSubscribe {
 		out = append(out, "注意 iot:Subscribe 判定的是主题过滤器本身，"+
 			"资源类型为 topicfilter/；收消息另需 iot:Receive 对 topic/ 放行")

@@ -604,7 +604,7 @@ func (c *Config) validateIoT() error {
 	} {
 		if v == "" {
 			return fieldErr(field, "不得为空",
-				"它构成策略 Resource 中的 ARN；留空会让所有策略匹配不上")
+				"它用于构造本地资源 ARN；可保留默认值，策略匹配忽略区域和账号")
 		}
 	}
 	return nil

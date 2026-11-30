@@ -120,6 +120,8 @@ pki:
   server_hosts:
     - localhost
     - 127.0.0.1
+# 本地资源 ARN 的显示值。策略匹配忽略 region/account，无需与 AWS 策略一致。
+# partition 仍参与授权；aws_api.region 独立用于 SigV4 验签。
 iot:
   partition: aws
   region: local

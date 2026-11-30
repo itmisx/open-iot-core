@@ -419,9 +419,8 @@ type PKIConfig struct {
 
 // IoTConfig 是 ARN 的命名空间。
 //
-// IoT Policy 的 Resource 是完整 ARN，其分区、区域、账号必须与本平台
-// 自报的一致，否则所有策略都匹配不上。单机默认用占位值，
-// 但必须可配——迁移自 AWS 的用户会直接搬运既有策略文档。
+// Partition 参与策略匹配；Region、Account 仅用于本地资源 ARN 的构造。
+// 私有部署的授权忽略策略 ARN 的区域和账号，复用 AWS 策略无需修改默认值。
 type IoTConfig struct {
 	Partition string `yaml:"partition"`
 	Region    string `yaml:"region"`

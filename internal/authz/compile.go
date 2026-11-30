@@ -9,11 +9,9 @@ import (
 // ARN 的固定段数：arn:partition:service:region:account:resource
 const arnParts = 6
 
-// Env 是本地的 ARN 环境，用于匹配策略资源中的区域与账户段。
-//
-// 自建场景没有真正的 AWS 区域与账户，但策略文档里会带着它们
-// （设备 SDK 示例与控制台生成的策略都是完整 ARN），因此必须能匹配。
-// 本地值可配，策略里写 * 则一律匹配。
+// Env 是本地 ARN 环境。授权只匹配 Partition；Region 和 Account 保留用于
+// 本地资源 ARN 表示，不作为私有部署的权限边界。策略中的这两段仍按 ARN
+// 格式解析，但 Allow 与 Deny 都忽略其值，以直接复用 AWS 策略。
 type Env struct {
 	Partition string
 	Region    string
@@ -387,9 +385,7 @@ func (p *resourcePattern) matches(env Env, resType, resID string, ctx *Context,
 		return true
 	}
 	if !globMatch(p.partition, env.Partition) ||
-		!globMatch(p.service, "iot") ||
-		!globMatch(p.region, env.Region) ||
-		!globMatch(p.account, env.Account) {
+		!globMatch(p.service, "iot") {
 		return false
 	}
 	if p.anyType {

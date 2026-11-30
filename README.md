@@ -118,6 +118,23 @@ region 须在节点的允许列表内；凭据为控制台「访问控制」页�
 
 </details>
 
+### 使用含具体区域和账号的 AWS 策略
+
+可直接使用 `arn:aws:iot:{region}:{account_id}:client/...`、`topic/...`
+和 `topicfilter/...`，无需配置 `iot.region` 或 `iot.account`。
+私有部署没有 AWS 区域和账号隔离，因此 **Allow 和 Deny 均忽略 ARN 的这两段**；
+分区、服务、资源类型、资源路径、策略变量和条件仍按原规则校验。
+例如默认配置下，`arn:aws:iot:ap-southeast-1:123456789012:client/device-001`
+可以匹配 `device-001` 的连接资源。
+
+这是与 AWS 授权语义的有意差异：不能依赖 region/account 隔离本地资源；
+不同区域或账号下同路径的 Deny 同样生效，显式 Deny 仍优先。
+`iot.region`、`iot.account` 保留用于本地 API 返回的资源 ARN，省略时使用默认值。
+中国区策略的 `aws-cn` 分区仍需对应设置 `iot.partition`。
+`aws_api.region` 独立用于 SigV4 验签，不受此变更影响。
+
+格式依据：[AWS IoT Core action resources](https://docs.aws.amazon.com/iot/latest/developerguide/iot-action-resources.html)。
+
 ## 📐 架构
 
 ```mermaid

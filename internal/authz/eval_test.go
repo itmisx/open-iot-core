@@ -330,8 +330,7 @@ func TestRealWorldSDKPolicy(t *testing.T) {
 	    }
 	  ]
 	}`)
-	// 策略写的是具体区域与账户，环境必须对得上
-	cs.env = Env{Partition: "aws", Region: "us-east-1", Account: "123456789012"}
+	// 使用默认本地环境，AWS 区域与账号无需配置。
 	ctx := devCtx("dev-001", "dev-001")
 
 	cases := []struct {
@@ -591,6 +590,28 @@ func BenchmarkCompile(b *testing.B) {
 	for i := 0; i < b.N; i++ {
 		if _, err := CompileJSON("p", src, env); err != nil {
 			b.Fatal(err)
+		}
+	}
+}
+
+// Region/account localization applies equally to Allow and Deny, while resource
+// paths, action types and explicit-deny precedence remain meaningful.
+func TestAWSNamespaceLocalization(t *testing.T) {
+	allow := mustCompile(t, "allow", `{"Statement":[{"Effect":"Allow","Action":"iot:Publish","Resource":"arn:aws:iot:ap-southeast-1:123456789012:topic/devices/${iot:ClientId}/*"}]}`)
+	deny := mustCompile(t, "deny", `{"Statement":[{"Effect":"Deny","Action":"iot:Publish","Resource":"arn:aws:iot:us-west-2:999999999999:topic/devices/${iot:ClientId}/private"}]}`)
+	sets := []*CompiledSet{allow, deny}
+	for _, tc := range []struct {
+		action   Action
+		resource string
+		want     Decision
+	}{
+		{ActPublish, "devices/dev-1/public", Allow},
+		{ActPublish, "devices/dev-1/private", ExplicitDeny},
+		{ActPublish, "devices/dev-2/public", ImplicitDeny},
+		{ActSubscribe, "devices/dev-1/public", ImplicitDeny},
+	} {
+		if got := Eval(sets, devCtx("dev-1", "dev-1"), Request{tc.action, tc.resource}, nil); got != tc.want {
+			t.Errorf("%v %s = %v, want %v", tc.action, tc.resource, got, tc.want)
 		}
 	}
 }
