@@ -124,6 +124,23 @@ console's "Access control" page. The full procedure is in the **tutorial** insid
 
 </details>
 
+### Using AWS policies with explicit regions and accounts
+
+Policies such as `arn:aws:iot:{region}:{account_id}:client/...`, `topic/...` and
+`topicfilter/...` work without configuring `iot.region` or `iot.account`.
+Private deployments ignore these two ARN fields for **both Allow and Deny**.
+Partition, service, resource type, resource path, policy variables and conditions are still checked.
+For example, `arn:aws:iot:ap-southeast-1:123456789012:client/device-001` matches
+connections from `device-001` with the default configuration.
+
+This deliberately differs from AWS authorization: region and account cannot isolate local
+resources. A Deny for the same path in another region or account still applies, and explicit
+Deny takes precedence. `iot.region` and `iot.account` remain available for ARNs returned by
+local APIs and use defaults when omitted. China-region policies using `aws-cn` still require
+a matching `iot.partition`. SigV4 verification through `aws_api.region` is unchanged.
+
+Format reference: [AWS IoT Core action resources](https://docs.aws.amazon.com/iot/latest/developerguide/iot-action-resources.html).
+
 ## 📐 Architecture
 
 ```mermaid
@@ -174,18 +191,18 @@ path. The derivation is in `docs/prd/02-architecture.md`.
 
 | Domain | Contents |
 | --- | --- |
-| 🔡 **Protocol** | MQTT 3.1.1 and 5.0, full feature set; QoS 0/1/2; retained; will messages (including Will Delay Interval); session expiry; all MQTT 5 properties; shared subscriptions `$share/` |
-| 🔌 **Endpoints** | 8883 mTLS (enabled by default); 443 ALPN `x-amzn-mqtt-ca`; 443 WSS `/mqtt` + SigV4 (the latter two are disabled by default and cannot bind the same address) |
-| 🔐 **Authn / authz** | X.509 client certificates; IoT Policy with all policy variables; SigV4 (control plane `iot`, data plane `iotdata`, WebSocket `iotdevicegateway`) |
-| 🪪 **PKI** | Built-in CA issuance, CSR issuance, registering your own CA, certificate state machine, disconnecting live connections on revocation |
-| 👥 **Platform** | Device Shadow (classic and named, with per-leaf metadata timestamps and 409 version conflicts) |
-| 📇 **Registry** | Thing CRUD; certificate-to-device association; search (disabled by default) |
-| 🤝 **Compatibility surface** | Control-plane and data-plane actions under `/api/aws`; usable by pointing the `aws` CLI and `boto3` at this node |
-| 🛠️ **Admin plane** | `/api/admin/v1`: listing and kicking connections, SSE event stream, policy dry-run, device timeline, shadow read/write, access-key issuance, cluster membership changes |
-| 🖥️ **Console** | Overview, devices, certificates, connections, policies, event stream, shadow, MQTT test client and capture, access control, tutorial; Chinese and English; light and dark themes |
-| 📊 **Observability** | Prometheus `/metrics` (self-implemented text format); OTLP/HTTP JSON tracing (disabled by default); `audit.log`; `events.jsonl` device timeline; device presence events on `$aws/events/presence/{connected\|disconnected}/{clientId}` (AWS-shaped payload, including `disconnectReason`) |
-| 🌐 **Clustering** | Metadata replicated by quorum through dragonboat; cross-node message mesh; cross-node shadow consistency; **persistent sessions and offline queues replicated through session partition groups**; retained messages eventually consistent over the mesh broadcast; admin fan-out; membership changes without restart; cross-node shared subscription groups |
-| 🏗️ **Build** | No CGO; cross-compiles for linux/amd64, linux/arm64, darwin/arm64; the console is embedded in the same binary via `go:embed` |
+| 🔡&nbsp;**Protocol** | MQTT 3.1.1 and 5.0, full feature set; QoS 0/1/2; retained; will messages (including Will Delay Interval); session expiry; all MQTT 5 properties; shared subscriptions `$share/` |
+| 🔌&nbsp;**Endpoints** | 8883 mTLS (enabled by default); 443 ALPN `x-amzn-mqtt-ca`; 443 WSS `/mqtt` + SigV4 (the latter two are disabled by default and cannot bind the same address) |
+| 🔐&nbsp;**Authn&nbsp;&#8288;/&#8288;&nbsp;authz** | X.509 client certificates; IoT Policy with all policy variables; SigV4 (control plane `iot`, data plane `iotdata`, WebSocket `iotdevicegateway`) |
+| 🪪&nbsp;**PKI** | Built-in CA issuance, CSR issuance, registering your own CA, certificate state machine, disconnecting live connections on revocation |
+| 👥&nbsp;**Platform** | Device Shadow (classic and named, with per-leaf metadata timestamps and 409 version conflicts) |
+| 📇&nbsp;**Registry** | Thing CRUD; certificate-to-device association; search (disabled by default) |
+| 🤝&nbsp;**Compatibility&nbsp;surface** | Control-plane and data-plane actions under `/api/aws`; usable by pointing the `aws` CLI and `boto3` at this node |
+| 🛠️&nbsp;**Admin&nbsp;plane** | `/api/admin/v1`: listing and kicking connections, SSE event stream, policy dry-run, device timeline, shadow read/write, access-key issuance, cluster membership changes |
+| 🖥️&nbsp;**Console** | Overview, devices, certificates, connections, policies, event stream, shadow, MQTT test client and capture, access control, tutorial; Chinese and English; light and dark themes |
+| 📊&nbsp;**Observability** | Prometheus `/metrics` (self-implemented text format); OTLP/HTTP JSON tracing (disabled by default); `audit.log`; `events.jsonl` device timeline; device presence events on `$aws/events/presence/{connected\|disconnected}/{clientId}` (AWS-shaped payload, including `disconnectReason`) |
+| 🌐&nbsp;**Clustering** | Metadata replicated by quorum through dragonboat; cross-node message mesh; cross-node shadow consistency; **persistent sessions and offline queues replicated through session partition groups**; retained messages eventually consistent over the mesh broadcast; admin fan-out; membership changes without restart; cross-node shared subscription groups |
+| 🏗️&nbsp;**Build** | No CGO; cross-compiles for linux/amd64, linux/arm64, darwin/arm64; the console is embedded in the same binary via `go:embed` |
 
 <details>
 <summary><b>⚖️ Deliberate differences from AWS</b> — where porting deviations concentrate, listed individually</summary>
@@ -256,119 +273,21 @@ ladder — every rung names its command and raw data on the results page.
 | --- | --- | --- |
 | **One-to-one QoS 0, zero-loss ceiling** | **225,005 msg/s**, p50 1.30 ms, p99 6.84 ms | same node **150,004** (lower bound), p50 0.14 ms, p99 1.30 ms<br>cross-node **130,002** (lower bound), p50 0.80 ms, p99 2.46 ms |
 | **One-to-one QoS 1** (16 in flight, **clean session**) | 100k offered → **99,997 msg/s**, zero loss, p50 0.38 ms, p99 15.68 ms | cross-node, 40k offered → **40,000**, zero loss, p50 0.51 ms |
-| **One-to-one QoS 1, persistent subscriber** (16 in flight) | **2,870 msg/s** (median of ten rungs over two runs; 6k–20k offered all measured the same figure), zero loss, p50 552 ms | same-node **1,206 msg/s** (400 persistent subscribers), zero loss, p50 4.5 s ⁕ |
+| **One-to-one QoS 1, persistent subscriber** (16 in flight) | **2,870 msg/s** (median of ten rungs over two runs; 6k–20k offered all measured the same figure), zero loss, p50 552 ms | same-node **1,206 msg/s** (400 persistent subscribers), zero loss, p50 4.5 s |
 | **Fan-out** (1 → 1000 subscribers × 100 msg/s) | **100,007 msg/s**, p50 1.92 ms, p99 6.84 ms | cross-node **100,000**, p50 2.46 ms, p99 7.18 ms |
 | **Connects, non-persistent session** (concurrency 256) | **24,911 conn/s**, 12,000 held, p50 7.0 ms | **23,185 conn/s**, 6,000 held, p50 10.4 ms |
 | **Connects, persistent session** | same as above (standalone skips consensus) | **10,461 conn/s** (concurrency 2048, 6,000 held, 4 shards), p50 153–159 ms, p99 255–309 ms |
 | **Memory per connection** | **2,315 bytes** (heap growth ÷ connections, at 12,000 held) | — |
 | **Shadow updates** (through the replicated log) | **13,392 updates/s** (concurrency 800), p50 55.8 ms, p99 100.2 ms | **16,652 updates/s** (concurrency 3200, 4 shards), p50 179.9 ms, p99 265.7 ms |
 
-**Five preconditions**: the load generator and the server share one machine; traffic goes
-to the plaintext endpoint (no TLS handshake); authentication is `insecure-none` while
-**authorization is still evaluated per operation**; throughput-related quotas are lifted;
-**every message-plane row uses clean-session subscribers except the one labelled
-"persistent subscriber"**. Drop any one of them and these numbers get read as what a
-default configuration can do.
-
-That last precondition was added on 2026-11-29, and what it changes is not precision but
-scope: a clean-session delivery path performs **zero session-store writes**, while a
-persistent subscriber costs **two** per outbound QoS 1 message (a checkpoint before the
-packet goes out, another after the PUBACK). The two differ by 35x, so **a deployment that
-needs reliable delivery cannot size itself from the clean-session row**.
-
-Reading the table:
-
-- **⁕ Both persistent-subscriber cells are less precise than the rest of the table**:
-  they were not produced in the same run, and the machine was not idle (`loadAvg1m` 5.01
-  and 6.78, against 1.65 for the other rows). What makes the single-node cell trustworthy
-  as an order of magnitude is that ten rungs across two runs land within 4% of each other,
-  and that raising the offered rate 3.3x measured the same figure.
-- **The cluster cell has to be read together with the subscriber count.** It is not a node
-  ceiling but **roughly 3 messages per second per persistent subscriber**: 100 subscribers
-  measured 292 msg/s and 400 measured 1,206 msg/s — 4x the subscribers bought 4.1x the
-  throughput while the per-subscriber rate did not move at all. The reason is that each
-  message costs two **serialised** session-store writes (before the packet goes out, and
-  after the PUBACK), and the delivery path holds the connection's delivery lock across
-  both, so one connection never has more than one write in flight. The segmented
-  attribution, the remaining levers, and the "smaller RTT was tried and did nothing"
-  result are in [the throughput baseline](docs/baseline/throughput.md).
-- **A zero-loss ceiling is measured with a rate ladder** — pressure is raised rung by rung
-  until delivery stops keeping up, so it is a ceiling rather than "whatever we offered".
-  Both cluster figures are **lower bounds**: every higher rung had subscribers
-  disconnected (the broker drops slow subscribers by design when the outbound queue
-  fills), and a rung with errors measures how fast subscribers die, not throughput, so it
-  is not published.
-- **The cluster column is a three-node total**; don't divide it by the single-node column,
-  and don't subtract 150k from 225k to get "the cost of clustering": same-node traffic
-  takes the same path as single-node (replication is not on the message hot path), and it
-  stopped at 150k only because that is as far as this run pushed it. This row is capped by
-  **the machine**, not by the node.
-- **The connect rows are medians of 3 runs**: single-node range 24,013–35,913, cluster
-  non-persistent 21,951–23,202, cluster persistent 10,380–10,619. The first two have a wide
-  run-to-run spread, so a single run is not comparable — this round's single-node median is
-  below the previous round's 33,321 while the two ranges overlap heavily, so it is not a
-  change.
-- **These numbers are extremely sensitive to whether the machine is idle.** With the same
-  code at `loadAvg1m` 4.04, even the 100k base rung lost 9% and connects fell to 22,116/s;
-  this round was measured at 1.65. When two rounds disagree, the first field to check is
-  `loadAvg1m` in `env.json`, not the code.
-- **The two rows that go through consensus need enough concurrency to be measured at all.**
-  Both persistent connects and shadow updates rise with concurrency: persistent connects
-  reach only ~1,156/s at concurrency 256, 1,922 at 512, and above 10,000/s at 2048 — **a
-  figure taken at low concurrency is capped by the load generator, not by the server**. The
-  concurrency used is stated in parentheses for both rows.
-- **The shadow row is higher on three nodes than on one**, so don't read it as "a
-  cluster is always slower". It also needs enough concurrency: a single node tops out
-  at concurrency 800 (at 1600 throughput is flat while p50 doubles), and three nodes
-  with 4 shards top out at concurrency 3200 (6400 is lower). Cluster deployments must
-  enable `shadow_shards` — the compose and k8s manifests under `deploy/cluster` already
-  set 4. Without it, shadow writes go through the single metadata log, whose high point
-  on this machine is 337 updates/s (measured 2026-11-23; that rung was not re-measured
-  this round). Control-plane writes (shadow, thing creation,
-  certificate issuance) go through the replicated log; the device data plane does not.
-
 Every ladder rung, the raw JSONL and the measurement protocol are in
 [`docs/baseline/throughput.md`](docs/baseline/throughput.md).
 
 ## 🚨 Known limitations
 
-> [!WARNING]
-> The following are not planned work, but **existing constraints a deployment faces today**.
-
-**Data and consistency**
-
-- **Persistent sessions now acknowledge only after storage accepts.** Subscriptions
-  are persisted before SUBACK, outbound QoS 1/2 before the packet goes out, and the
-  online-backlog claim is one transaction. **The boundary covers only a connection's
-  own session state**: a subscriber-side failure to deliver (its queue is full, it
-  moved to another node, its storage failed) is not propagated to the publisher —
-  the other subscribers in that fan-out already got the message, so disconnecting
-  the publisher would turn one subscriber's problem into a network-wide reconnect.
-  Cross-node forwarding stays asynchronous and batched per peer. See
-  [MQTT reliability notes](docs/mqtt-reliability.md) for upgrade steps and the
-  boundaries that remain.
-
-- **While a node is down, messages for the offline devices that were last attached to it are no longer queued.** Sessions and offline queues themselves are replicated across nodes (2026-11-20), so a node failure does not lose them; but enqueueing requires the subscription to be in the local routing table, and that only holds on the node the device last attached to. Normal behaviour resumes once that node is back, or once the device reconnects elsewhere (MQTT-128, CLU-111).
-- **Cross-node retained-message sync is eventually consistent.** It goes over the mesh broadcast rather than through consensus (2026-11-19); the window is one broadcast, so a subscriber on node B that subscribes before the broadcast arrives sees the old value or nothing. If a broadcast is lost and the topic is never published again, that node stays short of it (watch the `retained_broadcast_dropped` metric).
-- **Cross-node read-after-write visibility costs one replication round trip.** Followers apply after commit, asynchronously.
-- **Cross-node presence events only reach wildcard subscriptions.** `$aws/events/presence/...` is produced by **the node the device connected to** and forwarded to nodes that announced wildcard interest; an **exact** subscription (`$aws/events/presence/connected/<some-device>`) never enters the interest table and therefore only sees devices on its own node. That is the price of the routing trade-off "devices subscribe only to their own topics, backends use wildcards" (ARCH-017), so backend applications should subscribe to something like `$aws/events/presence/+/+`. The window is one forward, not zero. **No `disconnected` event is emitted when a node shuts down or is killed** (on shutdown the disconnect events are produced after the background consumers have stopped), so an online table cannot be maintained from these two events alone — keep a timeout or heartbeat as well. AWS likewise documents lifecycle events as possibly lost and possibly out of order.
-- **Cross-node exclusivity for one clientId is eventually consistent**, with a window of one mesh round trip rather than zero. A strict zero window would require waiting for consensus on the connection path, and that path may not wait on the network.
-
-**Availability**
-
-- **Revocation propagates within an upper bound of `max_view_staleness`** (30 seconds by default; 0 when standalone), not "immediately". A node that has not caught up past that threshold is fail-closed for **new connections**; established connections are not dropped.
-- **Issuance and revocation are unavailable while quorum is lost.** This is an inherent trade-off of embedded consensus. Device connections, subscriptions and traffic are unaffected until the staleness threshold above is reached.
-- **Quorum is `members/2+1`.** Three nodes tolerate one failure; four nodes also tolerate only one, so growing to an even count does not improve fault tolerance; tolerating two simultaneous failures requires five.
-
-**Implementation behind the baseline**
-
-- **`aws_strict` has no configuration entry point.** The deviations listed under "Deliberate differences from AWS" cannot currently be reverted to AWS behaviour (PRD `CMP-002`, `CMP-003` require this; the implementation has not caught up).
-- **TLS handshake failures produce metrics but no logs.** `openiot_tls_handshakes_total{result=...}` plus `tls_handshake_in_flight` / `tls_handshake_peak` / `tls_handshake_capacity` now distinguish success, resumption, failure and throttling — but the **reason** a handshake failed (certificate not issued by this CA, ALPN mismatch, missing SNI, handshake timeout) is still not logged, so debugging one means watching a counter go up (the remaining half of PRD `OBS-021`). MQTT-level connection and authorization denials **are** logged.
-
-**Scope of verification**
-
-- **Throughput and latency are not a merge gate** (timings vary with the machine). The published baseline is the [Benchmarks](#-benchmarks) section above: one command on one laptop, with the raw data committed. Connects that include the TLS handshake, and six-figure connection density, are measured separately (`docs/baseline/throughput/connect-mtls.jsonl` and `connect-linux-docker.jsonl` — the latter held 200,000 concurrent connections inside a Docker Linux VM); neither is part of the main results table. **Cross-machine runs have still not been measured** — this repository has no multi-machine environment, so any claim about "what N machines can do" is an inference and no number is published for it.
-- **The Kubernetes manifests have only been verified on a single-node cluster** (Docker Desktop, v1.34.1): certificates and Secrets, PVC permissions, each Pod taking its own replication certificate, three-node election, follower write forwarding, failover after a hard kill of the leader, **recovery of any deleted Pod with a restart count of 0**, and **persistent sessions and offline queues across Pods (including deleting the Pod that did the enqueueing first)** all passed; the **cross-failure-domain half remains unverified** — a single-node cluster requires removing the anti-affinity constraint to run at all. See [`deploy/cluster/k8s/README.md`](deploy/cluster/k8s/README.md), which also records the conclusion the previous round got wrong and the two defects it hid.
+- Currently pre-1.0, with no public production deployment references.
+- Some behaviours differ from AWS IoT Core; see [compatibility notes](docs/limitations.en.md#compatibility-and-diagnostics).
+- Cluster failures can limit message delivery. Review [deployment limitations and validation coverage](docs/limitations.en.md) before production deployment.
 
 ## 💻 CLI
 
@@ -418,38 +337,15 @@ linux/amd64 and linux/arm64, running as non-root. Build locally with `make image
 
 ## 🔒 Security
 
-**The default configuration is the secure configuration**: mandatory TLS, mandatory
-authentication, fail-closed for new connections while the view is stale. Insecure options must
-be enabled explicitly, through three **independent** acknowledgement gates rather than one
-combined switch — combining them would let a single acknowledgement take effect on three
-unrelated risks:
+TLS and authentication are enabled by default. Admin APIs use Bearer token authentication.
 
-| Switch | What it acknowledges |
-| --- | --- |
-| `auth.acknowledge_insecure` | Accepting no authentication at all (`auth.mode: insecure-none`). In that mode, binding the MQTT endpoint to a non-loopback address refuses to start |
-| `listeners.admin.acknowledge_public_exposure` | Accepting exposure of the admin plane to the network, even with a token configured |
-| `listeners.admin.acknowledge_plaintext_key_export` | Accepting that the issuance API returns device private keys over plaintext HTTP |
+The data directory contains CA private keys and access credentials, without application-level
+encryption. Restrict access to the directory and its backups, and configure disk or storage-volume
+encryption as appropriate for your deployment.
 
-The admin plane always requires a Bearer token; there is no "no authentication" option. With no
-token configured, `/api/admin/v1` and `/metrics` are **not mounted** at all — requests return
-404 rather than a variant answering 401, since the latter would confirm to an attacker that an
-admin plane exists here. `/healthz` and `/readyz` are always available and need no token.
-
-**The data directory has no application-level encryption**: the issuing CA private key and the
-compatibility-surface access key secrets are both stored in the clear, protected only by `0700` on
-the directory and `0600` on the files (`AUTH-092` — the CA passphrase was deliberately removed to
-simplify deployment). Leaking the data directory, or any backup of it, is therefore equivalent to
-leaking the signing capability of the entire trust chain plus every access key. If you need
-encryption at rest, do it **at the volume layer** (dm-crypt, cloud disk encryption, etcd encryption
-at rest on k8s).
-
-**One known asymmetry**: `require_sni` defaults to `false`, whereas the PRD (`NET-013`,
-`NFR-040`) requires rejecting connections without SNI by default. Self-hosted environments
-often have no SNI, but the default and the permissive switch are currently the same value —
-this is a deviation between implementation and baseline, not a deliberate trade-off.
-
-🔏 The vulnerability reporting process and response times are in [SECURITY.md](SECURITY.md).
-**Please do not describe vulnerability details in a public issue.**
+See the [deployment guide](deploy/README.md#安全配置) for security configuration and
+[SECURITY.md](SECURITY.md) for vulnerability reporting. Please do not disclose vulnerability
+details in public issues.
 
 ## 📚 Documentation
 
