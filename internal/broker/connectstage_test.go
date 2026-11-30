@@ -187,6 +187,14 @@ func TestCleanSessionReplacingStoredRecordDeletesIt(t *testing.T) {
 	if n := r.sess.Len(); n != 0 {
 		t.Fatalf("清洁会话顶掉旧记录后应为 0 条，当前 %d 条", n)
 	}
+	// 读计数之前先等第二条连接的结果事件落账：分段埋点随 ConnAccepted
+	// 事件一起发出，而那一步在 CONNACK 之后（CONNACK 必须是服务端的第一个
+	// 报文，MQTT-3.2.0-1），所以 connect() 返回时它还可能没发生。等的是
+	// 事件条数而不是写入次数本身——后者会把"多写了一次"一起等成绿色。
+	waitFor(t, time.Second, func() bool {
+		return r.bus.ConnCount(events.ConnAccepted, events.AuthNone, 5) == 2
+	})
+
 	// 两次写入：第一次 CONNECT 的持久会话 Save，加这一次删除。
 	//
 	// 断开时 persist 里那次 Save 不在这个计数里——这个计数器的分母是
