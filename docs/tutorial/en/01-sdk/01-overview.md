@@ -18,7 +18,15 @@ A missing prefix produces a symptom that does not point at the cause: the reques
 
 ## Issuing an access key
 
-Access keys are not held in a configuration file; the node issues them, and they are stored in replicated metadata, so every node in a cluster honours them. There are two routes:
+Access keys are not held in a configuration file; the node issues them, and they are stored in replicated metadata, so every node in a cluster honours them. There are three routes:
+
+- The command line, run on the node's host:
+
+```bash
+openiotd awskey create --data-dir ./data --role operator --note ci --validity 720h
+```
+
+  The output names `AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY` directly. The command requires a running node: the sole authority for access keys is the replicated control plane, and there is no "write a file, import it on the next start" path (the `--offline` flag that certificates have does not apply here).
 
 - The lower card on the console's Access page, visible to `admin` only. The secret is displayed exactly once, in the dialog that confirms creation.
 - The admin API, called with the bootstrap token:
@@ -27,10 +35,12 @@ Access keys are not held in a configuration file; the node issues them, and they
 curl -s -X POST http://127.0.0.1:9090/api/admin/v1/awskeys \
   -H "Authorization: Bearer $(cat data/admin-token)" \
   -H 'Content-Type: application/json' \
-  -d '{"role":"operator","note":"ci","expires":"2027-01-01T00:00:00Z"}'
+  -d '{"role":"operator","note":"ci","expires":1798761600000}'
 ```
 
-The `id` and `secret` in the response correspond to `AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY`. The secret cannot be retrieved a second time: it is stored encrypted and is decrypted only to verify a signature.
+  `expires` is Unix milliseconds; omit it or pass zero for a key that never expires. An RFC3339 string is not accepted: the field is an integer, and a string yields 400 with `cannot unmarshal string` in the message.
+
+The `id` and `secret` in the response correspond to `AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY`. The secret cannot be retrieved a second time: no endpoint returns it again, so a lost secret means deleting the key and issuing a new one. It is, however, stored **in clear text and replicated along with the log** (SigV4 is an HMAC, so verification needs the original), which means one leaked backup or snapshot leaks every access key; encrypt at the volume layer if encryption at rest is required.
 
 > Console users and access keys are two distinct classes of principal with no overlap. A console user holds an admin token, scoped to the console and `/api/admin/v1`; an access key is used by SDK clients and scoped to the set of actions callable on `/api/aws`. The role names are identical in meaning on both sides, but the credentials are not interchangeable: an admin token presented to `/api/aws` yields 401, and an access key presented to the admin API yields 401 as well.
 

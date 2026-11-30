@@ -3649,3 +3649,37 @@ TST-248）。三条的归属要分清，因为它改变了该怎么防下一次�
 - [x] 本机 `-race -count=260`（含 `-cpu=2`）复现不出来——又一次「本机全绿不构成
       没有这类缺陷」（§6.24）。所以**这一类只能靠在报错处等它收敛**，不能靠在本机
       多跑几次确认。
+
+### access key 的命令行发放（API-131、API-132，2026-11-30）
+
+记法按本文「状态约定」：`[x]` 要求已实现、有测试覆盖、`make gate` 通过三者同时成立。
+
+- [x] **`openiotd awskey create --role <reader|operator|admin>`**（另有 `--note`、
+      `--validity`、`--data-dir`、`--config`），输出直接给出 `AWS_ACCESS_KEY_ID`
+      与 `AWS_SECRET_ACCESS_KEY`。此前只有控制台与手写 curl 两条路。
+- [x] **没有离线路径**：access key 只在复制的控制面里（AUTH-086），节点没起时报错
+      并指出 `openiotd serve`，不回落到任何本地文件——回落就是第二个真相
+      （PKI-114 的同一条教训）。HTTP 层失败（401/403）一律报错，不进回落分支。
+- [x] `--role` 必填、无默认值，校验走服务端同一个 `awsapi.ValidRole`；审计只由服务端
+      记（实跑确认 `CreateAWSKey` 两把钥匙两行，CLI 没有重复追加）。
+- [x] 判据：`cmd/openiotd/awskey_test.go` 四条走假管理面（端点、请求体形状、拨不通
+      与 401 两条分支、角色校验发生在请求之前），**外加真节点实跑**：用它发的
+      operator 钥匙以真实 SigV4 `POST /api/aws/things/x` 得 200、`GET /things`
+      列得出来、reader 的同一请求得 403、改错 secret 得 401。假管理面证明不了
+      「请求体是真服务端收的那个形状」（§6.13 的同一条）。
+- [x] **顺带修掉教程里一条从来没跑通过的 curl**（API-132）：`expires` 写成
+      RFC3339 字符串，而那个字段是 int64——照教程原文执行返回 400
+      （`cannot unmarshal string ... of type int64`）。也就是说文档给的两条路里，
+      唯一不要浏览器的那条自写下起就是坏的，而 SDK 那一章的代码块有锚点注入
+      （UI-080）、手写的 shell 片段没有任何机械判据。
+- [x] 同一段里还有一处与 AUTH-092 相反的说法：secret「以加密形式保存，仅在验签时
+      解密」。静态加密整条退场之后它是**明文**随复制日志存放
+      （`TestAWSKeySecretIsOnDiskInClear` 正面断言它在磁盘上找得到）。这一处比坏掉的
+      curl 更要紧——读者据它判断备份的敏感级别。中英两份均已改正，并把命令行那条
+      列为第一选择；`make console` 已重建产物（§6.1）。
+- [ ] 教程里手写的 shell 片段仍无机械判据。要补就得在验收里真的执行它们
+      （tests/aws-sdk 那条已经在跑真 boto3，但它不读教程），这一轮只把当前三处写对。
+- [ ] `awskey` 只有 `create`。停用、删除与列表仍在控制台与管理面
+      （`PATCH`/`DELETE`/`GET /awskeys`）；要不要给 CLI 补齐这三条没有定论——
+      发放是预置动作（常在没有浏览器的机器上做），而停用与删除通常是应急动作，
+      那时运维手里一般有控制台。

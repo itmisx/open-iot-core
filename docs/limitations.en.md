@@ -19,7 +19,7 @@ The project is currently pre-1.0, with no public production deployment reference
 
 ## Compatibility and diagnostics
 
-- See the README [capability matrix](../README.en.md#-capability-matrix), including deliberate differences from AWS and capabilities explicitly out of scope.
+- See [capabilities and compatibility](capabilities.en.md), including deliberate differences from AWS and capabilities explicitly out of scope.
 - **Strict compatibility mode**: `aws_strict` has no configuration entry yet, so it cannot be used to switch to AWS behaviour (CMP-002, CMP-003).
 - **TLS diagnostics**: handshake metrics are available through `openiot_tls_handshakes_total{result=...}`, `tls_handshake_in_flight`, `tls_handshake_peak` and `tls_handshake_capacity`. Detailed handshake failure causes are not yet logged. MQTT connection and authorization rejections are logged.
 

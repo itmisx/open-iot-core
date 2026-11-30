@@ -18,7 +18,15 @@
 
 ## 签发访问凭据
 
-访问凭据不来自配置文件，而由节点签发（保存在复制的元数据中，集群内各节点均予承认）。两种签发途径：
+访问凭据不来自配置文件，而由节点签发（保存在复制的元数据中，集群内各节点均予承认）。三种签发途径：
+
+- 命令行，在节点所在主机上执行：
+
+```bash
+openiotd awskey create --data-dir ./data --role operator --note ci --validity 720h
+```
+
+  输出中直接给出 `AWS_ACCESS_KEY_ID` 与 `AWS_SECRET_ACCESS_KEY` 两项。该命令要求节点正在运行：access key 的唯一权威是复制的控制面，没有「写入文件、下次启动导入」的路径（证书的 `--offline` 在此不适用）。
 
 - 控制台「访问控制」页下方的卡片，仅 `admin` 可见。secret 仅在创建成功的对话框中显示一次。
 - 管理面接口，以引导令牌调用：
@@ -27,10 +35,12 @@
 curl -s -X POST http://127.0.0.1:9090/api/admin/v1/awskeys \
   -H "Authorization: Bearer $(cat data/admin-token)" \
   -H 'Content-Type: application/json' \
-  -d '{"role":"operator","note":"ci","expires":"2027-01-01T00:00:00Z"}'
+  -d '{"role":"operator","note":"ci","expires":1798761600000}'
 ```
 
-响应中的 `id` 与 `secret` 分别对应 `AWS_ACCESS_KEY_ID` 与 `AWS_SECRET_ACCESS_KEY`。secret 无法二次获取：它在服务端以加密形式保存，仅在验签时解密。
+  `expires` 为 Unix 毫秒，省略或置零表示永不过期。此处不接受 RFC3339 字符串：该字段类型为整数，传入字符串返回 400，响应中的 message 指明 `cannot unmarshal string`。
+
+响应中的 `id` 与 `secret` 分别对应 `AWS_ACCESS_KEY_ID` 与 `AWS_SECRET_ACCESS_KEY`。secret 无法二次获取：任何接口都不会再返回它，遗失后只能删除重发。但它在服务端**以明文随复制日志存放**（SigV4 为 HMAC，验签须取得原文），因此一份备份或快照泄露等同于全部 access key 泄露；需要静态加密时在存储卷一层处理。
 
 > 控制台用户与 access key 是两类互不相通的主体。控制台用户持管理面令牌，作用域为控制台与 `/api/admin/v1`；access key 供 SDK 使用，作用域为 `/api/aws` 可调用的 action 集合。两侧的角色同名同义，但凭据不可互换：以管理面令牌调用 `/api/aws` 返回 401，以 access key 调用管理面同样返回 401。
 

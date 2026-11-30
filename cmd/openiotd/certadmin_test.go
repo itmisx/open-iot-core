@@ -28,6 +28,10 @@ type fakeAdmin struct {
 	bodies []string
 	status int // 非 0 时一律用它作为响应码
 	issue  func() any
+	// awskey 为非 nil 时，POST /awskeys 回它的返回值。假服务端默认回 204
+	// 无体，而那会让 CLI 以「管理面没有返回 secret」失败——那条分支也要测，
+	// 所以这里按钩子区分，不给默认响应。
+	awskey func() any
 	// thingMissing 为真时 GET /things/{name} 回 404，用来覆盖「设备不存在就
 	// 补一条」那一步（它要与离线路径对齐，见 PKI-114）。
 	thingMissing bool
@@ -53,6 +57,12 @@ func newFakeAdmin(t *testing.T, token string) *fakeAdmin {
 		if r.Method == http.MethodGet && strings.Contains(r.URL.Path, "/things/") &&
 			f.thingMissing {
 			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		if strings.HasSuffix(r.URL.Path, "/awskeys") && f.awskey != nil {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusOK)
+			_ = json.NewEncoder(w).Encode(f.awskey())
 			return
 		}
 		if strings.HasSuffix(r.URL.Path, "/certificates/issue") && f.issue != nil {

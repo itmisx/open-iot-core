@@ -19,7 +19,7 @@
 
 ## 兼容性与诊断
 
-- AWS 兼容范围及行为差异见 README 的[能力矩阵](../README.md#-能力矩阵)，包括“与 AWS 刻意不同之处”和“明确不提供的能力”。
+- AWS 兼容范围及行为差异见[能力与兼容性](capabilities.md)，包括“与 AWS 刻意不同之处”和“明确不提供的能力”。
 - **严格兼容模式**：`aws_strict` 尚无配置入口，无法通过该开关切换为 AWS 行为（CMP-002、CMP-003）。
 - **TLS 诊断**：`openiot_tls_handshakes_total{result=...}` 及 `tls_handshake_in_flight`、`tls_handshake_peak`、`tls_handshake_capacity` 提供握手指标。握手失败的具体原因尚未写入日志；MQTT 层的连接拒绝和授权拒绝已有日志。
 

@@ -27,6 +27,7 @@ broker，内置设备注册表、证书 PKI、IoT Policy 授权、Device Shadow 
 | `docs/TODO.md` | **对账表**，记录实现进度，每项指回需求 ID | 只反映已验证的事实，不构成基线 |
 | `docs/blueprint.html` | 架构推导与竞品分析的原始稿 | 与 `docs/prd/` 冲突时以后者为准 |
 | `docs/tutorial/{zh,en}/` | **控制台内使用教程**的正文（UI-076 至 UI-082），改动后须执行 `make console` | 面向使用者，不构成基线 |
+| `README.md` / `README.en.md` 与 `docs/{capabilities,troubleshooting,development,limitations}{,.en}.md` | **面向使用者的文档**。README 只留定位、上手、索引；兼容性矩阵与差异在 `capabilities`，排错在 `troubleshooting`，架构概览与门禁在 `development`。两种语言的结构必须一致 | 面向使用者，不构成基线 |
 
 ### 2.1 需求 ID 规则
 
@@ -48,8 +49,9 @@ ID 的域前缀对应需求文档编号：`ARCH`→02、`CLU`→03、`MQTT`→05
 ## 3. 代码布局
 
 ```
-cmd/openiotd/        CLI：init / serve / cert issue|revoke / config / admin token
-                     （证书两条命令在节点运行时经管理面生效，见第 6 节第 26 条）
+cmd/openiotd/        CLI：init / serve / cert issue|revoke / awskey create / config /
+                     admin token（运行期的写操作都经管理面生效，见第 6 节第 26 条；
+                     awskey 连离线路径都没有，access key 只在复制的控制面里）
 internal/mqtt/       协议编解码、主题匹配（严格档，覆盖率门槛 95%）
 internal/authz/      IoT Policy 求值与策略变量（严格档）
 internal/shadow/     Device Shadow 语义（严格档）
@@ -365,7 +367,7 @@ GET 的发凭证操作）；权限不足是 403，验签失败是 401。控制�
 
 **基线**：内存基线在 `docs/baseline/memory.json`（实测高于记录值 10% 即失败）；
 吞吐与延迟不作为门禁，由 `make bench-e2e` 产出到 `docs/baseline/throughput.md`，
-性能相关改动之后重跑它与两份 README 的「基准测试」一节。**数字只记在那里。**
+性能相关改动之后重跑它，并更新两份 README 的「性能」一节里那两个头条数字。**其余数字只记在那里。**
 读与登记那组数的六条：结果页要写出三个前提（明文端点、授权仍逐条求值、相关配额
 已解除）；登的必须是阶梯量出的**零丢弃上限**，而上限只能在 `errors=0` 的级里取
 （队列满时 broker 按设计断开慢订阅者，所以错误非零那级量到的是断开速度），丢弃与

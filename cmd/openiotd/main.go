@@ -26,6 +26,7 @@ const usage = `openiotd —— open-iot-core 节点
   serve         启动节点
   cert issue    签发设备证书并登记
   cert revoke   吊销设备证书
+  awskey create 发放兼容面 access key（需节点在运行）
   config print  打印生效配置
   config env    列出可用的环境变量
   admin token   重新生成管理面令牌
@@ -67,6 +68,8 @@ func run(args []string, stdout, stderr io.Writer) int {
 		err = runServe(rest)
 	case "cert":
 		err = runCert(rest, stdout)
+	case "awskey":
+		err = runAWSKey(rest, stdout, stderr)
 	case "config":
 		err = runConfig(rest, stdout, stderr)
 	case "admin":
