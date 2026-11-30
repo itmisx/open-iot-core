@@ -270,6 +270,16 @@ func TestCloseDisconnectsAll(t *testing.T) {
 }
 
 // TestStats 验证运行指标。
+//
+// 刷写计数是收敛判据，不能在收到 SUBACK 的那一瞬断言：`p.flushed.Add(1)` 紧跟在
+// `c.nc.Write` **之后**，而客户端读到字节的那一刻，那条写出池协程可能还没执行到
+// 加一这一步。CONNACK 走直写、不计数（`conn.writeDirect`），所以这一栏现在唯一的
+// 来源就是刚才那次 SUBACK 的刷写——零余量。此前 CONNACK 也走池，连接那一步就把
+// 计数加上了，中间还隔着一整个 SUBSCRIBE 往返，于是这个窗口一直看不见。
+//
+// 2026-11-30 它在 CI（4 核、`-race`）上红了一次，而本机 260 次全绿（§6.24 那条
+// 「本机全绿不构成没有这类缺陷」的又一例）。在 `flushed.Add(1)` 前面插 20ms 可以
+// 稳定复现，改完也用它反向验证过。
 func TestStats(t *testing.T) {
 	r := newPolicyRig(t, policyFull, nil)
 	c := r.dial(ConnInfo{})
@@ -283,7 +293,8 @@ func TestStats(t *testing.T) {
 	if st.Router.Subscriptions != 1 {
 		t.Errorf("订阅数 = %d，期望 1", st.Router.Subscriptions)
 	}
-	if st.Writer.Flushed == 0 {
+	waitFor(t, testPatience, func() bool { return r.b.Stats().Writer.Flushed > 0 })
+	if n := r.b.Stats().Writer.Flushed; n == 0 {
 		t.Error("写出池应有刷写计数")
 	}
 }
