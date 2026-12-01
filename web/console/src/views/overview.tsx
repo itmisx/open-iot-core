@@ -1,5 +1,5 @@
 /* 运行概览（PRD UI-020）。 */
-import { Fragment } from 'react'
+import { Fragment, useEffect } from 'react'
 import { api, type Overview, type QuotaStat } from '../api'
 import type { T } from '../i18n'
 import {
@@ -12,6 +12,10 @@ export function OverviewView(props: { token: string; t: T; onUnauthorized: () =>
   // 轮询 5 秒。实时指标曲线应走 SSE（UI-003），而这些是累计计数，
   // 轮询对它们足够且更省事。
   const state = useAsync((signal) => api.overview(token, signal), [token])
+  useEffect(() => {
+    const id = window.setInterval(state.reload, 5000)
+    return () => window.clearInterval(id)
+  }, [state.reload])
 
   return (
     <>

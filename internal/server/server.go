@@ -745,6 +745,11 @@ func (s *Server) Run(ctx context.Context) error {
 		defer s.wg.Done()
 		s.runQuotaSweep(s.bgCtx)
 	}()
+	s.wg.Add(1)
+	go func() {
+		defer s.wg.Done()
+		s.runSessionSweep(s.bgCtx)
+	}()
 	if s.tracer.Enabled() {
 		s.wg.Add(1)
 		go func() {
@@ -767,6 +772,25 @@ func (s *Server) Run(ctx context.Context) error {
 }
 
 const quotaSweepInterval = 100 * time.Millisecond
+
+// Session expiry is persisted state, so it needs a periodic sweep after startup
+// as well. Otherwise the overview keeps counting expired records until restart.
+const sessionSweepInterval = time.Minute
+
+func (s *Server) runSessionSweep(ctx context.Context) {
+	t := time.NewTicker(sessionSweepInterval)
+	defer t.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-t.C:
+			if _, err := s.sessions.Expire(ctx, s.now()); err != nil {
+				s.log.Warn("周期会话过期清理失败", "错误", err)
+			}
+		}
+	}
+}
 
 const quotaMemberRefreshTicks = 10
 
