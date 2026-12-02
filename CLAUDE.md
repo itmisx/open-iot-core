@@ -296,6 +296,17 @@ k8s 起不来；只有 SAN 与拨号名字不一致时，验的才真是「按 C
     `events_dropped_total`。另两条：**节点关闭时不补发 `disconnected`**，所以「谁
     在线」不能只靠两条事件配对；**对齐外部契约时判据是对方的文档，不是记忆**——
     按记忆写的 `versionNumber` 就错了（AWS 的语义是同一次连接上下线同号）。
+    第五条：**`$aws/events` 下的主题只许平台发，来源约束优先于策略**，`iot:*`/
+    `Resource:*` 也不放行（`platformTopic`，五条入口：PUBLISH、遗嘱、QoS 2 重发、
+    `PublishData`、`PublishConsole`；刻意不拦 `PublishInternal`、`DeliverRemote`
+    与订阅/接收）。收口到整个命名空间而不是 `presence` 前缀：那两族还没实现的事件
+    （`subscriptions`、`connect_failed`）落地时只加消费者就会可伪造，**而现有用例
+    照样全绿**。另三条：拒绝不出自策略，所以 `StatementIndex` 为 -1，日志与控制台
+    都按它跳过语句号（照样打 `-1` 等于让运维去策略里找一个不存在的东西，而策略
+    调试器对同一个请求会答 Allow）；计数在 broker 的单一出口按入口分栏
+    （`platform_topic_denied_total{via=...}`），逐次留痕在 `internal/server`——broker
+    没有 logger，而「谁在试」只有宿主那层知道；**都不走审计**，审计里的动作应当是
+    已经生效的。
 
 33. **签发 CA 是一张自签证书、始终加载，「半套 PKI」一律报错。** 自带 CA 的输入
     **只读**，输出另走一套路径（共用会在第一次 init 就覆盖掉运维交进来的 CA，

@@ -270,6 +270,9 @@ type Broker struct {
 	outboundInflightQueued atomic.Uint64
 	outboundInflightFailed atomic.Uint64
 	outboundEnqueueFailed  atomic.Uint64
+	// platformDenied 按入口累计被拦下的平台保留主题发布尝试（OBS-176）。
+	// 下标是 platformVia；取不到入口的计数就答不了「哪条路在被试」。
+	platformDenied [numPlatformVia]atomic.Uint64
 	// assigned 为空 clientId 的 MQTT 5 连接分配标识。
 	assigned atomic.Uint64
 
@@ -1046,6 +1049,15 @@ type Stats struct {
 	OutboundInflightQueued uint64
 	OutboundInflightFailed uint64
 	OutboundEnqueueFailed  uint64
+	// PlatformDenied 是被拦下的平台保留主题发布尝试，按入口一条。
+	// 顺序固定（mqtt、data、console），指标行的顺序不随运行变化。
+	PlatformDenied []PlatformDeny
+}
+
+// PlatformDeny 是一条入口上被拦下的平台保留主题发布尝试数。
+type PlatformDeny struct {
+	Via   string
+	Count uint64
 }
 
 // Stats 返回运行指标。
@@ -1062,6 +1074,7 @@ func (b *Broker) Stats() Stats {
 		OutboundInflightQueued: b.outboundInflightQueued.Load(),
 		OutboundInflightFailed: b.outboundInflightFailed.Load(),
 		OutboundEnqueueFailed:  b.outboundEnqueueFailed.Load(),
+		PlatformDenied:         b.platformDenies(),
 	}
 }
 
@@ -1317,6 +1330,9 @@ var ErrRateLimited = errors.New("broker: 请求过多")
 // retain 为真时先写入保留表再投递，与设备自己发布的顺序一致：
 // 新订阅者应看到这次发布，而不是上一条。空负载加 retain 会清掉该主题。
 func (b *Broker) PublishData(ctx context.Context, topicName string, payload []byte, qos uint8, retain bool) error {
+	if platformTopic(topicName) {
+		return b.denyPlatform(viaData)
+	}
 	if qos > 1 {
 		return errors.New("broker: qos 只接受 0 或 1")
 	}

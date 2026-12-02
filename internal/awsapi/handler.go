@@ -187,6 +187,12 @@ func withAccessKey(ctx context.Context, id string) context.Context {
 	return context.WithValue(ctx, accessKeyCtx{}, id)
 }
 
+// Actor 给宿主侧取出这次请求的主体。
+//
+// 宿主要记「谁在试」而只有宿主有 logger（本包与 broker 都没有），而主体只在
+// 这个 ctx 里——SigV4 验签之后由 withAccessKey 放进去的。
+func Actor(ctx context.Context) string { return accessKeyActor(ctx) }
+
 func accessKeyActor(ctx context.Context) string {
 	id, _ := ctx.Value(accessKeyCtx{}).(string)
 	if id == "" {

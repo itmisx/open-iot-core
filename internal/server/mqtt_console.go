@@ -292,6 +292,20 @@ func (a *adminServer) consolePublish(r *http.Request, cmd consoleCmd) error {
 		Props: props, ExpiryS: cmd.MessageExpiry,
 	})
 	if err != nil {
+		if errors.Is(err, broker.ErrPlatformTopic) {
+			// 理由同 aws_data.go 那一处（OBS-176）：留痕只能在这一层，
+			// 而操作者的名字也只有这一层有。
+			actor := "admin"
+			if p, ok := principalFrom(r.Context()); ok && p.Name != "" {
+				actor = p.Name
+			}
+			a.s.log.Warn("伪造平台通知被拒",
+				"主体", actor,
+				"主题", cmd.Topic,
+				"入口", "控制台",
+				"如何排查", "$aws/events 下的主题只由平台产出；"+
+					"计数见 platform_topic_denied_total{via=\"console\"}")
+		}
 		return err
 	}
 	// 审计只记主题。负载可能是设备数据，甚至是操作者贴进来的私钥。

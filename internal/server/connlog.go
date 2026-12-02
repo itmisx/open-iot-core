@@ -150,9 +150,13 @@ func (s *Server) logRejection(ev *events.Event) {
 			"判定", ev.Authz.Decision.String(),
 		}
 		if ev.Authz.Decision == events.ExplicitDeny {
-			args = append(args,
-				"命中策略", ev.Authz.PolicyName,
-				"命中语句", ev.Authz.StatementIndex)
+			args = append(args, "命中策略", ev.Authz.PolicyName)
+			// StatementIndex < 0 表示这次拒绝不出自策略语句（来源约束一类，
+			// 见 broker 的 denyPolicyMarker）。照样打 `命中语句=-1` 等于断言
+			// 有一条语句拦了它，于是运维去策略里找一个不存在的东西。
+			if ev.Authz.StatementIndex >= 0 {
+				args = append(args, "命中语句", ev.Authz.StatementIndex)
+			}
 		}
 		if vars := ev.Authz.VarList(); len(vars) > 0 {
 			kv := make(map[string]string, len(vars))
@@ -161,8 +165,13 @@ func (s *Server) logRejection(ev *events.Event) {
 			}
 			args = append(args, "策略变量", kv)
 		}
-		args = append(args, "如何排查",
-			"控制台的策略调试器，或 POST /api/admin/v1/authz/simulate")
+		// 调试器只跑策略求值，所以它只对「策略判出来的」那些拒绝有用。
+		// 来源约束这一类指过去是误导：同一个请求它会答 Allow。
+		hint := "控制台的策略调试器，或 POST /api/admin/v1/authz/simulate"
+		if ev.Authz.Decision == events.ExplicitDeny && ev.Authz.StatementIndex < 0 {
+			hint = "这一条不出自策略，策略调试器会答 Allow；原因见「命中策略」那一栏"
+		}
+		args = append(args, "如何排查", hint)
 		s.log.Warn("授权被拒", args...)
 		return
 	}

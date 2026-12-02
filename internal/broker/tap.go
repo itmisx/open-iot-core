@@ -226,6 +226,9 @@ func (b *Broker) deliverTap(ref router.SubRef, msg *router.Message) bool {
 // 与数据面 Publish 的差别：这里接受 QoS 2，并带上 MQTT 5 里随消息走的属性。
 // 不查 IoT 策略。操作者是已经过管理面令牌的人，不是一台设备。
 func (b *Broker) PublishConsole(ctx context.Context, in ConsolePublish) error {
+	if platformTopic(in.Topic) {
+		return b.denyPlatform(viaConsole)
+	}
 	if b.closed.Load() {
 		return ErrClosed
 	}

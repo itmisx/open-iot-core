@@ -235,10 +235,14 @@ function describe(ev: StreamEvent, t: T): [Tone, string, React.ReactNode] {
       <>
         {who} <span className="mono">{ev.authz.resource}</span>
         <span className="faint"> · {ev.authz.decision}</span>
+        {/* statementIndex < 0 表示这次拒绝不出自策略语句（来源约束一类），
+            此时打出 [-1] 等于断言有一条语句拦了它。与策略调试器
+            （debugger.tsx 同一处判断）和服务端的被拒日志保持一致。 */}
         {ev.authz.policyName ? (
           <span className="faint">
             {' '}
-            · {ev.authz.policyName}[{ev.authz.statementIndex}]
+            · {ev.authz.policyName}
+            {ev.authz.statementIndex >= 0 ? `[${ev.authz.statementIndex}]` : null}
           </span>
         ) : null}
         {denied && ev.authz.variables && ev.authz.variables.length > 0 ? (

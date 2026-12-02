@@ -246,6 +246,18 @@ func (a *adminServer) collectMessages(e *metrics.Encoder, node metrics.Label) {
 		e.Help(metricPrefix+m.name, m.help, metrics.TypeCounter)
 		e.CounterUint(metricPrefix+m.name, m.v, node)
 	}
+	// 伪造平台通知的尝试按入口分开（OBS-176）。非零意味着有人（设备、
+	// access key 或控制台操作者）在往 $aws/events 上发东西：被拦下了，但
+	// 该去查那条路上的凭据。via="mqtt" 那一栏同时还会出现在
+	// authz_decisions_total{decision="ExplicitDeny"} 里，而那个指标分不出
+	// 「策略拒的」与「来源约束拒的」，所以两个都要有。
+	e.Help(metricPrefix+"platform_topic_denied_total",
+		"被拦下的平台保留主题（$aws/events）发布尝试数，按入口", metrics.TypeCounter)
+	for _, d := range st.PlatformDenied {
+		e.CounterUint(metricPrefix+"platform_topic_denied_total", d.Count, node,
+			metrics.Label{Name: "via", Value: d.Via})
+	}
+
 	e.Help(metricPrefix+"reserved_service_max_ms", "进程启动以来平台保留主题服务最大处理耗时", metrics.TypeGauge)
 	e.Gauge(metricPrefix+"reserved_service_max_ms", float64(st.ReservedServiceMaxNs)/float64(time.Millisecond), node)
 

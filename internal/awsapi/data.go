@@ -275,6 +275,7 @@ func limitMax(q url.Values, key string, max int) (int, string) {
 }
 
 var dataStatus = map[string]int{
+	"AccessDeniedException":                http.StatusForbidden,
 	"ResourceNotFoundException":            http.StatusNotFound,
 	"InvalidRequestException":              http.StatusBadRequest,
 	"ThrottlingException":                  http.StatusTooManyRequests,

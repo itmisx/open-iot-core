@@ -264,6 +264,10 @@ func (c *conn) handlePublish(pp *packet.Publish) error {
 		return c.rejectPublish(pp, reason.QuotaExceeded)
 	}
 
+	if !c.allowClientTopic(string(pp.Topic), pp.Retain) {
+		return c.rejectPublish(pp, reason.NotAuthorized)
+	}
+
 	// 已接收的 QoS 2 PUBLISH 只重发 PUBREC；不能重复路由或执行平台请求。
 	//
 	// 这一判定排在上面三道限速**之后**。排在之前的话，客户端只要反复
@@ -371,6 +375,17 @@ func (c *conn) handlePublish(pp *packet.Publish) error {
 func (c *conn) finishPublish(ctx context.Context, pp *packet.Publish,
 	msg *router.Message, replay bool,
 ) error {
+	// 来源约束的纵深防御，不是升级路径的那道保护。
+	//
+	// 入口那道判定（handlePublish 里）查的是 pp.Topic，而且排在
+	// PendingInbound 分支**之前**，所以升级前已持久化的那条 presence 待处理
+	// 发布在客户端重发时就被拦下了——合规的重发带的是同一个主题。真能走到
+	// 这里的只有「复用报文标识却换了主题」的客户端：它的 pp.Topic 合法，而
+	// 续上的 pending.Topic 是 presence。留着是因为代价为零而漏判的代价是
+	// 一条伪造通知；判据见 TestPresenceRejectsQoS2Replay。
+	if replay && !c.allowClientTopic(msg.Topic, msg.Retain) {
+		return c.rejectPublish(pp, reason.NotAuthorized)
+	}
 	// **重放不碰 retained。**
 	//
 	// Retained().Set 的覆盖判据是「版本更大才覆盖」（MQTT-123 的 Lamport

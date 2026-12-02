@@ -3539,6 +3539,40 @@ TST-248）。三条的归属要分清，因为它改变了该怎么防下一次�
       presence 同形的那个消费者。这一条单独记，是因为 OBS-010 落地之后最容易
       发生的误读就是「保留主题事件都有了」。
 
+### presence 的来源约束（OBS-173 至 OBS-176，2026-12-02）
+
+- [x] **`$aws/events` 下的主题只许平台发，策略放行与否不参与判定**（OBS-173，覆盖面见 OBS-175）。没有这一条，
+      任何一个拿到 `iot:Publish` 的设备都能伪造「某设备下线了」，而 OBS-167 刻意
+      把负载做成与 AWS 逐字段一致，正好让伪造那条也能被照 AWS 样例写的解析代码
+      吃下去；retain 为真时它还会留在主题上等着后来的订阅者。五条入口都拦：
+      PUBLISH（排在三道限速之后、QoS 2 去重分支之前）、遗嘱、QoS 2 重发续上
+      `pending.Topic` 那一支、`PublishData`（403 `AccessDeniedException`）、
+      `PublishConsole`。刻意不拦 `PublishInternal`、`DeliverRemote`（拦了等于关掉
+      OBS-166 的跨节点）与订阅/接收。判据：`internal/broker/platform_topic_test.go`
+      与 `internal/server/presence_publish_test.go`。
+- [x] **拒绝事件不装成命中了策略语句**（OBS-174）。`StatementIndex` 只能是 -1，而
+      日志与控制台此前把「有策略名」当成「有命中语句」，于是空串会打出
+      `命中策略= 命中语句=-1`；更糟的是策略调试器只跑策略求值，对同一个请求答
+      Allow 而线上是 Deny。现在 `PolicyName` 填 `<来源约束：平台保留主题>`，日志与
+      控制台都按 `StatementIndex < 0` 跳过语句号，「如何排查」改指「这一条不出自
+      策略」。仍记 `ExplicitDeny`：策略里很可能真有一条 Allow 命中了它，说成
+      `ImplicitDeny` 会让运维去补一条永远不起作用的 Allow。
+- [x] **覆盖面是 `$aws/events` 整个命名空间，不是 presence 前缀**（OBS-175）。这个
+      命名空间下的消息全部由平台产出（presence、OBS-169 的 `subscriptions`、OBS-171 的
+      `connect_failed`），而设备真正要发的保留主题在 `$aws/things/...`，按命名空间收口
+      不会误伤。按 presence 收口才危险：那两族实现时只加消费者、不碰判定，新主题立刻
+      可伪造**而现有用例照样全绿**。判据两条：`TestPlatformTopicCoversEventsNamespace`
+      （正反两组）与 `TestPresenceProducerPrefixesAreGuarded`（把生产方自己的前缀常量
+      喂回判定，守卫与生产方因此不是两份真相）。
+- [x] **三条入口的可见性对称**（OBS-176）。此前只有 MQTT 那条有授权事件，另两条连
+      一行日志都没有——专为「发现伪造」而存在的控制，在那两条路上看不见。分两层补，
+      因为两层各自只有一半信息：计数在 broker 的单一出口（`denyPlatform`，
+      `platform_topic_denied_total{via="mqtt"|"data"|"console"}`，再加入口时不会漏掉
+      埋点），逐次留痕在 `internal/server`（broker 没有 logger，而「谁在试」只有宿主
+      这层知道：access key id 由 `awsapi.Actor` 取，控制台操作者在 principal 里）。
+      都不走审计——`audit.log` 里的动作应当是已经生效的；也不往授权事件里塞一个假的
+      clientId，那两条路上没有设备主体。
+
 ### CA 部署适配（2026-11-30）
 
 - [x] 单机 Compose 在主清单中提供自带 CA 环境变量和挂载配置。

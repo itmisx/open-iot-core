@@ -92,6 +92,9 @@ func (c *conn) flushWill() {
 // （PRD AUTH-020）：遗嘱的 retain 会在主题上留下一条持久的消息，
 // 权限要求没有理由比设备自己发一条更松。
 func (c *conn) allowedWill(w session.WillMsg) bool {
+	if !c.allowClientTopic(w.Topic, w.Retain) {
+		return false
+	}
 	act := authz.ActPublish
 	if w.Retain {
 		act = authz.ActRetainPublish
