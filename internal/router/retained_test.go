@@ -366,3 +366,85 @@ func payloadOf(m *Message) []byte {
 	}
 	return m.Payload
 }
+
+// TestRetainedDigestIsOrderIndependentAndIgnoresInvisible 固定住摘要的
+// 三条性质（MQTT-163）。
+//
+// 它们各自对应一种会让对账失效的写法：
+//
+//   - 顺序相关的话，两个节点算出的数几乎永远不等（Go 的 map 遍历顺序
+//     每次都不同），于是对账每轮都判定分歧；
+//   - 把墓碑或过期项算进去的话，两个节点的回收时刻不同就足以让稳态下
+//     持续不等，对账变成每三轮拉一次全量的永动机；
+//   - 不带条数的话，"少了几条"这种最常见的分歧要靠哈希碰撞的运气才
+//     看得出，而排查时也看不出差在哪。
+func TestRetainedDigestIsOrderIndependentAndIgnoresInvisible(t *testing.T) {
+	now := int64(1000)
+	a := newRetained(false, &now)
+	b := newRetained(false, &now)
+	// 同一个集合，两种插入顺序。
+	a.Set("x/1", &Message{Payload: []byte("p1")}, ver(1))
+	a.Set("x/2", &Message{Payload: []byte("p2")}, ver(2))
+	a.Set("x/3", &Message{Payload: []byte("p3")}, ver(3))
+	b.Set("x/3", &Message{Payload: []byte("p3")}, ver(3))
+	b.Set("x/1", &Message{Payload: []byte("p1")}, ver(1))
+	b.Set("x/2", &Message{Payload: []byte("p2")}, ver(2))
+	da, db := a.Digest(), b.Digest()
+	if !da.Equal(db) {
+		t.Fatalf("插入顺序改变了摘要: %+v vs %+v", da, db)
+	}
+	if da.Entries != 3 {
+		t.Fatalf("条数 = %d，期望 3", da.Entries)
+	}
+
+	// 墓碑不算：b 清掉一条之后条数比 a 少一条，而不是"条数相同但和不同"。
+	b.Set("x/2", &Message{Topic: "x/2"}, ver(4))
+	if d := b.Digest(); d.Entries != 2 {
+		t.Fatalf("墓碑被算进了条数: %+v", d)
+	}
+	// 两个节点都清掉之后摘要要重新相等——哪怕一个已经把墓碑扫掉、
+	// 另一个还留着。这正是"不算墓碑"要保证的那件事。
+	a.Set("x/2", &Message{Topic: "x/2"}, ver(4))
+	now += tombstoneTTLMs + 1
+	if n := a.Sweep(); n == 0 {
+		t.Fatal("墓碑过了 TTL 应当被回收")
+	}
+	if da, db := a.Digest(), b.Digest(); !da.Equal(db) {
+		t.Fatalf("回收时刻不同导致摘要不等: %+v vs %+v", da, db)
+	}
+
+	// 过期项同样不算：它对订阅者已经不可见。
+	now = 1000
+	c := newRetained(false, &now)
+	c.Set("live", &Message{Payload: []byte("x")}, ver(1))
+	before := c.Digest()
+	c.Set("dies", &Message{Payload: []byte("x"), ExpiryUnixMs: 2000}, ver(2))
+	if d := c.Digest(); d.Equal(before) {
+		t.Fatal("未过期的条目应当算进摘要")
+	}
+	now = 2000
+	if d := c.Digest(); !d.Equal(before) {
+		t.Fatalf("过期项仍被算进摘要: %+v，期望回到 %+v", d, before)
+	}
+}
+
+// TestRetainedDigestCatchesSameCountDifferentVersion 条数一样、内容不同
+// 也要查得出（MQTT-163）。
+//
+// 只比条数会漏掉这一类：一个节点漏掉的是某条主题的**更新**而不是它的
+// 存在，于是两边条数相同而负载不同，表现是"同一个主题在不同节点上读到
+// 不同的值"——恰恰是对账最该抓住的那种。
+func TestRetainedDigestCatchesSameCountDifferentVersion(t *testing.T) {
+	now := int64(1000)
+	a := newRetained(false, &now)
+	b := newRetained(false, &now)
+	a.Set("t", &Message{Payload: []byte("new")}, ver(2))
+	b.Set("t", &Message{Payload: []byte("old")}, ver(1))
+	da, db := a.Digest(), b.Digest()
+	if da.Entries != db.Entries {
+		t.Fatalf("前提不成立：条数本就不同 %+v %+v", da, db)
+	}
+	if da.Equal(db) {
+		t.Fatal("同主题不同版本的两个集合摘要相同")
+	}
+}

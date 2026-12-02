@@ -54,6 +54,11 @@ func (s *SwitchableOwnership) Use(next SessionOwnership) error {
 	return nil
 }
 
+// pump 把某一代归属表的驱逐事件转到本对象那个长期存在的通道上。
+//
+// 满了丢**最旧**的一条而不是丢当前这条：驱逐是"这个 clientId 归别人了"，
+// 后一条天然覆盖前一条，所以积压里旧的那条已经没有意义。丢当前这条则
+// 会把最新的归属判定扔掉，表现是一个本该被驱逐的连接留在原节点上。
 func (s *SwitchableOwnership) pump(src <-chan Eviction) {
 	s.wg.Add(1)
 	go func() {
@@ -62,7 +67,6 @@ func (s *SwitchableOwnership) pump(src <-chan Eviction) {
 			for {
 				select {
 				case s.events <- ev:
-					break
 				default:
 					select {
 					case <-s.events:

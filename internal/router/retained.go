@@ -1,6 +1,8 @@
 package router
 
 import (
+	"encoding/binary"
+	"hash/fnv"
 	"sort"
 	"sync"
 	"sync/atomic"
@@ -406,6 +408,66 @@ func (s *RetainedStore) All() []*Message {
 		out = append(out, m)
 	}
 	return out
+}
+
+// RetainedDigest 是保留集合的摘要，用于跨节点对账（MQTT-163）。
+//
+// Entries 是条目数，Sum 是逐条摘要的和。两个都带上：条数能抓住"少了
+// 几条"这类最常见的分歧且一眼看得懂，Sum 抓住"条数一样但内容不同"。
+type RetainedDigest struct {
+	Entries uint32
+	Sum     uint64
+}
+
+// Equal 报告两份摘要是否一致。
+func (d RetainedDigest) Equal(other RetainedDigest) bool {
+	return d.Entries == other.Entries && d.Sum == other.Sum
+}
+
+// Digest 计算本节点保留集合的摘要。
+//
+// 逐条摘要按 (topic, Counter, Node) 算，**不含负载**：`Version` 唯一标识
+// 一次写入（Counter 在本节点单调、Node 是写入者），所以版本相同必然是
+// 同一条负载。把负载也哈希进去只是让这段在上万条时多扫几 MB。
+//
+// 合并用**加法**而不是把各条拼起来再哈希：对账要求两个节点算出同一个
+// 数，而 map 的遍历顺序每次都不同（Go 刻意随机化）。加法与异或都满足
+// 顺序无关，取加法是因为它不会让"同一个值出现两次"互相抵消——虽然 topic
+// 是 map 的键、本不可能重复，但这个性质不该依赖调用方。
+//
+// **墓碑与已过期的条目都不算**。这一条是对账能不能用的关键：墓碑按 TTL
+// 回收、过期项按清理周期回收，而两个节点的回收时刻天然不同。把它们算进
+// 摘要，稳态下也会持续不一致，于是对账变成一台永动机——每轮都判定分歧、
+// 每轮都拉一次全量，而集合其实是一样的。只算"此刻对订阅者可见的那些"，
+// 也正是对账真正要保证的东西。
+//
+// 漏掉一次清除的那种分歧仍然查得出：缺墓碑的那个节点本地留着一条**活的**
+// 记录，于是它的条数比对端多一条。
+func (s *RetainedStore) Digest() RetainedDigest {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	var d RetainedDigest
+	for name, m := range s.byTopic {
+		if m.Tombstone() || s.expired(m) {
+			continue
+		}
+		d.Entries++
+		d.Sum += retainedEntryHash(name, m.Version)
+	}
+	return d
+}
+
+// retainedEntryHash 是单条的 64 位摘要。FNV-1a：标准库里就有，纯函数，
+// 而且不带随机种子——带种子的哈希（Go 的 map 哈希就是）会让每个进程算出
+// 不同的数，对账就永远不相等。
+func retainedEntryHash(name string, v Version) uint64 {
+	h := fnv.New64a()
+	_, _ = h.Write([]byte(name))
+	var buf [8]byte
+	binary.LittleEndian.PutUint64(buf[:], v.Counter)
+	_, _ = h.Write(buf[:])
+	_, _ = h.Write([]byte(v.Node))
+	return h.Sum64()
 }
 
 // Replace 用给定的全集整体替换内存里的保留消息，不写穿透。

@@ -28,6 +28,7 @@ import (
 	"github.com/itmisx/open-iot-core/internal/pki"
 	"github.com/itmisx/open-iot-core/internal/quota"
 	"github.com/itmisx/open-iot-core/internal/registry"
+	"github.com/itmisx/open-iot-core/internal/retainedsync"
 	"github.com/itmisx/open-iot-core/internal/router"
 	"github.com/itmisx/open-iot-core/internal/shadow"
 	"github.com/itmisx/open-iot-core/internal/sigv4"
@@ -103,11 +104,12 @@ type Server struct {
 	thingSyncMu       sync.Mutex
 	thingSyncRequests map[cluster.NodeID]bool
 	thingLegacyPeers  map[cluster.NodeID]bool
-	// retaineds 是待广播的保留消息变更（MQTT-122）。有界：发布路径上
-	// 只能入队不能等网络（契约 05），满了就丢并计数——边界见 MQTT-125。
-	retaineds chan cluster.RetainedUpdate
-	// retainedDrops 计数因队列满而丢弃的保留消息广播（MQTT-126）。
-	retainedDrops atomic.Uint64
+	// retainedSync 是保留消息的跨节点同步与对账（MQTT-122 至 MQTT-126、
+	// MQTT-163）。恒不为 nil：单机下它只做墓碑与过期项的回收。
+	//
+	// 原先这件事是本结构体上的九个方法加七个字段。搬出去之后对账的判定
+	// 可以在不起任何监听的情况下验，而这里只剩"在通告循环里调三个方法"。
+	retainedSync *retainedsync.Syncer
 	// takeovers 是待广播的接管通知（CLU-081）。有界：连接路径上只能
 	// 投递不能阻塞。
 	takeovers chan string
@@ -222,7 +224,6 @@ func New(opt Options) (*Server, error) {
 		s.thingLegacyPeers = make(map[cluster.NodeID]bool)
 		s.remoteThings = cluster.NewRemoteThings(cluster.NodeID(s.mf.NodeID))
 		s.takeovers = make(chan string, 1024)
-		s.retaineds = make(chan cluster.RetainedUpdate, 1024)
 	}
 	qov, qerr := quotaOverrides(s.cfg.Quota)
 	if qerr != nil {
@@ -311,6 +312,17 @@ func New(opt Options) (*Server, error) {
 	s.sessionLocal = store.NewSessionStore(kv)
 	s.sessions = newSessionSwitch(s.sessionLocal)
 	s.retained = store.NewRetainedStore(kv)
+	// 保留消息的同步器在装配期就建：发布路径上的复制钩子要在接受流量
+	// 之前挂好（Attach 里挂），而那一刻复制组还没起——所以 mesh 走一个
+	// 延后绑定的壳（retainedMesh）。单机模式不给 mesh，于是它只做回收。
+	var retainedMeshOut retainedsync.Mesh
+	if s.cfg.Node.Mode != config.ModeStandalone {
+		retainedMeshOut = retainedMesh{s: s}
+	}
+	s.retainedSync = retainedsync.New(retainedsync.Options{
+		Router: s.rt, Mesh: retainedMeshOut, Cold: s.retained,
+		NowMs: s.now, Logger: s.log,
+	})
 
 	// 控制面：设备、证书与策略。它是冷层与热视图之间的唯一写入口。
 	reg2, err := registry.New(registry.Options{
@@ -553,21 +565,12 @@ func (s *Server) Prepare(ctx context.Context) error {
 	s.ready.Set(compView, true, "")
 
 	// 保留消息装回内存，并把版本计数器抬到持久化的高水位之上。
-	//
-	// SeedVersion 不是可选的：计数器从 0 重新开始会让新发布的保留消息
-	// 拿到版本 1，而覆盖判定是"版本更大才覆盖"——新消息会被恢复出来的
-	// 旧消息挡住并静默丢失（见 router.SeedVersion）。
-	// 复制钩子在装载之后才挂：装载走 Replace 本来就不触发复制，但顺序
-	// 写成"先装载后挂钩"是为了让这件事不依赖 Replace 的实现细节。
-	if s.retaineds != nil {
-		s.rt.Retained().SetReplicator(s.broadcastRetained)
-	}
-	nRetained, maxVer, err := s.retained.LoadInto(s.rt.Retained())
+	// 装载、抬计数器、挂复制钩子与挂写穿透的**顺序**在 Syncer.Attach 里，
+	// 它们之间的先后不是风格问题（见那里的说明）。
+	nRetained, maxVer, err := s.retainedSync.Attach()
 	if err != nil {
 		return err
 	}
-	s.rt.SeedVersion(maxVer)
-	s.rt.Retained().SetSink(s.retained)
 
 	// 清理已过期的会话。放在接受流量之前：带着一批过期会话开始服务，
 	// 会让它们各自的离线队列占住内存直到下一次清理。
@@ -728,7 +731,7 @@ func (s *Server) Run(ctx context.Context) error {
 		s.wg.Add(1)
 		go func() {
 			defer s.wg.Done()
-			s.runRetained(s.bgCtx)
+			s.retainedSync.RunBroadcast(s.bgCtx)
 		}()
 	}
 	// 回收不分单机与集群：过期的保留消息两边都要回收，而墓碑在单机下
@@ -736,7 +739,7 @@ func (s *Server) Run(ctx context.Context) error {
 	s.wg.Add(1)
 	go func() {
 		defer s.wg.Done()
-		s.runRetainedSweep(s.bgCtx)
+		s.retainedSync.RunSweep(s.bgCtx)
 	}()
 	// 速率桶在恢复满额后与“没有桶”等价。分片增量回收避免百万个
 	// clientId 的一次性 CONNECT 把限速器 map 永久留在峰值。

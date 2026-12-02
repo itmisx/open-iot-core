@@ -48,12 +48,27 @@ type MeshPayload struct {
 	// 与上面几个字段不同，它**不是**周期性全量快照而是事件驱动的增量：
 	// retained 集合可能上万条、每条 KB 级，每秒全量通告一遍是带宽灾难。
 	// 代价是增量会丢（队列满、发送失败），所以另有两条补路——新对端
-	// 出现时发一次全量 dump（CLU-108），以及下一阶段的 digest 对账
-	// （MQTT-125 写明了在那之前的边界）。
+	// 出现时发一次全量 dump（CLU-108），以及摘要对账（MQTT-163）。
 	//
 	// 乱序与重复都不要紧：收端按 Version 定序（MQTT-123），同一条更新
 	// 重复到达是幂等的。这正是把判据做成确定性全序的理由。
 	Retained []RetainedUpdate
+	// RetainedDigest 与 RetainedEntries 是发送方保留集合的摘要
+	// （MQTT-163）。收端拿它与自己的比，持续不等就说明丢过增量。
+	RetainedDigest  uint64
+	RetainedEntries uint32
+	// RetainedDigestSet 区分"没带摘要"与"摘要恰好是 0"。
+	//
+	// 空集合的摘要正是条数 0、和 0，而旧版本的节点根本不填这两个字段——
+	// 混同的后果是：旧节点在新节点看来永远像"空集合"，于是只要新节点
+	// 自己有一条 retained 就判定分歧，每轮拉一次全量。
+	RetainedDigestSet bool
+	// RetainedSync 表示发送方请求接收方回一份保留消息全量。
+	//
+	// 只请求、不推送：两端各自比摘要、各自请求，于是两个方向都会被补上。
+	// 推送方向由对端自己的那次判定负责——同一份摘要在两边算出同样的
+	// 不等，所以不需要任何协调。
+	RetainedSync bool
 	// Evict 是发送方刚刚接管的 clientId。收到的节点若本地还有同名连接，
 	// 就把它断掉（CLU-081）。
 	//
@@ -69,7 +84,8 @@ func (p MeshPayload) Empty() bool {
 	return len(p.Frames) == 0 && p.Filters == nil &&
 		p.Things == nil && !p.ThingSnapshot && !p.ThingSync &&
 		len(p.ThingChanges) == 0 && p.ThingEpoch == 0 && p.Shares == nil &&
-		len(p.Evict) == 0 && len(p.Retained) == 0
+		len(p.Evict) == 0 && len(p.Retained) == 0 &&
+		!p.RetainedDigestSet && !p.RetainedSync
 }
 
 // ThingChange 是一台设备在发送节点上的最新存在状态。重复应用是幂等的。

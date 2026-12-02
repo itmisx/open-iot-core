@@ -58,9 +58,14 @@ type ShardOptions struct {
 	Label string
 	// Count 是分片数。0 取默认值。
 	Count uint64
-	// ReplicationFactor 是每个 session cell 的副本数。0 保持历史行为：
-	// 所有节点承载全部分片。非零值目前供选择性副本启动与集群测试使用；
-	// 生产配置须等放置元数据持久化后再开放。
+	// ReplicationFactor 是每个 cell 的副本数。0 保持历史行为：所有节点
+	// 承载全部分片，于是读一定是本地读。
+	//
+	// 非零值把放置变成「由 Replicas 与这个数算出来的、不可变的」输入：
+	// 它既不落盘也没有副本迁移流程，所以**启用它等于冻结在线成员变更**
+	// （由 server.selectiveReplicaPlacement 拦住，不是只写在这里）。
+	// 校验与取值建议在 config.ReplicationConfig 那两个字段上，不在这里
+	// 重复一遍——那是上一版留下的第二处说法，而两处说法里总有一处会旧。
 	ReplicationFactor int
 	// Replicas 与 Peers 同元数据组：共识层按副本号认成员。
 	Replicas map[NodeID]uint64

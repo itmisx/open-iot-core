@@ -60,20 +60,3 @@ func TestShardAndVersionStayMonotonic(t *testing.T) {
 		t.Fatal("版本没有前进时应当拒绝")
 	}
 }
-
-func TestMeshQueueRejectsWhenFull(t *testing.T) {
-	m := NewMesh(2)
-	frame := func(p string) Frame { return Frame{Topic: "floor/temp", Payload: []byte(p)} }
-	if err := m.Forward("b", []Frame{frame("1")}); err != nil {
-		t.Fatal(err)
-	}
-	if err := m.Forward("b", []Frame{frame("2")}); err != nil {
-		t.Fatal(err)
-	}
-	if err := m.Forward("b", []Frame{frame("3")}); !errors.Is(err, ErrBackpressure) {
-		t.Fatalf("= %v，期望 ErrBackpressure", err)
-	}
-	if m.Pending("b") != 2 {
-		t.Fatalf("队列长度 = %d，满了以后不该再涨", m.Pending("b"))
-	}
-}

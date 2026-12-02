@@ -5,6 +5,7 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 
 	"github.com/itmisx/open-iot-core/internal/cluster"
@@ -144,5 +145,48 @@ func TestMemberChangeNeedsReplication(t *testing.T) {
 	members := r.s.ClusterMembers()
 	if len(members) != 1 || string(members[0].ID) != r.s.mf.NodeID {
 		t.Errorf("单机成员列表 = %+v", members)
+	}
+}
+
+// TestSelectiveReplicaPlacementFreezesMembership 选择性副本因子要冻结成员变更。
+//
+// 两个因子都要查。放置由 replicas 与 RF 算出、不落盘、也没有副本迁移
+// 流程，所以在线加一个节点之后新成员算出的是另一套放置，而已有节点的
+// 数据是按旧放置裁剪过的——丢的那部分不指向成员变更。
+//
+// 只查会话那一个是这条规则的上一版：影子那一侧同样做过 PruneNonLocal，
+// 于是只开影子 RF 时成员变更照常通过，丢的是影子。
+//
+// 这里测的是判定本身而不是两个入口：入口要走到判定之后那一步需要一个
+// 真的复制组（repl 是具体类型，造不出替身），而"单机先拒"由上面那条
+// 用例盯着。活的那条路径在 make cluster-test 里。
+func TestSelectiveReplicaPlacementFreezesMembership(t *testing.T) {
+	cases := []struct {
+		name     string
+		session  uint64
+		shadow   uint64
+		wantKnob string
+	}{
+		{"都没开", 0, 0, ""},
+		{"只开会话", 3, 0, "session_replication_factor"},
+		{"只开影子", 0, 3, "shadow_replication_factor"},
+		{"都开时报会话", 3, 3, "session_replication_factor"},
+	}
+	for _, c := range cases {
+		s := &Server{}
+		s.cfg.Cluster.Replication.SessionReplicationFactor = c.session
+		s.cfg.Cluster.Replication.ShadowReplicationFactor = c.shadow
+		got := s.selectiveReplicaPlacement()
+		if got != c.wantKnob {
+			t.Errorf("%s: 生效的旋钮 = %q，期望 %q", c.name, got, c.wantKnob)
+		}
+		if got == "" {
+			continue
+		}
+		// 错误里必须点名是哪一个键：运维要据此去配置里找，而两个键的
+		// 处置不同（影子那一侧已经裁过数据）。
+		if msg := errMembershipFrozen(got).Error(); !strings.Contains(msg, c.wantKnob) {
+			t.Errorf("%s: 错误没点名旋钮: %s", c.name, msg)
+		}
 	}
 }

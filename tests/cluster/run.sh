@@ -496,6 +496,40 @@ for i in 0 1 2; do
 done
 pass "在 a 上清除，三个节点都不再提供它（墓碑随广播传播）"
 
+say "保留消息的摘要对账（MQTT-163、OBS-177）"
+# 这一段钉的不是"补齐能不能工作"——那要刻意丢一条广播，从外面注入不了，
+# 判据在 server 的 TestRetainedDigestHealsDroppedBroadcast。
+#
+# 这里钉的是另一半，而且**只有真集群能钉**：稳态下不得有补齐。摘要若把
+# 墓碑、过期项算进去，或者少了"本地集合在变就不判定"那条闸，三个节点的
+# 摘要在稳态下也会持续不等，于是每三个通告周期就互相拉一次全量 dump，
+# 而 dump 与消息帧共用同一条 TLS 连接。单元用例盖不到这一条：它要的正是
+# 三个各自有钟、各自回收墓碑的真进程。
+#
+# 上面刚发过、清过 retained，所以此刻各节点都有一块墓碑，而它们的回收
+# 时刻互不相同——那正是最容易把摘要算错的地方。
+metric_value() { # $1=节点下标 $2=指标名
+	api "$1" "http://127.0.0.1:${ADMIN_PORTS[$1]}/metrics" |
+		awk -v name="$2" '$1 ~ "^"name"{" { v=$2 } END { print (v=="" ? "missing" : v) }'
+}
+
+# 先等够几个通告周期：判定本身要连续 3 轮不等才动，所以这里要给足时间
+# 让"该补的都补完、不该补的都没补"稳定下来。
+sleep 3
+for i in 0 1 2; do
+	mism=$(metric_value "$i" "openiot_retained_digest_mismatch_total")
+	[ "${mism}" = missing ] &&
+		die "${NODES[$i]} 没有暴露 retained_digest_mismatch_total：对账没接上"
+	resync=$(metric_value "$i" "openiot_retained_resync_total")
+	[ "${resync}" = missing ] &&
+		die "${NODES[$i]} 没有暴露 retained_resync_total"
+	# 补齐数必须是 0。非零说明摘要在稳态下也判定分歧——墓碑或过期项
+	# 被算进了摘要，或者"本地集合在变就不判定"那条闸没生效。
+	[ "${resync%%.*}" = 0 ] ||
+		die "${NODES[$i]} 稳态下发起了 ${resync} 次保留消息补齐：摘要把不该算的算进去了"
+done
+pass "三个节点的保留消息摘要在稳态下不判定分歧（补齐数为 0）"
+
 say "影子跨节点一致（CLU-082）"
 # 在 a 上写影子，到 b、c 上读。影子命令走同一条复制日志，
 # 各节点在 apply 阶段用同一份状态机算出同样的结果。

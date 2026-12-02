@@ -20,11 +20,13 @@ import (
 /*
 跨进程的复制组(CLU-060、CLU-096)。
 
-一个节点对外只开**一个**端口、只用**一套**证书(CLU-076)。这条约束换成
-hashicorp/raft 之后仍然成立，做法是在同一个 TLS 监听上按连接的第一个字节
-分流:
+一个节点对外只开**一个**端口、只用**一套**证书(CLU-076)。这条约束两次
+换共识库(自写 → hashicorp/raft → dragonboat)之后都仍然成立，做法是在同一个
+TLS 监听上按连接的第一个字节分流:
 
-	'R' → 交给 raft 的 NetworkTransport(选举、复制、快照、领导权转移)
+	'R' → 交给共识库的传输(选举、复制、快照、领导权转移)。现在是
+	      dragonboat，而它的报文由 dragontransport.go 那层自定义传输承接,
+	      不是库自带的那一套——理由见那个文件开头
 	'O' → 本项目自己的请求(写入转发、mesh 消息帧、Admin 扇出查询)
 
 分流而不是给 raft 另开一个端口，理由不只是"少开一个端口":部署清单里
@@ -39,8 +41,9 @@ hashicorp/raft 之后仍然成立，做法是在同一个 TLS 监听上按连接
 const (
 	// 连接的第一个字节标明这条连接是给谁的。
 	//
-	// 用一个字节而不是握个手:raft 的 NetworkTransport 拿到连接之后
-	// 立刻开始说它自己的协议，我们没有插入握手的余地。
+	// 用一个字节而不是握个手:拿到连接的那一层(现在是
+	// dragontransport.go)立刻开始说 raft 自己的帧，我们没有插入
+	// 一轮握手的余地。
 	markRaft byte = 'R'
 	markOwn  byte = 'O'
 )
@@ -167,8 +170,9 @@ type TLSGroup struct {
 
 // wireMsg 是本项目自己那条协议的请求。
 //
-// raft 自己的 RPC(投票、追加、快照)**不在这里**:它们走库的
-// NetworkTransport。这里只剩六类本项目的消息。
+// raft 自己的报文(投票、追加、快照)**不在这里**:它们在同一条 TLS
+// 连接上，但走 'R' 那一支交给 dragontransport.go。这里只剩六类本项目
+// 的消息。
 type wireMsg struct {
 	Kind uint8
 	From string

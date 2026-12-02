@@ -281,6 +281,7 @@ func (a *adminServer) collectMessages(e *metrics.Encoder, node metrics.Label) {
 // collectRouting 暴露路由指标（OBS-023）。
 func (a *adminServer) collectRouting(e *metrics.Encoder, node metrics.Label) {
 	st := a.s.rt.Stats()
+	rsync := a.s.retainedSync.Stats()
 
 	for _, m := range []struct {
 		name, help string
@@ -292,14 +293,34 @@ func (a *adminServer) collectRouting(e *metrics.Encoder, node metrics.Label) {
 		{"router_retained", "保留消息条数（不含墓碑）", st.Retained},
 		{"router_interest_nodes", "兴趣表节点数", st.InterestNodes},
 		{"router_clients", "有订阅的客户端数", st.Clients},
-		// 丢弃数非零意味着部分节点可能缺某几条保留消息，直到下一次 dump
-		// 或下一次发布（MQTT-125、MQTT-126）。它是这条路径唯一的外部信号，
-		// 所以必须暴露出来——下一阶段的 digest 对账才会让它自愈。
-		{"retained_broadcast_dropped", "保留消息广播丢弃数", int(a.s.retainedDrops.Load())},
+		// 丢弃数非零意味着有节点一度缺某几条保留消息。它现在由摘要对账
+		// 自愈（MQTT-163），所以它与下面那两个要一起读：丢弃在涨而补齐
+		// 没涨，说明对账没有在工作。
+		{"retained_broadcast_dropped", "保留消息广播丢弃数", int(rsync.Drops)},
 	} {
 		e.Help(metricPrefix+m.name, m.help, metrics.TypeGauge)
 		e.GaugeInt(metricPrefix+m.name, int64(m.v), node)
 	}
+
+	// 摘要不等与因此发起的补齐分开给（OBS-177）。
+	//
+	// 分开的理由是前者**正常非零**：一次发布到达对端要一个广播往返，而
+	// 通告周期比它短，于是稳定运行的集群里这个数也在慢慢涨。只有后者
+	// 才意味着稳态下真的丢过增量——把两者合成一个数，就只能在"看起来
+	// 一直有问题"和"看不出有问题"之间选一个。
+	e.Help(metricPrefix+"retained_digest_mismatch_total",
+		"保留消息摘要与对端不一致的次数。正常非零：广播在路上时就不等",
+		metrics.TypeCounter)
+	e.CounterUint(metricPrefix+"retained_digest_mismatch_total",
+		rsync.Mismatches, node)
+	e.Help(metricPrefix+"retained_resync_total",
+		"因摘要持续不一致而向对端请求全量补齐的次数", metrics.TypeCounter)
+	e.CounterUint(metricPrefix+"retained_resync_total",
+		rsync.Resyncs, node)
+	e.Help(metricPrefix+"retained_send_failures_total",
+		"保留消息广播或全量发送失败的次数", metrics.TypeCounter)
+	e.CounterUint(metricPrefix+"retained_send_failures_total",
+		rsync.SendFailures, node)
 
 	e.Help(metricPrefix+"retained_persist_failures_total",
 		"保留消息落盘失败数。非零意味着重启后会丢保留消息", metrics.TypeCounter)
