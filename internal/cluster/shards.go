@@ -61,11 +61,14 @@ type ShardOptions struct {
 	// ReplicationFactor 是每个 cell 的副本数。0 保持历史行为：所有节点
 	// 承载全部分片，于是读一定是本地读。
 	//
-	// 非零值把放置变成「由 Replicas 与这个数算出来的、不可变的」输入：
-	// 它既不落盘也没有副本迁移流程，所以**启用它等于冻结在线成员变更**
-	// （由 server.selectiveReplicaPlacement 拦住，不是只写在这里）。
+	// 非零值把放置变成「由 Replicas、这个数与分片数算出来的」输入，并由
+	// ensureShardLayout 固化到布局文件里：落盘之后不可变，下次启动算出
+	// 不一样就拒绝启动（CLU-140）。缺的是**逐分片的副本迁移**，所以
+	// **启用它等于冻结在线成员变更**（由 server.selectiveReplicaPlacement
+	// 拦住，不是只写在这里）。
+	//
 	// 校验与取值建议在 config.ReplicationConfig 那两个字段上，不在这里
-	// 重复一遍——那是上一版留下的第二处说法，而两处说法里总有一处会旧。
+	// 重复一遍——两处说法里总有一处会旧，这一行原先就是那个旧的。
 	ReplicationFactor int
 	// Replicas 与 Peers 同元数据组：共识层按副本号认成员。
 	Replicas map[NodeID]uint64

@@ -193,10 +193,11 @@ type ReplicationConfig struct {
 	// 所有初始投票节点承载全部分片。生产建议在至少 4 个节点时设为 3，
 	// 让会话写入不再随集群节点数等比例放大。
 	//
-	// 它与初始 Replicas 一起构成**不可变的**放置输入：放置没有落盘，也
-	// 没有副本迁移流程，所以非零值会让在线增删成员直接被拒绝（见
-	// server.selectiveReplicaPlacement），而不是先成功再丢数据。要变更
-	// 成员就得先把它改回 0 并重建放置。
+	// 它与初始 Replicas、分片数一起算出放置，而放置固化在本节点的
+	// `session-layout.json` 里：落盘之后**不可变**，下次启动算出不一样
+	// 就拒绝启动（CLU-140）。缺的是逐分片的 Raft 副本迁移，所以非零值
+	// 会让在线增删成员直接被拒绝（见 server.selectiveReplicaPlacement），
+	// 而不是先成功再丢数据。要改放置只能重建数据目录。
 	SessionReplicationFactor uint64 `yaml:"session_replication_factor"`
 	// ShadowShards 把新影子写入从 metadata Raft 日志拆到独立日志。
 	// 0 保持旧路径，便于滚动升级；启用时所有节点必须同时配置相同值。

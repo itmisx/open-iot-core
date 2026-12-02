@@ -20,7 +20,7 @@
 | 🛠️&nbsp;**管&#8288;理&#8288;面** | `/api/admin/v1`：连接列举与踢出、SSE 事件流、策略干跑、设备时间线、影子读写、access key 发放、集群成员变更 |
 | 🖥️&nbsp;**控&#8288;制&#8288;台** | 总览、设备、证书、连接、策略、事件流、影子、MQTT 测试客户端与旁观、访问控制、使用教程；中英双语；深浅双主题 |
 | 📊&nbsp;**可&#8288;观&#8288;测&#8288;性** | Prometheus `/metrics`（自实现文本格式）；OTLP/HTTP JSON 追踪（默认关闭）；`audit.log`；`events.jsonl` 设备时间线；设备上下线事件 `$aws/events/presence/{connected\|disconnected}/{clientId}`（负载与 AWS 一致，含 `disconnectReason`） |
-| 🌐&nbsp;**集&#8288;群** | 元数据经 dragonboat 多数派复制；消息跨节点 mesh；影子跨节点一致；**持久会话与离线队列经会话分区组复制**；保留消息经 mesh 广播最终一致；Admin 扇出；成员变更不重启；跨节点共享订阅组 |
+| 🌐&nbsp;**集&#8288;群** | 元数据经 dragonboat 多数派复制；消息跨节点 mesh；影子跨节点一致；**持久会话与离线队列经会话分区组复制**；保留消息经 mesh 广播最终一致并由摘要对账补齐；Admin 扇出；元数据成员变更不重启（新成员不承载数据面，见[部署限制](limitations.md)）；跨节点共享订阅组 |
 | 🏗️&nbsp;**构&#8288;建** | 无 CGO；交叉编译 linux/amd64、linux/arm64、darwin/arm64；控制台经 `go:embed` 嵌入同一个二进制 |
 
 ## 与 AWS 刻意不同之处
