@@ -744,6 +744,69 @@ echo "${got}" | grep -q '"site"' || die "d 读不到既有设备（没追平）�
 echo "${got}" | grep -q 'cluster-p' || die "d 上设备的策略绑定不对"
 pass "新成员 d 追平了既有数据（设备、策略都在）"
 
+say "在线加进来的成员不承载数据面（CLU-201 的边界）"
+# 这一段钉的是一条**边界**，不是一个能力：实现逐分片副本迁移之后它必须
+# 变红，那时把它改成正面断言（新成员能挂持久会话）。
+#
+# 机制：会话与影子分片的成员是在**冷启动**那一刻由 bootstrap 节点一次性
+# 写进 initial 的（见 shards.go 的 StartOnDiskReplica）。初始那几个节点
+# 因此天然是成员，mode=join 只是"别 bootstrap，从日志里拿成员表"。而在线
+# 加进来的节点不在任何分片的成员表里，也没有任何地方会把它加进去——
+# 全仓库只有一处 SyncRequestAddReplica，它只对元数据组调。
+#
+# 于是 d 停在"等会话分区组选出 leader"上，而监听器挂载排在就绪之后
+# （CLU-032：半空的视图会误拒或更糟地误放）。这正是本项目要的形状——
+# 不退出、不拒绝监听，由 /readyz 的分项说清卡在哪一项（§6.18）——但它
+# 等的那件事永远不会发生。
+#
+# 上面那条"d 追平了既有数据"只走管理面，所以它过了而这一条没有：
+# 元数据组确实把 d 加进去了，分片组没有。
+# /readyz 未就绪时回 503，所以这里不能用 api()（它带 --fail-with-body，
+# 非 2xx 就退非零）。状态码本身也是判据：k8s 正是按它把流量挡在外面，
+# 回 200 加一个 "ready": false 的正文等于让 Service 把流量送进来。
+ready_body="${WORK}/d-readyz.json"
+ready_code=$(curl -s -o "${ready_body}" -w '%{http_code}' \
+	"http://127.0.0.1:${d_admin}/readyz") || die "d 的 /readyz 请求失败"
+[ "${ready_code}" = 503 ] ||
+	die "d 的 /readyz = ${ready_code}，期望 503（未就绪必须是 503）"
+ready_json=$(cat "${ready_body}")
+[ -n "${ready_json}" ] || die "d 的 /readyz 正文为空"
+shards_detail=$(printf '%s' "${ready_json}" | python3 -c '
+import json,sys
+doc = json.load(sys.stdin)
+for c in doc["components"]:
+    if c["name"] == "shards":
+        print(("ready" if c["ready"] else "notready") + ":" + c.get("detail", ""))
+        break
+else:
+    print("missing:")
+') || die "解析 d 的 /readyz 失败"
+case "${shards_detail}" in
+ready:*)
+	die "d 的会话分区组就绪了——逐分片副本迁移已经实现？那么这一段与 CLU-201 都要改"
+	;;
+notready:*分区组*) ;;
+*)
+	die "d 的 shards 分项 = ${shards_detail}，期望未就绪且说明里点出分区组"
+	;;
+esac
+# 监听器因此不挂载：MQTT 端口拒绝连接，而不是接受之后行为诡异。
+# 判据取"拒绝连接"而不是"连上之后会话写失败"：后者才是坏的那种边界
+# （设备连上了、CONNACK 说 session present = 0，而运维看不出为什么）。
+mqtt_state=$(python3 -c '
+import socket, sys
+try:
+    socket.create_connection(("127.0.0.1", int(sys.argv[1])), timeout=3).close()
+    print("open")
+except ConnectionRefusedError:
+    print("refused")
+except OSError as e:
+    print("other:" + str(e))
+' "${d_mqtt}")
+[ "${mqtt_state}" = refused ] ||
+	die "d 的 MQTT 端口 = ${mqtt_state}，期望 refused（未就绪不得挂载监听）"
+pass "在线加进来的 d 只进元数据组：分片组选不出 leader，MQTT 端口不挂载"
+
 # 把 d 移出去，多数派回到 2
 api 0 -X DELETE "http://127.0.0.1:${ADMIN_PORTS[0]}/api/admin/v1/cluster/members/d" >/dev/null ||
 	die "移除成员 d 失败"
