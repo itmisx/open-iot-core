@@ -42,7 +42,7 @@ QoS 2 投递或平台副作用与完成标记不在同一个分布式事务中�
 - `internal/broker/durability_test.go`：确认前订阅/在途/积压检查点、写失败不确认、QoS 2 未完成快照恢复、在线队列背压。
 - `internal/broker/reliability_regression_test.go`：领取已提交但运行时尚未更新时的本地接管、提交后响应失败、索引查询不阻塞，以及消息确认后预算归还。
 - `internal/store/session_claim_test.go`：bbolt 关闭重开恢复、复制副本一致性、旧 epoch 不得领取、事务失败保留原队列。
-- `internal/cluster/mesh_confirmed_test.go`：发送必须等待接收结果、真实 TLS 通道传播接收失败。
+- `internal/cluster/meshnode_test.go`：发送必须等待接收结果、真实 TLS 通道传播接收失败。
 - `internal/broker/atomic_recovery_test.go`、`atomic_enqueue_test.go`：跨节点旧快照被拒绝后重连保留全部消息、超大队首不阻塞后续重发、并发离线发布严格限额。
 - `internal/store/session_atomic_test.go`：内存、bbolt 和复制后端的恢复比较、旧运行时围栏、并发条数与字节限额，以及批命令拒绝不影响有效兄弟命令。
 - `internal/broker/recovery_boundary_test.go`：预算拒绝保留最新检查点、迟到追加跨 epoch 被拒绝及当前 epoch 唤醒领取、在线合并限额失败回滚、QoS 2 重试等待阶段落盘。存储用例同时覆盖在线/离线并发准入共享同一上限。

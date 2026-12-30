@@ -2,10 +2,14 @@ package cluster
 
 import (
 	"bytes"
+	"context"
 	"errors"
+	"fmt"
 	"slices"
 	"strings"
 	"testing"
+
+	"github.com/lni/dragonboat/v4"
 )
 
 // splitByComma 是测试用的线格式：逗号分隔的子命令，"!" 开头表示单飞，
@@ -182,5 +186,25 @@ func TestMergeProposalsReportsJoinError(t *testing.T) {
 		func([][]byte) ([]byte, error) { return nil, boom })
 	if !errors.Is(err, boom) || consumed != 2 {
 		t.Fatalf("consumed=%d err=%v", consumed, err)
+	}
+}
+
+func TestShardProposalErrorOnlyDroppedIsSafeToResend(t *testing.T) {
+	for _, err := range []error{dragonboat.ErrShardNotReady, fmt.Errorf("wrapped: %w", dragonboat.ErrShardNotReady)} {
+		if got := shardProposalError(err); !errors.Is(got, ErrRequestUnsent) {
+			t.Fatal(got)
+		}
+	}
+	for _, err := range []error{dragonboat.ErrTimeout, context.DeadlineExceeded, dragonboat.ErrShardClosed, dragonboat.ErrRejected, errors.New("disk failure")} {
+		got := shardProposalError(err)
+		if errors.Is(got, ErrRequestUnsent) {
+			t.Fatalf("不确定或其他失败被允许重发: %v", err)
+		}
+		if err == dragonboat.ErrTimeout && !errors.Is(got, ErrNoQuorum) {
+			t.Fatalf("超时不可被当成可改投的非 leader 拒绝: %v", got)
+		}
+		if err != dragonboat.ErrTimeout && got != err {
+			t.Fatalf("丢失原始错误: %v", got)
+		}
 	}
 }

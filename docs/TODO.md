@@ -3557,7 +3557,7 @@ TST-248）。三条的归属要分清，因为它改变了该怎么防下一次�
       `pending.Topic` 那一支、`PublishData`（403 `AccessDeniedException`）、
       `PublishConsole`。刻意不拦 `PublishInternal`、`DeliverRemote`（拦了等于关掉
       OBS-166 的跨节点）与订阅/接收。判据：`internal/broker/platform_topic_test.go`
-      与 `internal/server/presence_publish_test.go`。
+      与 `internal/server/presence_test.go`。
 - [x] **拒绝事件不装成命中了策略语句**（OBS-174）。`StatementIndex` 只能是 -1，而
       日志与控制台此前把「有策略名」当成「有命中语句」，于是空串会打出
       `命中策略= 命中语句=-1`；更糟的是策略调试器只跑策略求值，对同一个请求答
@@ -4381,7 +4381,7 @@ TST-248）。三条的归属要分清，因为它改变了该怎么防下一次�
 
 - TST-327：第三轮完整门禁在 race 档失败于 TestServicePermissionAsymmetricIngressPartition（`Connection rate exceeded`）。网络恢复后的 CONNECT 重试每 25ms 建一次新连接，而同一 clientId 的连接速率是 1/秒（QTA-028），用例自己的重连风暴把 CONNACK 变成 ConnectionRateExceeded 并被判成「非暂时原因拒绝」，真正的恢复路径没被验到。按 resize_process_test.go 已有的标准改为明确 ServerUnavailable 后退避 1100ms，并在剩余预算不足再退避一次时直接失败；15 秒总恢复期限与「成功 CONNACK + 读到隔离期间已确认影子」不变，TST-327 的需求文本已补上这条。`-race -count=3` 在 cluster race 负载下通过 160.168s，cluster race 168.315s。完整门禁第四轮待跑。
 
-- TST-313/TST-347：第六轮完整门禁 fmt/vet/contract/race 全过（第五轮 race 整包已通过，server 1932.662s），覆盖率档失败于 TestSourceFenceFreshReplacement：`requestPlacement` 返回「已有分片迁移在途或布局已被其他请求修改」。后台迁移观测写入与放置请求共用同一条布局记录，覆盖率插桩把这个 CAS 竞争从偶发变成常见。按 automaticplacement_drain_test.go 的标准抽出 `requestPlacementSettled`（只重试明确的在途/整记录 CAS 冲突，每次尝试仍用原 10 秒预算，外层 30 秒前置窗口，重试撞 ErrPlacementUnchanged 算目标已就位），补到四个同类调用点。五项围栏用例 `-count=2` 带覆盖率插桩在 cluster race 负载下通过 980.602s；cluster race 168.111s、broker race 16.801s。完整门禁第七轮待跑。
+- TST-313/TST-347：第六轮完整门禁 fmt/vet/contract/race 全过（第五轮 race 整包已通过，server 1932.662s），覆盖率档失败于 TestSourceFenceFreshReplacement：`requestPlacement` 返回「已有分片迁移在途或布局已被其他请求修改」。后台迁移观测写入与放置请求共用同一条布局记录，覆盖率插桩把这个 CAS 竞争从偶发变成常见。按 automaticplacement_test.go 的标准抽出 `requestPlacementSettled`（只重试明确的在途/整记录 CAS 冲突，每次尝试仍用原 10 秒预算，外层 30 秒前置窗口，重试撞 ErrPlacementUnchanged 算目标已就位），补到四个同类调用点。五项围栏用例 `-count=2` 带覆盖率插桩在 cluster race 负载下通过 980.602s；cluster race 168.111s、broker race 16.801s。完整门禁第七轮待跑。
 
 - TST-327/TST-285：第八轮（独立会话跑的那次）走完 race 后失败于 servicepartition_test.go 的 `期望 CONNACK，读取失败: i/o timeout`。每次集群 CONNECT 都必经一轮所有权 Claim 的写语义 RPC，由分片 applyTimeout（默认10秒）兜底，所以刚从单向黑洞恢复的节点上这一步可能慢于测试客户端固定的 5 秒读超时——用单次读超时判失败等于把产品允许的慢路径记成缺陷。随后 `-count=4` 加压又在同一族挖出 TestServicePermissionQuorumLossAndRecovery 的两处单次尝试（三节点刚就绪的首次 CONNECT、恢复一个 voter 后的 CONNECT）同样拿到 Server unavailable。按 CLAUDE.md 第 5 条收口为共用装置 `connectDeviceWithin`（慢 CONNACK 按剩余预算等、明确 ServerUnavailable 退避 1.1 秒换新连接、其他拒绝与非超时读错误立即失败、预算不延长不重放业务写），三个调用点统一改用；TST-327 的需求文本已写明 CONNACK 允许慢于单次读超时而判据是 15 秒总期限。TestServicePermission 全组 `-race -count=4` 在 cluster/broker race 负载下通过 389.405s。完整门禁下一轮待跑。
 

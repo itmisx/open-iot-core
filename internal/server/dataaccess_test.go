@@ -1,8 +1,12 @@
 package server
 
 import (
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"net/http/httptest"
 	"reflect"
 	"testing"
 
@@ -300,5 +304,117 @@ func TestDataAccessAdmissionDoesNotHideUnpublishedLocalTarget(t *testing.T) {
 	record.States["shadow"] = state
 	if !remoteAccessAdmission(record, "d", 4) {
 		t.Fatal("已发布目标不能继续路由检查")
+	}
+}
+
+func TestDataAccessGuardNeedsAllGroupEvidence(t *testing.T) {
+	_, raw, _ := policyFixture(t)
+	record := policyRecord(t, raw)
+	record.MetadataVoterLimit = 0
+	participants := []cluster.NodeID{"a", "b", "c"}
+	record.Agreements = map[string]cluster.PlacementAgreement{}
+	for name, state := range record.States {
+		encoded, _ := json.Marshal(state)
+		sum := sha256.Sum256(encoded)
+		digest := hex.EncodeToString(sum[:])
+		common := []string{dataAccessCapability, "placement-identity-v2", "placement-routing-v2"}
+		agreement := cluster.PlacementAgreement{Participants: participants, Generation: state.Generation, Digest: digest, Common: common, Members: map[cluster.NodeID]cluster.PlacementCapabilityReport{}}
+		for _, id := range participants {
+			agreement.Members[id] = cluster.PlacementCapabilityReport{Node: id, Generation: state.Generation, Digest: digest, Supported: common}
+		}
+		record.Agreements[name] = agreement
+	}
+	if err := validatePolicyGuardAgreements(record, participants, dataAccessCapability); err != nil {
+		t.Fatal(err)
+	}
+	original, _ := json.Marshal(record)
+	for _, mutate := range []func(*shardLayoutsRecord){
+		func(r *shardLayoutsRecord) { delete(r.Agreements, "shadow") },
+		func(r *shardLayoutsRecord) { a := r.Agreements["session"]; a.Generation++; r.Agreements["session"] = a },
+		func(r *shardLayoutsRecord) {
+			a := r.Agreements["shadow"]
+			a.Participants = []cluster.NodeID{"a", "b"}
+			r.Agreements["shadow"] = a
+		},
+		func(r *shardLayoutsRecord) {
+			a := r.Agreements["shadow"]
+			a.Common = a.Common[1:]
+			for id, report := range a.Members {
+				report.Supported = report.Supported[1:]
+				a.Members[id] = report
+			}
+			r.Agreements["shadow"] = a
+		},
+		func(r *shardLayoutsRecord) { r.FencedNodes = map[cluster.NodeID]uint64{"c": 1} },
+	} {
+		var invalid shardLayoutsRecord
+		if err := json.Unmarshal(original, &invalid); err != nil {
+			t.Fatal(err)
+		}
+		mutate(&invalid)
+		if err := validatePolicyGuardAgreements(invalid, participants, dataAccessCapability); err == nil {
+			t.Fatal("不完整或过期的全组证据被接受")
+		}
+	}
+	if err := validatePolicyGuardAgreements(record, []cluster.NodeID{"a", "b", "c", "d"}, dataAccessCapability); err == nil {
+		t.Fatal("新成员未经协商即授权守卫")
+	}
+}
+
+func TestDataAccessStatusDistinguishesHistoricalAuthorization(t *testing.T) {
+	s, raw, _ := policyFixture(t)
+	admin := &adminServer{s: s}
+	read := func() *dataAccessStatus {
+		t.Helper()
+		response := httptest.NewRecorder()
+		admin.handlePlacementStatus(response, httptest.NewRequest("GET", "/", nil))
+		if response.Code != 200 {
+			t.Fatal(response.Body.String())
+		}
+		var body struct {
+			DataAccess *dataAccessStatus               `json:"dataAccess"`
+			Groups     map[string]placementGroupStatus `json:"groups"`
+		}
+		if err := json.Unmarshal(response.Body.Bytes(), &body); err != nil {
+			t.Fatal(err)
+		}
+		if len(body.Groups) != 2 {
+			t.Fatal("遗漏布局状态")
+		}
+		return body.DataAccess
+	}
+	if read() != nil {
+		t.Fatal("旧格式凭空授予接入资格")
+	}
+	record := policyRecord(t, raw)
+	record.MetadataIdentities["d"] = 4
+	access, _, err := planDataAccessAdmission(nil, record, map[cluster.NodeID]uint64{"d": 4})
+	if err != nil {
+		t.Fatal(err)
+	}
+	record.Version, record.DataAccess = 6, access
+	record.PlacementPolicy = &placementPolicyRecord{Generation: 1, Mode: placementModeManual}
+	next, err := json.Marshal(record)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.commitPlacementIntent(context.Background(), raw, next); err != nil {
+		t.Fatal(err)
+	}
+	status := read()
+	if status.Generation != 1 || !status.Members["d"].Authorized || status.Members["d"].ReplicaID != 4 {
+		t.Fatal(status)
+	}
+	record.ExcludedNodes = map[cluster.NodeID]bool{"d": true}
+	retired, err := json.Marshal(record)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.commitPlacementIntent(context.Background(), next, retired); err != nil {
+		t.Fatal(err)
+	}
+	status = read()
+	if status.Generation != 1 || status.Members["d"].Authorized || status.Members["d"].ReplicaID != 4 || !status.Members["a"].Authorized {
+		t.Fatal("未区分历史授权与永久排除", status)
 	}
 }

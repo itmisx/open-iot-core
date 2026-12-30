@@ -98,7 +98,8 @@ react-router 与 react-query（代价各约 40 行与 80 行手写代码），�
 `internal/server` 与 `internal/cluster` 的用例由 `make test-server`、`make test-cluster`
 跑：一条用例一个进程、多路并行（TST-383、TST-393，`TEST_JOBS` 可调），竞态与覆盖率在同一遍里取（TST-387）。单独跑这两档时
 写成一条命令 `make test-race cover-check`，分成两条会把它跑两遍。新增多节点用例前
-先看能否并入已有的那条（TST-388）。跑门禁时别让机器休眠，
+先看能否并入已有的那条（TST-388）。新用例写进同主题的已有测试文件，
+不要为一条用例新建文件；单个文件过千行再按主题拆。跑门禁时别让机器休眠，
 合盖也算（`caffeinate` 拦不住），醒来后红的用例要重跑才作数。并行时超时、
 单独跑正常的用例，加进 `scripts/test-parallel.sh` 的独占清单，**不要放宽
 它的期限**。macOS 上用例数据放在临时内存盘里（TST-386，`TEST_RAMDISK=0` 关掉），
