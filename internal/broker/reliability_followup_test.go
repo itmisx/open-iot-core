@@ -121,7 +121,7 @@ func TestOfflineQueueAccountsPendingBacklog(t *testing.T) {
 	}
 	// 在线积压（PendingQueued）与离线队列合并计入条数上限，否则一个
 	// 恢复中的会话能把上限绕开一倍。
-	if r.b.enqueueOffline(router.SubRef{ClientID: st.ClientID, QoS: 1}, &router.Message{Topic: "t", QoS: 1}) {
+	if r.b.enqueueOffline(router.SubRef{ClientID: st.ClientID, QoS: 1}, &router.Message{Topic: "t", QoS: 1}, nil) {
 		t.Fatal("在线积压没有计入条数上限")
 	}
 	saved, _, err := r.sess.Load(context.Background(), st.ClientID)

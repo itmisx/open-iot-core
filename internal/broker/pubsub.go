@@ -518,6 +518,7 @@ func (b *Broker) route(from *conn, msg *router.Message, pp *packet.Publish) int 
 	shared := b.opt.Router.RouteShared([]byte(msg.Topic))
 
 	n := 0
+	var moved []movedSession
 	for _, ref := range local {
 		// No Local：不把消息投回发布者自己（MQTT-3.8.3.1）。
 		//
@@ -527,7 +528,7 @@ func (b *Broker) route(from *conn, msg *router.Message, pp *packet.Publish) int 
 		if from != nil && ref.NoLocal && ref.ClientID == from.clientID() {
 			continue
 		}
-		if b.deliverTo(ref, msg) {
+		if b.deliverOrTrack(ref, msg, &moved) {
 			n++
 		}
 	}
@@ -551,6 +552,12 @@ func (b *Broker) route(from *conn, msg *router.Message, pp *packet.Publish) int 
 		}
 	}
 	n += b.forward(remote, msg)
+	if len(moved) != 0 {
+		// 本节点就是旧接入节点的情形：没有帧，按同样的内容现造一份。
+		f := b.meshFrame(msg)
+		f.SentTo = remote
+		n += b.relayMoved(moved, f)
+	}
 	return n
 }
 
@@ -590,6 +597,22 @@ func (b *Broker) forwardShared(tg router.Target, msg *router.Message) int {
 	return 1
 }
 
+// meshFrame 把一条在本节点发布的消息装成帧。
+func (b *Broker) meshFrame(msg *router.Message) cluster.Frame {
+	return cluster.Frame{
+		Version:         cluster.FrameVersion,
+		Origin:          b.opt.Node,
+		Seq:             b.meshSeq.Add(1),
+		Topic:           msg.Topic,
+		Payload:         msg.Payload,
+		Props:           msg.Props,
+		QoS:             msg.QoS,
+		Retain:          msg.Retain,
+		ExpiryUnixMs:    msg.ExpiryUnixMs,
+		PublishedUnixMs: b.opt.Now(),
+	}
+}
+
 // forward 把消息交给远端节点（契约 07、阶段 D）。
 //
 // 返回的是「交出去了几个节点」而不是「对端投给了几个订阅者」：
@@ -602,17 +625,8 @@ func (b *Broker) forward(remote []cluster.NodeID, msg *router.Message) int {
 	if len(remote) == 0 || b.opt.Mesh == nil {
 		return 0
 	}
-	frame := cluster.Frame{
-		Version:      cluster.FrameVersion,
-		Origin:       b.opt.Node,
-		Seq:          b.meshSeq.Add(1),
-		Topic:        msg.Topic,
-		Payload:      msg.Payload,
-		Props:        msg.Props,
-		QoS:          msg.QoS,
-		Retain:       msg.Retain,
-		ExpiryUnixMs: msg.ExpiryUnixMs,
-	}
+	frame := b.meshFrame(msg)
+	frame.SentTo = sentTo(remote)
 	if err := b.opt.Mesh.Forward(context.Background(), remote, []cluster.Frame{frame}); err != nil {
 		b.opt.Bus.Emit(&events.Event{
 			Kind: events.KindCluster,
@@ -628,7 +642,8 @@ func (b *Broker) forward(remote []cluster.NodeID, msg *router.Message) int {
 
 // DeliverRemote 投递一批来自其他节点的帧。
 //
-// 只投本地订阅者，**不再转发**：帧已经由发布侧算过一次远端集合，
+// 只投本地订阅者，**不再按路由转发**（唯一的例外是会话已搬走时的定向补转，
+// 它至多一次，见 relay.go）：帧已经由发布侧算过一次远端集合，
 // 这里再转一次就会在两个互相有兴趣的节点之间无限弹（而 Frame.Origin
 // 的存在正是为了让这类环路可被识别——但最省的办法是这条路径根本不转发）。
 func (b *Broker) DeliverRemote(from cluster.NodeID, batch []cluster.Frame) {
@@ -667,10 +682,18 @@ func (b *Broker) DeliverRemote(from cluster.NodeID, batch []cluster.Frame) {
 			// 回传的后果是断开它（见 finishPublish 的说明）。
 			continue
 		}
+		if len(f.Targets) != 0 {
+			b.deliverRelayed(f, msg)
+			continue
+		}
 		local, _ := b.opt.Router.Route([]byte(msg.Topic))
+		var moved []movedSession
 		for _, ref := range local {
 			// 远端来的消息没有本地发布者，No Local 不适用
-			b.deliverTo(ref, msg)
+			b.deliverOrTrack(ref, msg, &moved)
+		}
+		if len(moved) != 0 {
+			b.relayMoved(moved, *f)
 		}
 		for _, tg := range b.opt.Router.RouteShared([]byte(msg.Topic)) {
 			// 远端目标在这条路径上要跳过：帧已经由发布侧算过一次远端
@@ -689,6 +712,12 @@ func (b *Broker) DeliverRemote(from cluster.NodeID, batch []cluster.Frame) {
 // 理由见 finishPublish 的说明。订阅者自己的会话写入失败在这里就地处置：
 // 断开那条连接，让它重连后从存储恢复。
 func (b *Broker) deliverTo(ref router.SubRef, msg *router.Message) bool {
+	return b.deliverOrTrack(ref, msg, nil)
+}
+
+// deliverOrTrack 同 deliverTo，另把「会话已在别的节点上线」记进 moved，由调用方在
+// 一轮投递之后统一补转（CLU-327）。moved 为 nil 表示这条路不补转。
+func (b *Broker) deliverOrTrack(ref router.SubRef, msg *router.Message, moved *[]movedSession) bool {
 	if !b.serviceAllowed() {
 		return false
 	}
@@ -737,7 +766,7 @@ func (b *Broker) deliverTo(ref router.SubRef, msg *router.Message) bool {
 			return true
 		}
 		// 订阅者当前离线：持久会话应入离线队列。
-		return b.enqueueOffline(ref, msg)
+		return b.enqueueOffline(ref, msg, moved)
 	}
 	// 投递同样受 iot:Receive 鉴权约束——订阅时放行不等于此刻仍放行，
 	// 策略可能已变更（PRD AUTH-023 把 Subscribe 与 Receive 分开判定）。
@@ -752,11 +781,22 @@ func (b *Broker) deliverTo(ref router.SubRef, msg *router.Message) bool {
 }
 
 // enqueueOffline 把消息放入离线会话的队列。
-func (b *Broker) enqueueOffline(ref router.SubRef, msg *router.Message) bool {
+func (b *Broker) enqueueOffline(ref router.SubRef, msg *router.Message, moved *[]movedSession) bool {
+	for range maxEnqueueAttempts {
+		if queued, again := b.tryEnqueue(ref, msg, moved); !again {
+			return queued
+		}
+	}
+	b.emitQueueRejected(ref.ClientID)
+	return false
+}
+
+// tryEnqueue 按此刻的会话记录入队一次。again 表示会话在途中换了一代，要重判。
+func (b *Broker) tryEnqueue(ref router.SubRef, msg *router.Message, moved *[]movedSession) (ok, again bool) {
 	ctx := context.Background()
 	st, ok, err := b.opt.Sessions.Load(ctx, ref.ClientID)
 	if err != nil || !ok || st.ExpiryInterval == 0 {
-		return false
+		return false, false
 	}
 	// 过时的本地路由不得往已经归属别的节点的在线会话上追加。
 	//
@@ -765,13 +805,17 @@ func (b *Broker) enqueueOffline(ref router.SubRef, msg *router.Message) bool {
 	// 会去摘掉它——接管广播只 KickClient，碰不到路由表。所以这里记成
 	// 「这一份不是我投的」而不是报错，否则每条匹配的 QoS 1 都会断开
 	// 发布设备（见 finishPublish 的说明）。消息由设备现在所在的那个节点
-	// 负责，发布侧的远端分支已经把它转过去了。
+	// 负责，发布侧的远端分支通常已经把它转过去了；设备恰好在这一帧途中换的
+	// 节点则没有，所以记下来由调用方判断要不要补转（CLU-327）。
 	if st.Owner != "" && st.Owner != b.opt.Node && st.DisconnectUnixMs == 0 {
-		return false
+		if moved != nil && minU8(msg.QoS, ref.QoS) != 0 {
+			*moved = append(*moved, movedSession{ref.ClientID, st.Owner, st.Epoch})
+		}
+		return false, false
 	}
 	if msg.QoS == 0 {
 		// QoS 0 不入队：规范不要求，且会让离线队列被无价值的消息填满。
-		return false
+		return false, false
 	}
 	// 队列有上限（QTA-111）。没有上限的后果不是报错而是慢性的：一台持久
 	// 会话的设备下线后，发给它的每一条 QoS 1 都往队列里堆，占内存也占盘，
@@ -783,7 +827,7 @@ func (b *Broker) enqueueOffline(ref router.SubRef, msg *router.Message) bool {
 	// 第 1、3、4 条"这类空洞出现，而 QoS 1 的使用者通常按顺序处理。
 	// 丢弃由 quota_rejected_total{quota="queued_messages_per_session"} 暴露。
 	if !b.opt.Limiter.Within(quota.QueuedPerSession, len(st.PendingQueued)+len(st.Queued)+1) {
-		return false
+		return false, false
 	}
 	// 上限由存储在插入的同一个事务里按权威总量复查（在线积压与离线队列
 	// 合并计数）。上面这次快照判定只是提前拒绝与指标的快路径。
@@ -795,19 +839,25 @@ func (b *Broker) enqueueOffline(ref router.SubRef, msg *router.Message) bool {
 	//
 	// 负载在这里先拷一份：msg.Payload 别名的是发布者连接的读缓冲（零拷贝
 	// 解码），而 Store 是可插拔接口，不能指望每个实现都自己拷。
-	err = b.opt.Sessions.AppendQueuedBounded(ref.ClientID, session.QueuedMsg{
+	limit := b.opt.Limiter.Limit(quota.QueuedPerSession)
+	queued := session.QueuedMsg{
 		QoS: minU8(msg.QoS, ref.QoS), Retain: msg.Retain, Topic: msg.Topic,
 		Payload:      append([]byte(nil), msg.Payload...),
 		Props:        append([]byte(nil), msg.Props...),
 		ExpiryUnixMs: msg.ExpiryUnixMs,
-	}, b.opt.Limiter.Limit(quota.QueuedPerSession), st.Epoch)
+	}
+	err = b.opt.Sessions.AppendQueuedBounded(ref.ClientID, queued, limit, st.Epoch)
 	if err != nil {
 		// 入不进去的两种成因在存储层合并成了同一个 ErrQueuedFull：队列真的
 		// 满了，以及这个 clientId 的 epoch 在我们读完之后被一次重连推高了。
-		// 后者说明设备此刻正在上线，消息该走在线投递；两者都不是发布者的
-		// 问题，所以一律记成「这一份没入队」。
+		// 后者说明设备正在上线，要按新的一代重判——可能该在本节点再入一次，
+		// 也可能已经归了别的节点；当成队列满就是丢消息（CLU-327）。
+		if errors.Is(err, session.ErrQueuedFull) &&
+			b.reloadAfterReject(st, limit, queued) {
+			return false, true
+		}
 		b.emitQueueRejected(ref.ClientID)
-		return false
+		return false, false
 	}
 	// CONNECT 可能正好在这次追加在途期间完成了它那次领取。提交之后重查
 	// 一次在线状态并触发领取，免得这条消息滞留到下一次重连才被看到；
@@ -815,7 +865,7 @@ func (b *Broker) enqueueOffline(ref router.SubRef, msg *router.Message) bool {
 	if target := b.lookup(ref.ClientID); target != nil && target.acked.Load() && target.closedRC.Load() == 0 {
 		target.flushQueued()
 	}
-	return true
+	return true, false
 }
 
 // messageExpiryRemaining 算出一条消息还剩多少秒可活，并报告它是否还活着。

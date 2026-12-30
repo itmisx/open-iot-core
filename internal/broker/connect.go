@@ -476,6 +476,7 @@ func (c *conn) handleConnect(ctx context.Context, cp *packet.Connect) error {
 	// 先重投再刷队列：在途的那些已经占着接收窗口，队列里的要等窗口有空位。
 	if present {
 		c.replaySubscriptions(st)
+		c.retryState().routesAtMs.Store(c.b.opt.Now())
 		c.seedInboundQuota()
 		c.redeliverInflight()
 		c.flushQueued()

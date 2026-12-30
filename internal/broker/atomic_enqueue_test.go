@@ -41,7 +41,7 @@ func TestConcurrentOfflineLimitIsAtomic(t *testing.T) {
 	for i := 0; i < 2; i++ {
 		go func() {
 			result <- r.b.enqueueOffline(router.SubRef{ClientID: st.ClientID, QoS: 1},
-				&router.Message{Topic: "t", QoS: 1, Payload: []byte("accepted")})
+				&router.Message{Topic: "t", QoS: 1, Payload: []byte("accepted")}, nil)
 		}()
 	}
 	first, second := <-result, <-result

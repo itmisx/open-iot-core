@@ -281,6 +281,7 @@ func cloneMeshFrames(batch []Frame) ([]Frame, int) {
 		out[i] = batch[i]
 		out[i].Payload = append([]byte(nil), batch[i].Payload...)
 		out[i].Props = append([]byte(nil), batch[i].Props...)
+		out[i].SentTo = append([]NodeID(nil), batch[i].SentTo...)
 		bytes += meshFrameBytes(out[i])
 	}
 	return out, bytes
@@ -289,7 +290,14 @@ func cloneMeshFrames(batch []Frame) ([]Frame, int) {
 func meshFrameBytes(f Frame) int {
 	// 64 字节覆盖固定字段与 gob 编码开销。限制的目的是给内存
 	// 一个保守上界，不是预测精确线上字节数。
-	return 64 + len(f.Topic) + len(f.Payload) + len(f.Props) + len(f.Share) + len(f.Filter)
+	n := 64 + len(f.Topic) + len(f.Payload) + len(f.Props) + len(f.Share) + len(f.Filter)
+	for _, id := range f.SentTo {
+		n += len(id)
+	}
+	for _, id := range f.Targets {
+		n += len(id)
+	}
+	return n
 }
 
 func (t *MeshTransport) enqueue(node NodeID, frames []Frame, bytes int) error {

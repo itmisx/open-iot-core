@@ -14,6 +14,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -31,19 +32,37 @@ import (
 // 追平循环，只是多数派恰好是一个人。三个进程的那套在
 // tests/cluster/run.sh，不进门禁（要 openssl，要等选举）。
 
+var (
+	freeAddrMu   sync.Mutex
+	freeAddrSeen = map[string]bool{}
+)
+
 // freeAddr 取一个当前空闲的本地地址。
 //
 // 复制组的监听地址要写进投票者名单，所以不能用 :0 让内核挑——
 // 名单里必须是别人能拨过来的那个地址。
+//
+// 发过的端口不再发第二次：端口在监听关闭后立刻归还系统，Linux 会把刚还回去的
+// 那个又分出来，两个节点拿到同一个地址就起不来（CI 上撞过，与 internal/cluster
+// 里那份同一个道理）。
 func freeAddr(t *testing.T) string {
 	t.Helper()
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
+	freeAddrMu.Lock()
+	defer freeAddrMu.Unlock()
+	for range 64 {
+		ln, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		addr := ln.Addr().String()
+		_ = ln.Close()
+		if !freeAddrSeen[addr] {
+			freeAddrSeen[addr] = true
+			return addr
+		}
 	}
-	addr := ln.Addr().String()
-	_ = ln.Close()
-	return addr
+	t.Fatal("连续 64 次都拿到已经用过的端口")
+	return ""
 }
 
 // mintReplicationPKI 签一条复制用的信任链。

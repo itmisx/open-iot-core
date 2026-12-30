@@ -256,6 +256,8 @@ type Broker struct {
 	// meshSeq 给转发出去的帧编号。(Origin, Seq) 是跨节点的顺序来源
 	// （契约 08 禁止用墙上时钟排序）。
 	meshSeq atomic.Uint64
+	// relaySeen 压住稳态下的重复补转（CLU-327）。
+	relaySeen relaySeen
 
 	// willMu 保护 pendingWills。单独一把锁而不是复用 mu：遗嘱定时器的
 	// 回调要在持锁时核对 epoch，而 mu 在连接登记的热路径上。

@@ -129,6 +129,9 @@ type connRetryState struct {
 	sent map[uint16]bool
 	// pending 表示还有在途记录因窗口已满而没发出去，等确认腾位置后补发。
 	pending atomic.Bool
+	// routesAtMs 是恢复的订阅装进路由表的时刻，0 表示还没装。补转来的帧靠它
+	// 判断是否已经由正常那条路投过（CLU-327）。
+	routesAtMs atomic.Int64
 	// sessionWriteMu 是本连接的会话写入门，见 enterSessionWrite。它不
 	// 保护任何状态，只用来给「旧连接的写入」与「新连接登记之后的删除」
 	// 排序（MQTT-142、MQTT-144）。

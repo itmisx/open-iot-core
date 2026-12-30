@@ -9,6 +9,7 @@ import (
 	"net"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -280,6 +281,50 @@ func TestNodeDrainHandsOffOfflineSubscriptions(t *testing.T) {
 				t.Fatal(rc)
 			}
 		}
+	}
+
+	// 帧还在去旧接入节点的路上，设备已在另一个节点重连（CLU-327、TST-402）。平时
+	// 这个窗口只有几毫秒，所以把帧拦在 c 的收帧入口，等设备在 a 上线再放行。第二轮
+	// 让 a 上先有别的订阅者：a 收到过这一帧，但那时设备还没连上来。
+	for i, other := range []bool{false, true} {
+		id := fmt.Sprintf("handoff-moving-%d", i)
+		topicName, cert := "handoff/"+id+"/m", issue(id)
+		c := connect("c", id, cert, false, nil)
+		if code := c.subscribe("handoff/" + id + "/#"); code.IsError() {
+			t.Fatal(code)
+		}
+		c.send(&packet.Disconnect{})
+		c.expectClosed(5 * time.Second)
+		wait("设备的离线订阅兴趣未到达 b", interested("b", topicName, "c"))
+		if other {
+			w := connect("a", "handoff-other", issue("handoff-other"), false, nil)
+			if code := w.subscribe("handoff/" + id + "/+"); code.IsError() {
+				t.Fatal(code)
+			}
+			wait("另一个订阅者的兴趣未到达 b", interested("b", topicName, "a"))
+			defer w.nc.Close()
+		}
+		arrived, release := make(chan struct{}), make(chan struct{})
+		var once sync.Once
+		rigs["c"].s.mesh.OnReceive(func(from cluster.NodeID, batch []cluster.Frame) {
+			once.Do(func() { close(arrived); <-release })
+			rigs["c"].s.brk.DeliverRemote(from, batch)
+		})
+		if rc := pub.publish(topicName, "in-flight", packet.QoS1); rc.IsError() {
+			t.Fatal(rc)
+		}
+		<-arrived
+		c = connect("a", id, cert, true, nil)
+		close(release)
+		m, err := c.recv()
+		if p, ok := m.(*packet.Publish); err != nil || !ok || string(p.Payload) != "in-flight" {
+			t.Fatalf("a 上另有订阅者=%v：在途消息丢失: %+v %v", other, m, err)
+		} else {
+			c.send(&packet.Ack{Kind: packet.PUBACK, PacketID: p.PacketID})
+		}
+		c.send(&packet.Disconnect{})
+		awaitServerClose(t, c, 15*time.Second)
+		rigs["c"].s.mesh.OnReceive(rigs["c"].s.brk.DeliverRemote)
 	}
 	publish()
 	shutdownCert := issue("handoff-shutdown") // d 停掉之后 issue 等不到它追平

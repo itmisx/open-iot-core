@@ -25,7 +25,13 @@ type Frame struct {
 	// ExpiryUnixMs 在跨节点排队与投递时保持同一过期截止时间；0 表示不过期。
 	ExpiryUnixMs int64
 	// Targets 可选：发送侧已确定的目标 clientId。为空时由接收侧按本地订阅匹配。
+	// 非空的帧是旧接入节点补转来的，接收侧不得再转（CLU-327）。
 	Targets []string
+	// SentTo 是发布节点把这一帧发给了哪些节点；空表示只发给了接收方。
+	// PublishedUnixMs 是发布时刻，0 表示来自不带这两项的旧版本。两者只供补转
+	// 判断对方是否已有这条消息，不参与排序（契约 08）。
+	SentTo          []NodeID
+	PublishedUnixMs int64
 	// Share 与 Filter 非空时，这一帧是投给某个**共享订阅组**的
 	// （MQTT-116）：接收侧只在自己的本地成员里选一个投，不再做跨节点
 	// 选取。否则两个各自有成员的节点会把同一条消息来回推——而共享订阅

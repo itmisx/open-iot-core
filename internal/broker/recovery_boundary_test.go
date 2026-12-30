@@ -83,23 +83,17 @@ func TestOfflineAppendAcrossRecovery(t *testing.T) {
 	resumed.connect("review-late", false)
 	syncConn(resumed)
 	release()
-	// 迟到的追加带着旧 epoch，存储必须拒绝它（否则会追加到一个已经被
-	// 重连接管的会话上）。对发布者只是「这一份没入队」——订阅者侧的结果
-	// 不回传，见 conn.finishPublish 的说明。
-	if queued := <-result; queued {
-		t.Fatal("带旧 epoch 的离线追加本该被拒")
-	}
-	// 同一条消息对现在已在线的那条连接重投，走的是在线投递。
-	if !r.b.deliverTo(router.SubRef{ClientID: "review-late", QoS: 1},
-		&router.Message{Topic: "review/t", QoS: 1, Payload: []byte("late")}) {
-		t.Fatal("在线投递失败")
+	// 迟到的追加带着旧 epoch，存储必须拒绝它；broker 随后按新的一代重判并重新
+	// 入队，设备不靠重发就要收到，而且只收到一次（CLU-327）。
+	if queued := <-result; !queued {
+		t.Fatal("恢复期间迟到的消息被丢掉了")
 	}
 	late := recvPublish(resumed)
 	if string(late.Payload) != "late" {
 		t.Fatalf("late append was not delivered: %q", late.Payload)
 	}
 	resumed.send(&packet.Ack{Kind: packet.PUBACK, PacketID: late.PacketID})
-	syncConn(resumed)
+	syncConn(resumed) // 读到的下一个报文必须是 PINGRESP：没有第二份。
 	saved, _, _ := r.sess.Load(context.Background(), "review-late")
 	if len(saved.Queued)+len(saved.PendingQueued)+len(saved.Inflight) != 0 {
 		t.Fatalf("late append did not drain: %+v", saved)
@@ -233,7 +227,7 @@ func TestOfflineAdmissionForRemoteOwner(t *testing.T) {
 	msg := &router.Message{Topic: "t", QoS: 1, Payload: []byte("offline")}
 	// 会话归属别的节点但**已断开**：入队是安全的，围栏保护并发的恢复
 	// （恢复会在领取队列之前先推高 epoch）。
-	if !r.b.enqueueOffline(ref, msg) {
+	if !r.b.enqueueOffline(ref, msg, nil) {
 		t.Fatal("归属远端但已断开的会话本该可以入队")
 	}
 	st.Epoch = 2
@@ -248,7 +242,7 @@ func TestOfflineAdmissionForRemoteOwner(t *testing.T) {
 	// 设备换节点之后本节点没有任何位置会去摘掉它。所以判据只是「这一份
 	// 不是我投的」：回错误会让每条匹配的 QoS 1 都断开发布设备（曾有一版
 	// 如此，见 conn.finishPublish 的说明）。
-	if r.b.enqueueOffline(ref, msg) {
+	if r.b.enqueueOffline(ref, msg, nil) {
 		t.Fatal("过时的本地路由不该往已在别处上线的会话追加")
 	}
 }
