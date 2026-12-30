@@ -273,3 +273,30 @@ func TestShardLayoutsRejectUnsupportedIdentityState(t *testing.T) {
 		})
 	}
 }
+
+// 缓存只按原文命中：布局变了必须立刻看到新内容，坏记录既不能返回也不能留下
+// （CLU-325）。认错一次就是拿旧的围栏或接入资格去续服务许可。
+func TestSharedLayoutRecordFollowsRawBytes(t *testing.T) {
+	_, raw, _ := policyFixture(t)
+	s := &Server{}
+	first, err := s.sharedLayoutRecord(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if again, err := s.sharedLayoutRecord(bytes.Clone(raw)); err != nil || again != first {
+		t.Fatal("同一份原文重复解析", err)
+	}
+	fenced, err := planNodeFenceRecord(raw, "a")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if next, err := s.sharedLayoutRecord(fenced); err != nil || next.FencedNodes["a"] == 0 {
+		t.Fatal("布局变化后仍返回旧记录", err)
+	}
+	if _, err := s.sharedLayoutRecord([]byte("{}")); err == nil {
+		t.Fatal("无效布局被接受")
+	}
+	if back, err := s.sharedLayoutRecord(raw); err != nil || back.FencedNodes["a"] != 0 {
+		t.Fatal("换回旧原文却返回了别的记录", err)
+	}
+}

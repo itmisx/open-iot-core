@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/itmisx/open-iot-core/internal/cluster"
@@ -102,24 +103,25 @@ const placementRoundBudget = 30 * time.Second
 // runPlacementReconcile 在设备监听就绪前也运行；否则新节点会等待一个只有
 // 就绪后才启动的控制器。尚无目标时不增加元数据读屏障或网络流量。
 func (s *Server) runPlacementReconcile(ctx context.Context) {
-	ticker := time.NewTicker(time.Second)
-	defer ticker.Stop()
+	var pacer controlPacer
+	readLayout := func() ([]byte, error) { return s.kv.Get(shardLayoutKey) }
 	last := make(map[string]string)
 	routingTurn := make(map[string]bool)
 	for {
-		select {
-		case <-ctx.Done():
+		if !pacer.wait(ctx, readLayout) {
 			return
-		case <-ticker.C:
 		}
 		raw, err := s.kv.Get(shardLayoutKey)
 		if err != nil {
 			continue
 		}
+		pacer.begin(raw)
 		var record shardLayoutsRecord
 		if err := json.Unmarshal(raw, &record); err != nil {
 			continue
 		}
+
+		active := false
 
 		if len(record.FencedNodes) != 0 && s.shadowShards.Load() != nil {
 			attempt, cancel := context.WithTimeout(ctx, 5*time.Second)
@@ -168,6 +170,7 @@ func (s *Server) runPlacementReconcile(ctx context.Context) {
 			if len(record.FencedNodes) == 0 && !s.repl.IsLeader() && !group.HasMigrationLeader() {
 				continue
 			}
+			active = true
 			var progress []cluster.ReplicaProgress
 			// 副本推进和全组交接各自可能用完本轮预算。元数据 leader
 			// 交替执行两种工作，避免总在推进后检查路由而永久饥饿；
@@ -188,6 +191,12 @@ func (s *Server) runPlacementReconcile(ctx context.Context) {
 				progress = group.AdvanceReplicas(attempt, state)
 			}
 			cancel()
+			// 两种工作交替执行，须各自与自己的上一次比，否则每轮都像有变化。
+			var steps strings.Builder
+			for _, p := range progress {
+				steps.WriteString(controlStepState(fmt.Sprintf("%d/%s", p.Shard, p.Step), p.Replica, p.Error != ""))
+			}
+			pacer.observe(fmt.Sprintf("%s/%t", name, doRouting), steps.String())
 			reportCtx, reportCancel := context.WithTimeout(ctx, time.Second)
 			if err := s.persistPlacementObservation(reportCtx, name, state, progress); err != nil {
 				s.log.Warn("保存迁移观测失败", "组", name, "错误", err)
@@ -204,6 +213,7 @@ func (s *Server) runPlacementReconcile(ctx context.Context) {
 				last[key] = p.Error
 			}
 		}
+		pacer.end(active)
 	}
 }
 

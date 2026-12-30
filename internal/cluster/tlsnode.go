@@ -125,6 +125,8 @@ type TLSGroup struct {
 	reqTO time.Duration
 	// pool 是 markOwn 连接的池子（CLU-038）。见 peerpool.go。
 	pool peerPool
+	// controlPool 只给幂等的控制请求用，与写 RPC 互不拖累（CLU-324）。
+	controlPool peerPool
 	// ownAccepted 是入站的 markOwn 连接计数，见 intake 里的说明。
 	ownAccepted   atomic.Int64
 	draining      atomic.Bool
@@ -534,6 +536,7 @@ func (g *TLSGroup) Close() error {
 			_ = dt.Close()
 		}
 		g.pool.closeAll()
+		g.controlPool.closeAll()
 		if g.ln != nil {
 			if cerr := g.ln.Close(); err == nil {
 				err = cerr
@@ -1092,6 +1095,8 @@ func (g *TLSGroup) members() []Member {
 
 // StopMemberReads 叫停在途与之后的成员读，由节点关闭时调用（CLU-322）。
 //
+// 只管读，不要扩大到提案：这时对端转来的离线消息可能还在入队，取消就是丢消息。
+//
 // 读成员表要多数派。失去多数派时每次都等满期限，而后台循环里到处都在读，
 // 关闭就得把它们逐个等完。叫停之后回最近一次读到的列表，不回启动配置：后加入
 // 的节点的配置里只有它自己，退回去会让关闭期间的帧（遗嘱）找不到对端地址。
@@ -1380,20 +1385,13 @@ func (g *TLSGroup) forwardShardStatusAt(ctx context.Context, to NodeID, addr str
 	// leader 状态是冷路径幂等查询，不应使用为共识提案预留的
 	// applyTO+dialTO 长超时。故障后首个放置副本通常恰好是旧 leader，
 	// 若让它的半开连接占满 10 秒，后面已健康的副本根本没机会回答。
-	// 冷路径也刻意不复用池中旧代连接：正常写 RPC 可能还在那条连接
-	// 上等模糊结果，leader 发现若再依赖它就形成循环等待。一次性
-	// mTLS 探测只在缓存缺失/故障时发生，稳态写路径仍是零额外握手。
+	// 也刻意不用写 RPC 那个连接池：正常写可能还在那条连接上等模糊结果，
+	// leader 发现若再依赖它就形成循环等待。它走控制连接池，因为没有副本的
+	// 节点每个就绪周期都要探测，每次新握手会成为常驻开销（CLU-324）。
 	if addr == "" {
 		return 0, false, ErrNoQuorum
 	}
-	pc, err := g.dialOwnContext(ctx, to, addr)
-	if err != nil {
-		return 0, false, ErrNoQuorum
-	}
-	defer pc.close()
-	stop := context.AfterFunc(ctx, pc.close)
-	defer stop()
-	resp, err := pc.exchange(&wireMsg{
+	resp, err := g.controlExchange(ctx, to, addr, &wireMsg{
 		Kind: wireShardStatusKind, From: string(g.id), Shard: shard,
 	}, g.dialTO)
 	if err != nil {

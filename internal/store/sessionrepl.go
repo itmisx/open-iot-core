@@ -250,7 +250,7 @@ func (r *ReplicatedSessionStore) Delete(_ context.Context, clientID string,
 //
 // 返回的条数是本节点这一轮各分片清掉的总数。中途失败时返回已清掉的
 // 条数与那个错误：清理是幂等的，下一轮会把剩下的补上。
-func (r *ReplicatedSessionStore) Expire(_ context.Context, nowUnixMs int64) (int, error) {
+func (r *ReplicatedSessionStore) Expire(ctx context.Context, nowUnixMs int64) (int, error) {
 	total := 0
 	for _, shard := range r.prop.ShardIDs() {
 		data, err := r.encodeSessionCommand(&sessionCmd{
@@ -259,13 +259,39 @@ func (r *ReplicatedSessionStore) Expire(_ context.Context, nowUnixMs int64) (int
 		if err != nil {
 			return total, err
 		}
-		n, perr := r.prop.ProposeShard(shard, data)
+		n, perr := r.proposeAbandonable(ctx, shard, data)
 		if perr != nil {
 			return total, perr
 		}
 		total += int(n)
 	}
 	return total, nil
+}
+
+// proposeAbandonable 提案，但 ctx 取消后不再等结果（CLU-326）。
+//
+// 只给过期清理用：没有多数派时一次提案要等满期限，节点关闭会被它拖住。放弃的是
+// 等待而不是命令，它可能仍会提交，所以只有幂等且没人依赖结果的命令才能这样做。
+// 不在分片组里统一取消：同一条路上还有对端转来的离线消息，取消就是丢消息。
+func (r *ReplicatedSessionStore) proposeAbandonable(ctx context.Context, shard uint64, data []byte) (uint64, error) {
+	if err := ctx.Err(); err != nil {
+		return 0, err
+	}
+	type result struct {
+		n   uint64
+		err error
+	}
+	done := make(chan result, 1)
+	go func() {
+		n, err := r.prop.ProposeShard(shard, data)
+		done <- result{n, err}
+	}()
+	select {
+	case res := <-done:
+		return res.n, res.err
+	case <-ctx.Done():
+		return 0, ctx.Err()
+	}
 }
 
 // AppendQueued 把入队提进复制日志。

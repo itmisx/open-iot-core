@@ -178,23 +178,23 @@ func (s *Server) quiesceExcludedNode(ctx context.Context) error {
 // 退役控制器独立于数据迁移：不可达节点的排空 RPC 或串行成员操作
 // 不能占住分片推进循环。两者仍通过复制布局 CAS 与排除记录协调。
 func (s *Server) runRetirementReconcile(ctx context.Context) {
-	ticker := time.NewTicker(time.Second)
-	defer ticker.Stop()
+	var pacer controlPacer
+	readLayout := func() ([]byte, error) { return s.kv.Get(shardLayoutKey) }
 	last := make(map[string]string)
 	for {
-		select {
-		case <-ctx.Done():
+		if !pacer.wait(ctx, readLayout) {
 			return
-		case <-ticker.C:
 		}
 		raw, err := s.kv.Get(shardLayoutKey)
 		if err != nil {
 			continue
 		}
+		pacer.begin(raw)
 		var record shardLayoutsRecord
 		if err := json.Unmarshal(raw, &record); err != nil {
 			continue
 		}
+		active := false
 		if s.repl.IsLeader() && (len(record.ExcludedNodes) != 0 || len(placementPolicy(record).Draining) != 0) {
 			// 权威读取失败时不作任何完成推断，下一轮重新查询。
 			readCtx, readCancel := context.WithTimeout(ctx, 5*time.Second)
@@ -203,6 +203,7 @@ func (s *Server) runRetirementReconcile(ctx context.Context) {
 			for _, member := range members {
 				if !record.ExcludedNodes[member.ID] {
 					if placementPolicy(record).Draining[member.ID] {
+						active = true
 						attempt, cancel := context.WithTimeout(ctx, 5*time.Second)
 						// Existing exclusion checks all data groups are stable and no
 						// longer own this identity. A drain is not completion proof.
@@ -211,6 +212,7 @@ func (s *Server) runRetirementReconcile(ctx context.Context) {
 					}
 					continue
 				}
+				active = true
 				attempt, cancel := context.WithTimeout(ctx, 5*time.Second)
 				err := s.finishNodeRetirement(attempt, member.ID)
 				cancel()
@@ -225,6 +227,7 @@ func (s *Server) runRetirementReconcile(ctx context.Context) {
 				}
 			}
 		}
+		pacer.end(active)
 	}
 }
 

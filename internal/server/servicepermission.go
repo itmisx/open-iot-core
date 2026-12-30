@@ -2,7 +2,6 @@ package server
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"time"
 
@@ -32,29 +31,26 @@ func (s *Server) renewServicePermission(timeout time.Duration) error {
 	if err == nil && s.servicePermit != nil {
 		raw, readErr := s.kv.Get(shardLayoutKey)
 		err = readErr
+		var record *shardLayoutsRecord
 		if err == nil {
-			_, err = decodeShardLayouts(raw)
+			record, err = s.sharedLayoutRecord(raw)
 		}
 		if err == nil {
-			var record shardLayoutsRecord
-			err = json.Unmarshal(raw, &record)
-			if err == nil {
-				node := cluster.NodeID(s.mf.NodeID)
-				s.dataAccessAllowed.Store(remoteAccessAdmission(record, node, s.cfg.Cluster.Replication.Replicas[s.mf.NodeID]))
-				if s.meshFence != nil {
-					s.installMeshFence(record)
-				}
-				if record.FencedNodes[node] != 0 {
-					s.servicePermit.revoke()
-				} else if !s.servicePermit.confirm(attempt) && !record.ExcludedNodes[node] {
-					// 计划退役的节点**不在这里撤销**，由排空那一步停完设备面
-					// 再撤（CLU-315）：在这里撤，写出检查会把
-					// 随后的 DISCONNECT 一起拦掉，设备只看到连接被掐断。它在
-					// 排空应答之前不会被移出成员，所以推迟撤销不放松互斥；
-					// 失联时续不上，照样按期限失效。排空之后 confirm 必然
-					// 失败，那是预期终态而不是错误。
-					err = errors.New("server: 多数派服务许可确认已过期或撤销")
-				}
+			node := cluster.NodeID(s.mf.NodeID)
+			s.dataAccessAllowed.Store(remoteAccessAdmission(*record, node, s.cfg.Cluster.Replication.Replicas[s.mf.NodeID]))
+			if s.meshFence != nil {
+				s.installMeshFence(*record)
+			}
+			if record.FencedNodes[node] != 0 {
+				s.servicePermit.revoke()
+			} else if !s.servicePermit.confirm(attempt) && !record.ExcludedNodes[node] {
+				// 计划退役的节点**不在这里撤销**，由排空那一步停完设备面
+				// 再撤（CLU-315）：在这里撤，写出检查会把
+				// 随后的 DISCONNECT 一起拦掉，设备只看到连接被掐断。它在
+				// 排空应答之前不会被移出成员，所以推迟撤销不放松互斥；
+				// 失联时续不上，照样按期限失效。排空之后 confirm 必然
+				// 失败，那是预期终态而不是错误。
+				err = errors.New("server: 多数派服务许可确认已过期或撤销")
 			}
 		}
 	}

@@ -227,22 +227,8 @@ func (g *TLSGroup) exchangeReplicaControlRequest(ctx context.Context, to NodeID,
 	if addr == "" {
 		return nil, ErrNotMember
 	}
-	pc, err := g.dialOwn(to, addr)
+	resp, err := g.controlExchange(ctx, to, addr, &wireMsg{Kind: wireReplicaControlKind, From: string(g.id), Shard: shard, Data: raw}, g.reqTO)
 	if err != nil {
-		return nil, err
-	}
-	defer pc.close()
-	// 控制面低频独立连接，取消时只关本次连接，不打断设备提案。
-	stop := context.AfterFunc(ctx, pc.close)
-	defer stop()
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
-	resp, err := pc.exchange(&wireMsg{Kind: wireReplicaControlKind, From: string(g.id), Shard: shard, Data: raw}, g.reqTO)
-	if err != nil {
-		if ctx.Err() != nil {
-			return nil, ctx.Err()
-		}
 		return nil, err
 	}
 	return resp.Data, errFromWire(resp)

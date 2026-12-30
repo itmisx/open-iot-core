@@ -236,23 +236,27 @@ func (s *Server) requestPlacementDrain(ctx context.Context, id cluster.NodeID, e
 // Separate from replica migration and retirement: a slow capability probe must
 // not stop an already committed migration or wait behind a draining socket.
 func (s *Server) runAutomaticPlacement(ctx context.Context) {
-	ticker := time.NewTicker(time.Second)
-	defer ticker.Stop()
+	// 只借用「布局一变就醒」：迁移刚落定或策略刚改时不必再等一个周期。
+	// 本循环没有要逐步推进的工作，其余时候保持空闲间隔。
+	var pacer controlPacer
+	readLayout := func() ([]byte, error) { return s.kv.Get(shardLayoutKey) }
 	var observed string
 	var since time.Time
 	for {
-		select {
-		case <-ctx.Done():
+		if !pacer.wait(ctx, readLayout) {
 			return
-		case <-ticker.C:
 		}
+		raw, err := readLayout()
+		if err == nil {
+			pacer.begin(raw)
+		}
+		pacer.end(false)
 		if !s.repl.IsLeader() {
 			observed = ""
 			s.observeAutomaticPlacement("standby", nil)
 			continue
 		}
 		// Manual clusters retain the previous idle path without quorum traffic.
-		raw, err := s.kv.Get(shardLayoutKey)
 		var record shardLayoutsRecord
 		if err != nil || json.Unmarshal(raw, &record) != nil {
 			continue

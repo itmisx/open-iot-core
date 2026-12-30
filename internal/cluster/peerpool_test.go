@@ -1,6 +1,7 @@
 package cluster
 
 import (
+	"context"
 	"errors"
 	"net"
 	"sync/atomic"
@@ -313,5 +314,50 @@ func TestShadowWriteCarriesAuthenticatedSource(t *testing.T) {
 	raw, err := groups["a"].ForwardShadowWrite("b", []byte(`{"source":"forged"}`))
 	if err != nil || string(raw) != `a:{"source":"forged"}` {
 		t.Fatal(string(raw), err)
+	}
+}
+
+// 控制请求复用自己的连接池（CLU-324）。没有副本的节点每个就绪周期都要探测远端
+// 分片，每次新握手会成为常驻开销；而复用的连接失效时必须当场换新的，否则对端每
+// 重启一次，就绪探测就多误报一轮。
+func TestControlExchangeReusesConnectionAndRecoversFromDeadOne(t *testing.T) {
+	groups, _ := newTLSPair(t)
+	a, b := groups["a"], groups["b"]
+	addr := a.addrOf("b")
+	ask := func(ctx context.Context) error {
+		_, err := a.controlExchange(ctx, "b", addr, &wireMsg{
+			Kind: wireShardStatusKind, From: "a", Shard: shardSessionBase}, 2*time.Second)
+		return err
+	}
+	before := b.ownAccepted.Load()
+	for i := 0; i < 50; i++ {
+		if err := ask(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if got := b.ownAccepted.Load() - before; got != 1 {
+		t.Fatalf("50 次控制问答用了 %d 条连接，期望 1", got)
+	}
+	idle := func() []*peerConn {
+		a.controlPool.mu.Lock()
+		defer a.controlPool.mu.Unlock()
+		return append([]*peerConn(nil), a.controlPool.idle["b"]...)
+	}
+	for _, pc := range idle() {
+		_ = pc.c.Close()
+	}
+	if err := ask(context.Background()); err != nil {
+		t.Fatalf("池里的连接失效后没有换新连接: %v", err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if err := ask(ctx); err == nil {
+		t.Fatal("已取消的请求返回成功")
+	}
+	// 被取消时关掉的连接不得还回池里。
+	for _, pc := range idle() {
+		if _, err := pc.exchange(&wireMsg{Kind: wireShardStatusKind, From: "a", Shard: shardSessionBase}, 2*time.Second); err != nil {
+			t.Fatalf("池里留着一条死连接: %v", err)
+		}
 	}
 }

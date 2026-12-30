@@ -1147,3 +1147,31 @@ func mustEncodeSessionCmd(t *testing.T, cmd *sessionCmd) []byte {
 	}
 	return data
 }
+
+// 没有多数派时提案会等满期限，过期清理被取消后必须立即返回，也不再碰后面的分片
+// （CLU-326）。逐片等完曾让节点关闭超过 15 秒。
+func TestReplicatedExpireStopsWaitingOnCancel(t *testing.T) {
+	prop := &gatedSessionProposer{entered: make(chan string, 2), release: make(chan struct{})}
+	defer close(prop.release)
+	r := NewReplicatedSessionStore(NewSessionStore(NewMemKV()), prop)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done := make(chan error, 1)
+	go func() { _, err := r.Expire(ctx, 1); done <- err }()
+	<-prop.entered
+	cancel()
+	select {
+	case err := <-done:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("取消后返回 %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("取消之后过期清理仍在等提案")
+	}
+	if _, err := r.Expire(ctx, 1); !errors.Is(err, context.Canceled) {
+		t.Fatalf("已取消时返回 %v", err)
+	}
+	if n := len(prop.entered); n != 0 {
+		t.Fatalf("已取消时仍提交了 %d 条提案", n)
+	}
+}

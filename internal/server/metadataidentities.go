@@ -45,14 +45,8 @@ func (s *Server) resolveMetadataIdentity(ctx context.Context, replica uint64) (c
 	if err != nil {
 		return "", err
 	}
-	if _, err := decodeShardLayouts(raw); err != nil {
-		return "", err
-	}
-	var record shardLayoutsRecord
-	if err := json.Unmarshal(raw, &record); err != nil {
-		return "", err
-	}
-	if err := validateMetadataIdentities(record); err != nil {
+	record, err := s.sharedLayoutRecord(raw)
+	if err != nil {
 		return "", err
 	}
 	for id, n := range record.MetadataIdentities {

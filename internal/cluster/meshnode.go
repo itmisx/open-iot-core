@@ -552,5 +552,6 @@ func (g *TLSGroup) RemoveMember(id NodeID) error {
 	// 不丢也不会错——地址比对与空闲淘汰最终都会清掉它——但一个已经被
 	// 移出成员的节点不该还占着本节点的文件描述符与它那侧的一个协程。
 	g.pool.drop(id)
+	g.controlPool.drop(id)
 	return nil
 }

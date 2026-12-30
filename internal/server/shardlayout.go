@@ -1,6 +1,7 @@
 package server
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -36,6 +37,32 @@ type shardLayoutsRecord struct {
 	Version            int                                   `json:"version"`
 	Groups             map[string]*cluster.ShardLayout       `json:"groups"`
 	States             map[string]cluster.PlacementState     `json:"states,omitempty"`
+}
+
+// sharedLayout 是最近一次校验通过的布局记录，按原文匹配。
+type sharedLayout struct {
+	raw    []byte
+	record shardLayoutsRecord
+}
+
+// sharedLayoutRecord 返回校验过的布局记录，原文没变就不重新解析（CLU-325）。
+//
+// 成员身份反查与服务许可续约每个周期都要读它，而布局几乎不变。权威性不受影响：
+// 原文仍由调用方每次从冷层取，这里只省掉对同一份字节的重复解析。
+// 返回值由多个协程共用，**只许读**；要改就自己解析一份。
+func (s *Server) sharedLayoutRecord(raw []byte) (*shardLayoutsRecord, error) {
+	if cached := s.sharedLayout.Load(); cached != nil && bytes.Equal(cached.raw, raw) {
+		return &cached.record, nil
+	}
+	if _, err := decodeShardLayouts(raw); err != nil {
+		return nil, err
+	}
+	fresh := &sharedLayout{raw: bytes.Clone(raw)}
+	if err := json.Unmarshal(raw, &fresh.record); err != nil {
+		return nil, err
+	}
+	s.sharedLayout.Store(fresh)
+	return &fresh.record, nil
 }
 
 func decodeShardLayouts(raw []byte) (map[string]*cluster.ShardLayout, error) {

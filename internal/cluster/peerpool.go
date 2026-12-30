@@ -1,7 +1,9 @@
 package cluster
 
 import (
+	"context"
 	"encoding/gob"
+	"errors"
 	"net"
 	"sync"
 	"time"
@@ -180,4 +182,48 @@ func (pl *peerPool) closeAll() {
 			pc.close()
 		}
 	}
+}
+
+// controlExchange 在控制连接池上完成一次问答，取消时只关本次连接（CLU-324）。
+//
+// 只给幂等的控制请求用：迁移控制与 leader 状态本来就由上层逐轮重发。复用的连接
+// 可能已被对端关掉（对端重启过），所以在它上面立即失败时换新连接再问一次；超时
+// 不重问，那说明对端没在应答，再问只会把等待翻倍。
+func (g *TLSGroup) controlExchange(ctx context.Context, to NodeID, addr string,
+	req *wireMsg, timeout time.Duration,
+) (wireResp, error) {
+	if pc := g.controlPool.take(to, addr); pc != nil {
+		resp, err := g.controlExchangeOn(ctx, to, pc, req, timeout)
+		if err == nil {
+			return resp, nil
+		}
+		// 一条失效通常意味着对端换了一代，其余空闲连接同样不可信。
+		g.controlPool.drop(to)
+		var ne net.Error
+		if ctx.Err() != nil || (errors.As(err, &ne) && ne.Timeout()) {
+			return wireResp{}, err
+		}
+	}
+	pc, err := g.dialOwnContext(ctx, to, addr)
+	if err != nil {
+		return wireResp{}, err
+	}
+	return g.controlExchangeOn(ctx, to, pc, req, timeout)
+}
+
+func (g *TLSGroup) controlExchangeOn(ctx context.Context, to NodeID, pc *peerConn,
+	req *wireMsg, timeout time.Duration,
+) (wireResp, error) {
+	stop := context.AfterFunc(ctx, pc.close)
+	resp, err := pc.exchange(req, timeout)
+	// stop 返回假说明取消已经触发、连接正在被关，不能还回池里。
+	if !stop() || err != nil {
+		pc.close()
+		if ctx.Err() != nil {
+			return wireResp{}, ctx.Err()
+		}
+		return wireResp{}, err
+	}
+	g.controlPool.put(to, pc)
+	return resp, nil
 }

@@ -27,9 +27,11 @@ server | cluster) ;;
 *) echo "用法: $0 <server|cluster> [coverprofile]" >&2; exit 2 ;;
 esac
 
-# 独占运行的用例。九节点扩缩容每阶段的收敛期限是 90 秒，带竞态检测单独跑约 35
-# 至 50 秒，与别的集群用例同时跑时实测到过 80 秒，余量不够。
-EXCLUSIVE='TestFleetAutomaticResizePreservesMQTTHistory'
+# 独占运行的用例，写成正则，空表示没有。并行时超时、单独跑正常的才加进来。
+#
+# 九节点扩缩容原先在这里：一个阶段叠着跑实测到过 80 秒，离 90 秒的收敛期限太近。
+# 控制连接复用与布局缓存之后（CLU-324、CLU-325）一个阶段最长约 15 秒，不再需要。
+EXCLUSIVE=''
 
 # 起三个以上真实节点、一条要跑几十秒的用例。数据在真实磁盘上时，它们同时最多占
 # 一半的并发位；在内存盘上时，其余用例跑完后空出来的位也归它们（TST-391）。
@@ -39,7 +41,7 @@ EXCLUSIVE='TestFleetAutomaticResizePreservesMQTTHistory'
 # Linux 与建盘失败时仍靠这条限制。清单按源码顺序排，同类用例正好挨着，不分开
 # 就必然叠上（实测同一分钟里挂过三条，单独跑都正常）。漏登记的用例只是落到
 # 另一路去，不会漏跑。
-CLUSTER='Test(Automatic(Placement|MetadataVoter|DataAccess)|DataAccess|FenceReplacement|SourceFence|Metadata(Voter|Cancellation)|NodeDrain|ServicePermission|Server.*Resize|Resize|PausedProcess|PlacementPolicyAPI).*'
+CLUSTER='Test(FleetAutomatic|Automatic(Placement|MetadataVoter|DataAccess)|DataAccess|FenceReplacement|SourceFence|Metadata(Voter|Cancellation)|NodeDrain|ServicePermission|Server.*Resize|Resize|PausedProcess|PlacementPolicyAPI).*'
 
 # 约每三个核一路，上限 4。CI 的 4 核 runner 因此仍是串行，与改动之前相同。
 cores=$(getconf _NPROCESSORS_ONLN 2>/dev/null || echo 1)
@@ -130,11 +132,16 @@ root=$PWD
 cd "internal/$pkg"
 "$work/pkg.test" -test.list '.*' | grep -E '^(Test|Example|Fuzz)' >"$work/all"
 if [ "$pkg" = server ]; then
-	grep -xE "$EXCLUSIVE" "$work/all" >"$work/exclusive" ||
-		{ echo "独占清单里的用例不存在，改名后要同步 $0" >&2; exit 1; }
-	grep -vxE "$EXCLUSIVE" "$work/all" | grep -xE "$CLUSTER" >"$work/cluster" ||
+	: >"$work/exclusive"
+	if [ -n "$EXCLUSIVE" ]; then
+		grep -xE "$EXCLUSIVE" "$work/all" >"$work/exclusive" ||
+			{ echo "独占清单里的用例不存在，改名后要同步 $0" >&2; exit 1; }
+	fi
+	# 空文件作 -f 时一条都不匹配，-v 之后就是全部。
+	grep -vxFf "$work/exclusive" "$work/all" >"$work/shared"
+	grep -xE "$CLUSTER" "$work/shared" >"$work/cluster" ||
 		{ echo "多节点清单一条都没匹配上，改名后要同步 $0" >&2; exit 1; }
-	grep -vxE "$EXCLUSIVE" "$work/all" | grep -vxE "$CLUSTER" >"$work/light"
+	grep -vxE "$CLUSTER" "$work/shared" >"$work/light"
 else
 	: >"$work/exclusive"
 	: >"$work/cluster"

@@ -155,6 +155,7 @@ type Server struct {
 	shadowRoute              shadowRouteStats
 	automaticObservation     atomic.Pointer[automaticPlacementObservation]
 	metadataVoterObservation atomic.Pointer[metadataVoterObservation]
+	sharedLayout             atomic.Pointer[sharedLayout]
 	retained                 *store.RetainedStore
 	reg2                     *registry.Registry
 	shadowSvc                *shadow.Service
@@ -820,7 +821,7 @@ const sessionSweepInterval = time.Minute
 
 func (s *Server) runSessionSweep(ctx context.Context) {
 	if s.replStore != nil {
-		if _, err := s.sessions.Expire(ctx, s.now()); err != nil {
+		if _, err := s.sessions.Expire(ctx, s.now()); err != nil && ctx.Err() == nil {
 			s.log.Warn("启动期的会话过期清理被推迟", "错误", err, "说明", "周期清理会补上")
 		}
 	}
@@ -831,7 +832,7 @@ func (s *Server) runSessionSweep(ctx context.Context) {
 		case <-ctx.Done():
 			return
 		case <-t.C:
-			if _, err := s.sessions.Expire(ctx, s.now()); err != nil {
+			if _, err := s.sessions.Expire(ctx, s.now()); err != nil && ctx.Err() == nil {
 				s.log.Warn("周期会话过期清理失败", "错误", err)
 			}
 		}
