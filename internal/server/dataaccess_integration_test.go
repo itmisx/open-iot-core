@@ -252,7 +252,7 @@ func testDataAccessZeroReplicaMQTT(t *testing.T, automatic, downgrade bool, faul
 				}
 				return false
 			})
-			wait("换主后远端数据不可用", 15*time.Second, func() bool { return remote.s.deviceServiceAllowed() && remote.s.shardsReady() })
+			wait("换主后远端数据不可用", 15*time.Second, func() bool { return remote.s.deviceServiceAllowed() && remote.s.shardsReady(context.Background()) })
 			readShadow()
 			old.start()
 		case "quorum":
@@ -285,7 +285,7 @@ func testDataAccessZeroReplicaMQTT(t *testing.T, automatic, downgrade bool, faul
 				_ = denied.nc.Close()
 			}
 			rigs["b"].start()
-			wait("零副本多数派恢复后未续约", 15*time.Second, func() bool { return remote.s.deviceServiceAllowed() && remote.s.shardsReady() })
+			wait("零副本多数派恢复后未续约", 15*time.Second, func() bool { return remote.s.deviceServiceAllowed() && remote.s.shardsReady(context.Background()) })
 			readShadow()
 			rigs["a"].start()
 		}
@@ -300,6 +300,22 @@ func testDataAccessZeroReplicaMQTT(t *testing.T, automatic, downgrade bool, faul
 		c := connect(true)
 		c.send(&packet.Disconnect{})
 		c.expectClosed(5 * time.Second)
+		// 之后的原盘重启与排空退役由换主那条走同样的步骤验收（TST-395）。
+		if fault == "quorum" {
+			// 没有多数派时也必须很快退出：就绪探测要读成员表，而那次读
+			// 等不到结果；它不理会关闭信号时这里要 15 秒以上（CLU-322）。
+			rigs["a"].stop()
+			rigs["b"].stop()
+			time.Sleep(time.Second) // 让探测先卡进那次成员读里
+			started := time.Now()
+			remote.stop()
+			elapsed := time.Since(started)
+			t.Logf("失去多数派时零副本节点关闭耗时 %s", elapsed)
+			if elapsed > 5*time.Second {
+				t.Fatalf("失去多数派时零副本节点关闭用了 %s", elapsed)
+			}
+			return
+		}
 	}
 	if automatic {
 		waitPlacementCapabilitiesReady(t, leader, 15*time.Second)

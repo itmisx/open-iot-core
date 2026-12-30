@@ -337,6 +337,10 @@ func TestNodeDrainHandsOffOfflineSubscriptions(t *testing.T) {
 				c.send(&packet.Ack{Kind: packet.PUBACK, PacketID: p.PacketID})
 			}
 		}
+		// 趁多数派还在就断开并等检查点落盘（落盘先于关套接字）。留着连接的话，
+		// 装置收尾时最后停的节点已没有多数派，要等检查点写入逐次超时。
+		c.send(&packet.Disconnect{})
+		awaitServerClose(t, c, 15*time.Second)
 	}
 	t.Logf("退役期间共发布 %d 轮", sent)
 

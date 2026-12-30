@@ -1,6 +1,9 @@
 package cluster
 
-import "time"
+import (
+	"context"
+	"time"
+)
 
 // replicationGroup 是复制组的接口面。
 //
@@ -20,8 +23,9 @@ type replicationGroup interface {
 	AppliedIndex() uint64
 	// Barrier 等本节点追平到当前已提交的位置。
 	Barrier(timeout time.Duration) error
-	// Members 返回当前成员列表。
-	Members() []Member
+	// Members 返回当前成员列表。它是一次线性一致读，没有多数派时会等满期限，
+	// 所以必须能由调用方的 ctx 提前叫停。
+	Members(ctx context.Context) []Member
 	// AddMember 把一个节点加进成员列表（CLU-090）。只有 leader 能做。
 	//
 	// replicaID 为 0 表示"用本节点配置里记着的那个"——初始成员都在

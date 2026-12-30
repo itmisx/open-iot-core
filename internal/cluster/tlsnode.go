@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"slices"
 	"sort"
 	"sync"
 	"sync/atomic"
@@ -103,6 +104,11 @@ type TLSOptions struct {
 
 // TLSGroup 是一个通过 TLS 与其它进程复制日志的节点。
 type TLSGroup struct {
+	// memberCtx 取消之后不再读成员表，改用 lastMembers（CLU-322）。测试直接
+	// 构造的实例没有它，等同于永不叫停。
+	memberCtx             context.Context
+	stopMembers           context.CancelFunc
+	lastMembers           atomic.Pointer[[]Member]
 	resolveMemberIdentity func(context.Context, uint64) (NodeID, error)
 	id                    NodeID
 	dir                   string
@@ -315,7 +321,9 @@ func ListenTLS(opt TLSOptions) (*TLSGroup, error) {
 	for id, addr := range opt.Peers {
 		peers[id] = addr
 	}
+	memberCtx, stopMembers := context.WithCancel(context.Background())
 	g := &TLSGroup{
+		memberCtx: memberCtx, stopMembers: stopMembers,
 		id: opt.ID, dir: opt.Dir, ln: ln, tlsCfg: opt.TLS, peers: peers, resolveMemberIdentity: opt.ResolveMemberIdentity,
 		dialTO: opt.DialTimeout, applyTO: opt.ApplyTimeout,
 	}
@@ -1064,7 +1072,11 @@ func (g *TLSGroup) forwardOwnershipEviction(to NodeID, ev Eviction) error {
 // 先查 raft 的成员列表：新加入的节点不出现在别人的配置文件里，
 // 它的地址是随成员变更复制过来的（CLU-090）。
 func (g *TLSGroup) addrOf(id NodeID) string {
-	for _, m := range g.members() {
+	return g.addrIn(g.members(), id)
+}
+
+func (g *TLSGroup) addrIn(members []Member, id NodeID) string {
+	for _, m := range members {
 		if m.ID == id {
 			return m.Addr
 		}
@@ -1075,14 +1087,40 @@ func (g *TLSGroup) addrOf(id NodeID) string {
 // members 是当前成员列表。装配未完成时回退到配置里的初始成员——
 // 那正是第一次拨号需要的那份地址表。
 func (g *TLSGroup) members() []Member {
+	return g.membersContext(context.Background())
+}
+
+// StopMemberReads 叫停在途与之后的成员读，由节点关闭时调用（CLU-322）。
+//
+// 读成员表要多数派。失去多数派时每次都等满期限，而后台循环里到处都在读，
+// 关闭就得把它们逐个等完。叫停之后回最近一次读到的列表，不回启动配置：后加入
+// 的节点的配置里只有它自己，退回去会让关闭期间的帧（遗嘱）找不到对端地址。
+func (g *TLSGroup) StopMemberReads() {
+	if g.stopMembers != nil {
+		g.stopMembers()
+	}
+}
+
+func (g *TLSGroup) membersContext(ctx context.Context) []Member {
+	if g.memberCtx != nil {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithCancel(ctx)
+		defer cancel()
+		defer context.AfterFunc(g.memberCtx, cancel)()
+	}
 	if grp := g.g(); grp != nil {
-		if m := grp.Members(); len(m) > 0 {
+		if m := grp.Members(ctx); len(m) > 0 {
 			for i := range m {
 				if id := g.idOf(m[i].Addr); id != "" {
 					m[i].ID = id
 				}
 			}
+			last := slices.Clone(m)
+			g.lastMembers.Store(&last)
 			return m
+		}
+		if last := g.lastMembers.Load(); last != nil && g.memberCtx != nil && g.memberCtx.Err() != nil {
+			return slices.Clone(*last)
 		}
 	}
 	out := make([]Member, 0, len(g.peers))
@@ -1334,21 +1372,27 @@ func retryableKind(kind uint8) bool {
 }
 
 func (g *TLSGroup) forwardShardStatus(to NodeID, shard uint64) (uint64, bool, error) {
+	return g.forwardShardStatusAt(context.Background(), to, g.addrOf(to), shard)
+}
+
+// forwardShardStatusAt 用调用方已经查到的地址探测，ctx 取消时立即放弃。
+func (g *TLSGroup) forwardShardStatusAt(ctx context.Context, to NodeID, addr string, shard uint64) (uint64, bool, error) {
 	// leader 状态是冷路径幂等查询，不应使用为共识提案预留的
 	// applyTO+dialTO 长超时。故障后首个放置副本通常恰好是旧 leader，
 	// 若让它的半开连接占满 10 秒，后面已健康的副本根本没机会回答。
 	// 冷路径也刻意不复用池中旧代连接：正常写 RPC 可能还在那条连接
 	// 上等模糊结果，leader 发现若再依赖它就形成循环等待。一次性
 	// mTLS 探测只在缓存缺失/故障时发生，稳态写路径仍是零额外握手。
-	addr := g.addrOf(to)
 	if addr == "" {
 		return 0, false, ErrNoQuorum
 	}
-	pc, err := g.dialOwn(to, addr)
+	pc, err := g.dialOwnContext(ctx, to, addr)
 	if err != nil {
 		return 0, false, ErrNoQuorum
 	}
 	defer pc.close()
+	stop := context.AfterFunc(ctx, pc.close)
+	defer stop()
 	resp, err := pc.exchange(&wireMsg{
 		Kind: wireShardStatusKind, From: string(g.id), Shard: shard,
 	}, g.dialTO)

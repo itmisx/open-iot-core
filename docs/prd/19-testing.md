@@ -268,7 +268,7 @@
 | TST-156 | `tests/cluster/run.sh` 须有跨节点保留消息的验收：在 node-a 上发一条 retained，在 node-b 上订阅并收到；杀掉 node-a 之后在 node-c 上订阅仍然收到（证明它是复制过去的，不是转发过去的）。 | v0.1 |
 | TST-157 | 墓碑与 Lamport 单调性各须一条用例（MQTT-123、MQTT-124）：清除之后一条**更旧版本**的负载到达，该主题不得复活；同一节点同一毫秒连发两条，后一条必须赢（墙钟方案在这一条上会失败，这正是用逻辑时钟的理由之一）；重启后新发布的版本必须高于持久化的最大版本。 | v0.1 |
 | TST-158 | 离线队列的上限须有用例（QTA-111、MQTT-127），判据两条缺一不可：**补投条数等于上限**（证明上限生效），且**补投的是最早那几条**（证明满了之后丢的是新的，设备收到的是前缀而不是带空洞的一段）。另须断言配额拒绝计数非零——没有计数的话「部分消息被丢了」这件事没有任何地方能看出来。注意这条用例在**没有上限的实现上会一直通过**，除了那两条判据：所以判据不能只写「补投了消息」。 | v0.1 |
-| TST-159 | 恢复路径的两条改动各须一条判据用例（CLU-109、CLU-110）。CLU-109：写几条记录之后，**冷层里**真的有 applied index 且它等于视图 revision——两者不等意味着「状态机以为自己应用到哪」与「实际应用到哪」对不上，而那一刻没有任何东西会报错。CLU-110：重启之后设备、策略集编号与策略集编译结果三者都在（只验一台设备不够——重建时漏一类记录的表现是那一类对象静默消失，策略漏了就是所有设备都连不上），且 revision 与重启前相同。两条都要能证伪：关掉 applied index 落盘，第一条红；关掉启动时重建，既有的 `TestClusterModeRecoversFromItsOwnLog` 立刻报「热视图里没有这台设备」。 | v0.1 |
+| TST-159 | 恢复路径的两条改动各须一条判据用例（CLU-109、CLU-110）。CLU-109：写几条记录之后，**冷层里**真的有 applied index 且它等于视图 revision——两者不等意味着「状态机以为自己应用到哪」与「实际应用到哪」对不上，而那一刻没有任何东西会报错。CLU-110：重启之后设备、策略集编号与策略集编译结果三者都在（只验一台设备不够——重建时漏一类记录的表现是那一类对象静默消失，策略漏了就是所有设备都连不上），且 revision 与重启前相同。两条都要能证伪：关掉 applied index 落盘，第一条红；关掉启动时重建，`TestRestartKeepsEveryRecordKind` 立刻报「热视图里没有设备」。 | v0.1 |
 
 ## 会话跨节点的验收（实现期补充，2026-11-20）
 
@@ -613,3 +613,5 @@ TST-060 至 TST-064 定下了「脚本、硬件规格、原始数据公开入库
 | TST-392 | **分片的选举超时以真实分片验证，不只验折算函数。** `TestShardElectionTimeoutSurvivesSmallRTT`：RTT 取 5 毫秒启动单副本分片，从启动到选出 leader 不得短于选举超时的九成。判的是下界，负载只会让它更晚，不会误红。修复前实测 68 与 79 毫秒即当选。 | v0.4 |
 | TST-393 | **`internal/cluster` 同样一条用例一个进程并行，另设日常快档。** 该包串行时几乎全在等选举与落盘（103 秒里 CPU 只占 9 秒），现由 `make test-cluster` 并行，竞态与覆盖率同一遍取，`test-race` 与 `cover-check` 共用，判据与 TST-383 相同。并发度约为核数的一半、上限 6；4 核 CI 仍为串行。server 的上限保持 4：放到 6 路时恢复类用例超出期限。`make test-quick` 只跳过 server 的独占与多节点清单并打印跳过条数，不构成合并依据，`make gate` 仍执行全部用例。 | v0.4 |
 | TST-394 | **测试进程的服务许可期限为 6 秒，生产恒为 30 秒。** 须等待许可过期的用例验证的是过期前后的行为，与期限长短无关。期限在起任何节点之前由 `TestMain` 统一设定，子进程同样经过它，同一条用例里的节点必须一致。`TestServicePermissionQuorumLossAndRecovery` 保留生产期限的真实运行；`TestProductionServiceLeaseMatchesAdvertisedCapability` 钉住生产值与对外能力串一致。产品侧不提供修改该期限的配置项，各用例的收敛期限不变。 | v0.4 |
+| TST-395 | **第二批重复用例合并，判据不减。** 按 TST-388 移除 8 条：断言已被保留用例完整包含的 6 条（日志恢复、单节点共识写入、CA 参数校验、非法 IP、接收窗口上限、认领失败不丢队列），另有 2 条先并入断言再移除：applied index 落盘并入 `TestClusterModeWritesThroughTheLog`，bootstrap 节点带数据重启的 `initialRev` 判据并入 `TestRestartKeepsEveryRecordKind`。两条多节点用例在故障恢复之后不再重走与换主变体相同的收尾：`TestAutomaticMetadataVoterRecoversCommittedPendingIntent` 止于晋升收敛，`TestDataAccessZeroReplicaQuorumRecovery` 止于多数派恢复后的会话与影子核对。**少验的一个组合**：零副本节点在丢失过多数派之后再原盘重启与排空退役。`TestServerBackgroundResizeConverges` 的两个变体都保留完整流程，协调者移除自己的偶发失败（TST-390）正是在其中暴露的。 | v0.4 |
+| TST-396 | **失去多数派时的关闭耗时（CLU-322）。** 真实判据在 `TestDataAccessZeroReplicaQuorumRecovery` 末尾：停掉三个投票者中的两个，零副本节点须在 5 秒内退出，修复前稳定超过 15 秒，修复后实测 1.6 秒。单元判据是 `TestRemoteReadinessReadsMembersOnceAndStopsOnCancel`：一次探测只读一遍成员表，取消后立即返回，叫停后沿用最近的成员列表与地址。 | v0.4 |

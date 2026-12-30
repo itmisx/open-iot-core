@@ -289,7 +289,7 @@ func newPlacementClusterShape(t *testing.T, voterLimit uint64, stepped bool, new
 	wait("initial nodes not ready", func() bool {
 		for _, id := range ids[:3] {
 			if stepped {
-				if !rigs[id].s.shardsReady() {
+				if !rigs[id].s.shardsReady(context.Background()) {
 					return false
 				}
 			} else if !rigs[id].s.Ready() {

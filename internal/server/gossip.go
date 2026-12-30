@@ -170,6 +170,9 @@ func (s *Server) runGossip(ctx context.Context) {
 			s.thingSyncMu.Unlock()
 			peers := s.repl.Peers()
 			for _, peer := range peers {
+				if ctx.Err() != nil {
+					return // 对端不可达时每个都要等超时，关闭不能逐个等完。
+				}
 				p := base
 				if s.mesh != nil {
 					p.Backlog = s.mesh.Pending(peer)

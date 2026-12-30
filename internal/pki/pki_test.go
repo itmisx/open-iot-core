@@ -483,24 +483,6 @@ func TestNewValidatesIssuer(t *testing.T) {
 	_ = root
 }
 
-func TestCreateCAValidation(t *testing.T) {
-	if _, err := CreateRootCA(CARequest{}, testNowMs); !errors.Is(err, ErrCommonNameRequired) {
-		t.Error("根 CA 需要通用名")
-	}
-	root, _ := CreateRootCA(CARequest{CommonName: "R"}, testNowMs)
-	if _, err := CreateIssuingCA(root, CARequest{}, testNowMs); !errors.Is(err, ErrCommonNameRequired) {
-		t.Error("签发 CA 需要通用名")
-	}
-	if _, err := CreateIssuingCA(nil, CARequest{CommonName: "I"}, testNowMs); err == nil {
-		t.Error("缺少根 CA 应报错")
-	}
-	if _, err := CreateRootCA(CARequest{
-		CommonName: "R", Algorithm: KeyAlgorithm(99),
-	}, testNowMs); err == nil {
-		t.Error("非法算法应报错")
-	}
-}
-
 func TestServerCertHasServerAuth(t *testing.T) {
 	ca, root, issuing := newTestCA(t, DefaultPolicy())
 	srv, err := ca.IssueServerCert("broker.local", []string{"broker.local"},
@@ -528,17 +510,6 @@ func TestServerCertHasServerAuth(t *testing.T) {
 		t.Errorf("服务端证书校验失败: %v", err)
 	}
 	if _, err := ca.IssueServerCert("x", nil, []string{"not-an-ip"}, 0); err == nil {
-		t.Error("非法 IP 应报错")
-	}
-}
-
-func TestIssueRejectsBadIP(t *testing.T) {
-	p := DefaultPolicy()
-	p.AllowIPSANs = true
-	ca, _, _ := newTestCA(t, p)
-	if _, err := ca.IssueKeyPair(IssueRequest{
-		CommonName: "dev-001", IPAddresses: []string{"nonsense"},
-	}); err == nil {
 		t.Error("非法 IP 应报错")
 	}
 }

@@ -177,6 +177,16 @@ func TestClusterModeWritesThroughTheLog(t *testing.T) {
 	if rev := r.s.store.View().Revision(); rev < 2 {
 		t.Errorf("revision = %d，至少该有导入的策略加这台设备", rev)
 	}
+	// applied index 必须随冷层落盘，且等于视图的 revision（CLU-109）。没有它，
+	// 状态机重启时只能报 0，而早于快照的日志不会重放——后果是丢数据，不是慢；
+	// 两者不等时也没有任何东西会报错。
+	raw, err := r.s.kv.Get(store.MetaRevisionKey())
+	if err != nil {
+		t.Fatalf("冷层里没有 applied index：%v", err)
+	}
+	if got, want := meta.DecodeRevision(raw), r.s.store.View().Revision(); got != want {
+		t.Errorf("冷层 applied index = %d，视图 revision = %d", got, want)
+	}
 	// 复制日志落在 data dir 的 raft/ 下，与冷层分开（DirRaft 的理由：
 	// 冷层可以从日志重建，反过来不行，所以"备份冷层"与"备份日志"
 	// 不该是同一次操作）。
@@ -187,47 +197,6 @@ func TestClusterModeWritesThroughTheLog(t *testing.T) {
 	ents, err := os.ReadDir(filepath.Join(r.dd.Root(), "raft"))
 	if err != nil || len(ents) == 0 {
 		t.Errorf("raft 目录里没有复制日志: %v（%d 项）", err, len(ents))
-	}
-}
-
-// TestClusterModeRecoversFromItsOwnLog 重启之后状态从日志重建。
-//
-// 集群下热视图不是从冷层 Restore 出来的，而是重放已提交日志（那是
-// 权威）。日志重放不回来，节点就带着一份空视图开始服务——设备全都
-// 连不上，而冷层里什么都在。
-func TestClusterModeRecoversFromItsOwnLog(t *testing.T) {
-	r := newTestRig(t, func(cfg *config.Config) { clusterConfig(t, cfg, "n1") })
-	r.start()
-	if err := r.s.reg2.PutThing(context.Background(), registry.Thing{
-		Name: "lamp-1", PolicyName: "device",
-	}); err != nil {
-		t.Fatal(err)
-	}
-	wantRev := r.s.store.View().Revision()
-	addr := r.cfg.Cluster.Replication.Addr
-	r.stop()
-
-	// 换一个 Server，同一个 data dir、同一份 manifest 与同一份复制配置。
-	//
-	// 不走 newTestRig：它会再 init 一次 PKI，而那个目录已经有 CA 了
-	// （重建会被拒，这是对的——重建 CA 等于把全部已签发证书作废）。
-	cfg := r.cfg
-	clusterConfig(t, &cfg, "n1")
-	cfg.Node.DataDir = r.cfg.Node.DataDir
-	cfg.Cluster.Replication.Addr = addr
-	cfg.Cluster.Replication.Peers = map[string]string{"n1": addr}
-	cfg.Cluster.Replication.Replicas = map[string]uint64{"n1": 1}
-	if err := cfg.Validate(); err != nil {
-		t.Fatal(err)
-	}
-	again := &testRig{t: t, cfg: cfg, dd: r.dd, mf: r.mf}
-	again.start()
-
-	if _, ok := again.s.store.View().Thing("lamp-1"); !ok {
-		t.Error("重启后热视图里没有这台设备（日志没有被重放）")
-	}
-	if got := again.s.store.View().Revision(); got != wantRev {
-		t.Errorf("重启后 revision = %d，期望 %d", got, wantRev)
 	}
 }
 
@@ -292,47 +261,17 @@ func TestLoadReplicationTLSRejectsBadMaterial(t *testing.T) {
 	}
 }
 
-// TestAppliedIndexIsPersistedWithTheColdLayer 钉住 P1：applied index 随冷层落盘。
-//
-// 没有它，dragonboat 的 IOnDiskStateMachine 在 Open 时只能报 0，而它**不会
-// 重放早于该序号的日志**（那些已经被快照压掉了）——后果是丢数据，不是慢。
-// 这一条不只为换库而存在：它让重启时间与冷层大小成正比，
-// 而不是与日志长度成正比。
-//
-// 两条判据：键真的在冷层里（而不是只在内存），以及它等于视图的 revision
-// ——两者不等就意味着"状态机以为自己应用到哪"与"实际应用到哪"对不上，
-// 而那一刻没有任何东西会报错。
-func TestAppliedIndexIsPersistedWithTheColdLayer(t *testing.T) {
-	r := newTestRig(t, func(cfg *config.Config) { clusterConfig(t, cfg, "n1") })
-	r.start()
-	ctx := context.Background()
-
-	if err := r.s.reg2.PutPolicy(ctx, "device", []byte(policyFullAccess)); err != nil {
-		t.Fatal(err)
-	}
-	if err := r.s.reg2.PutThing(ctx, registry.Thing{
-		Name: "lamp-1", PolicyName: "device",
-	}); err != nil {
-		t.Fatal(err)
-	}
-
-	wantRev := r.s.store.View().Revision()
-	raw, err := r.s.kv.Get(store.MetaRevisionKey())
-	if err != nil {
-		t.Fatalf("冷层里没有 applied index：%v", err)
-	}
-	if got := meta.DecodeRevision(raw); got != wantRev {
-		t.Fatalf("冷层里的 applied index = %d，视图 revision = %d；"+
-			"两者不等意味着状态机以为自己应用到哪与实际应用到哪对不上",
-			got, wantRev)
-	}
-}
-
 // TestRestartKeepsEveryRecordKind 重启后三类记录都要在热视图里（P2）。
 //
 // 只验一台设备不够：热视图是由 registry 扫冷层重建的，而"重建时漏了
 // 一类记录"的表现是那一类对象静默消失——策略漏了，所有设备都连不上；
 // 证书漏了，整批设备连不上。所以三类都要断言。
+//
+// 同一次重启还钉住一条只在真 k8s 上显形过的缺陷：`node.mode` 在编排里按序号
+// 算死，0 号 Pod 重建时仍是 bootstrap，而集群早已存在、leader 多半是别人。
+// 启动路径若无条件等「自己是 leader」就永远等不到，表现为 CrashLoopBackOff。
+// 用例里起不了第二个节点来抢 leader，所以验的是判据本身：带着已有数据
+// （initialRev 非零）的 bootstrap 节点必须认出这不是首次启动。
 func TestRestartKeepsEveryRecordKind(t *testing.T) {
 	r := newTestRig(t, func(cfg *config.Config) { clusterConfig(t, cfg, "n1") })
 	r.start()
@@ -346,6 +285,9 @@ func TestRestartKeepsEveryRecordKind(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
+	if r.s.initialRev != 0 {
+		t.Fatalf("首次启动的 initialRev = %d，期望 0", r.s.initialRev)
+	}
 	wantRev := r.s.store.View().Revision()
 	addr := r.cfg.Cluster.Replication.Addr
 	r.stop()
@@ -353,6 +295,7 @@ func TestRestartKeepsEveryRecordKind(t *testing.T) {
 	cfg := r.cfg
 	clusterConfig(t, &cfg, "n1")
 	cfg.Node.DataDir = r.cfg.Node.DataDir
+	cfg.Node.Mode = config.ModeBootstrap // 编排按序号算死，重建时仍是它
 	cfg.Cluster.Replication.Addr = addr
 	cfg.Cluster.Replication.Peers = map[string]string{"n1": addr}
 	cfg.Cluster.Replication.Replicas = map[string]uint64{"n1": 1}
@@ -361,6 +304,11 @@ func TestRestartKeepsEveryRecordKind(t *testing.T) {
 	}
 	again := &testRig{t: t, cfg: cfg, dd: r.dd, mf: r.mf}
 	again.start()
+
+	if again.s.initialRev == 0 {
+		t.Fatal("重启后 initialRev 仍是 0：冷层里的 applied index 没读回来，" +
+			"启动路径会把这次当成首次 bootstrap 而去等自己当选")
+	}
 
 	view := again.s.store.View()
 	if _, ok := view.Thing("lamp-1"); !ok {
@@ -378,92 +326,6 @@ func TestRestartKeepsEveryRecordKind(t *testing.T) {
 	}
 	if got := view.Revision(); got != wantRev {
 		t.Errorf("重启后 revision = %d，期望 %d", got, wantRev)
-	}
-}
-
-// TestClusterModeOnDragonboat 单节点集群跑在 dragonboat 上（LANG-014 第二次修订）。
-//
-// 与 TestClusterModeWritesThroughTheLog 是同一件事的两个实现：命令经真的
-// 共识组、线格式与 TLS 监听，只是多数派恰好是一个人。两条都留着，直到
-// 三进程验收把 dragonboat 跑通、旧实现删掉为止——那时这条就是唯一的。
-func TestClusterModeOnDragonboat(t *testing.T) {
-	r := newTestRig(t, func(cfg *config.Config) {
-		clusterConfig(t, cfg, "n1")
-		cfg.Cluster.Replication.Replicas = map[string]uint64{"n1": 1}
-	})
-	r.start()
-	ctx := context.Background()
-
-	if err := r.s.reg2.PutPolicy(ctx, "device", []byte(policyFullAccess)); err != nil {
-		t.Fatal(err)
-	}
-	if err := r.s.reg2.PutThing(ctx, registry.Thing{
-		Name: "lamp-1", PolicyName: "device",
-	}); err != nil {
-		t.Fatalf("写入失败（命令没有经 dragonboat 的日志提交）：%v", err)
-	}
-	view := r.s.store.View()
-	if _, ok := view.Thing("lamp-1"); !ok {
-		t.Fatal("热视图里没有这台设备")
-	}
-	if view.Revision() == 0 {
-		t.Error("revision 为 0：日志序号没有被当成 revision 用")
-	}
-	// applied index 同样要落盘——换了共识实现，CLU-109 的那条规矩不变。
-	raw, err := r.s.kv.Get(store.MetaRevisionKey())
-	if err != nil {
-		t.Fatalf("冷层里没有 applied index：%v", err)
-	}
-	if got := meta.DecodeRevision(raw); got != view.Revision() {
-		t.Errorf("冷层 applied index = %d，视图 revision = %d", got, view.Revision())
-	}
-}
-
-// TestBootstrapNodeRestartsWhenItIsNoLongerLeader 钉住一条只在真 k8s 上
-// 才显形的缺陷（2026-11-20 实测发现）。
-//
-// `node.mode` 在编排里是按序号算死的：k8s 的 0 号 Pod 永远是 bootstrap。
-// 而它被重建时集群早已存在、leader 多半是别人。启动路径原先无条件等
-// "自己是 leader"，于是永远等不到——进程 15 秒后退出，重启再等 15 秒，
-// CrashLoopBackOff，而错误说的是"选举未完成或对端不可达"，看起来像网络。
-//
-// 判据是：带着已有数据（applied index 非零）的 bootstrap 节点能再次起来。
-// 用例里起不了第二个节点来抢 leader，所以验的是那个判据本身——
-// 启动不再要求"是 leader"，只要求"追平"。
-func TestBootstrapNodeRestartsWhenItIsNoLongerLeader(t *testing.T) {
-	r := newTestRig(t, func(cfg *config.Config) { clusterConfig(t, cfg, "n1") })
-	r.start()
-	if err := r.s.reg2.PutThing(context.Background(), registry.Thing{
-		Name: "lamp-1", PolicyName: "device",
-	}); err != nil {
-		t.Fatal(err)
-	}
-	if r.s.initialRev != 0 {
-		t.Fatalf("首次启动的 initialRev = %d，期望 0", r.s.initialRev)
-	}
-	addr := r.cfg.Cluster.Replication.Addr
-	r.stop()
-
-	cfg := r.cfg
-	clusterConfig(t, &cfg, "n1")
-	cfg.Node.DataDir = r.cfg.Node.DataDir
-	cfg.Node.Mode = config.ModeBootstrap // 编排按序号算死，重建时仍是它
-	cfg.Cluster.Replication.Addr = addr
-	cfg.Cluster.Replication.Peers = map[string]string{"n1": addr}
-	cfg.Cluster.Replication.Replicas = map[string]uint64{"n1": 1}
-	if err := cfg.Validate(); err != nil {
-		t.Fatal(err)
-	}
-	again := &testRig{t: t, cfg: cfg, dd: r.dd, mf: r.mf}
-	again.start()
-
-	// 重启那次必须认出"这不是第一次起这个集群"。
-	if again.s.initialRev == 0 {
-		t.Fatal("重启后 initialRev 仍是 0：冷层里的 applied index 没读回来，" +
-			"启动路径会把这次当成首次 bootstrap 而去等自己当选")
-	}
-	if _, ok := again.s.store.View().Thing("lamp-1"); !ok {
-		t.Error("重启后热视图里没有这台设备")
 	}
 }
 

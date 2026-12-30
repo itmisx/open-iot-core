@@ -105,6 +105,11 @@ func testAutomaticMetadataPromotion(t *testing.T, afterCommit bool) {
 		}
 		time.Sleep(100 * time.Millisecond)
 	}
+	// 收敛之后两条的状态相同，晋升节点原盘重启、数据放置与切回 manual
+	// 由换主那条验收，不再跑第二遍（TST-395）。
+	if afterCommit {
+		return
+	}
 	d := rigs["d"]
 	if !d.cfg.Cluster.Replication.MetadataNonVoting {
 		t.Fatal("测试必须保留初始non-voter配置")

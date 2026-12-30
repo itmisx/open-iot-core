@@ -886,14 +886,14 @@ func (s *Server) startMQTTListeners(ctx context.Context) error {
 	}
 	if s.shards != nil {
 		deadline := time.Now().Add(replicationStartTimeout)
-		for !s.shardsReady() && time.Now().Before(deadline) {
+		for !s.shardsReady(ctx) && time.Now().Before(deadline) {
 			select {
 			case <-ctx.Done():
 				return ctx.Err()
 			case <-time.After(replicationRetryInterval):
 			}
 		}
-		if s.shardsReady() {
+		if s.shardsReady(ctx) {
 			s.ready.Set(compShards, true, "")
 		} else {
 			s.log.Warn("会话分区组尚未选出 leader，设备端口照常监听但节点不报就绪",
@@ -1114,6 +1114,11 @@ func (s *Server) shutdown() error {
 			}
 		}
 
+		// 设备面已停、遗嘱已交出，这时才叫停成员读：失去多数派时后台循环
+		// 会卡在里面，不叫停就要等它们逐次超时（CLU-322）。
+		if s.repl != nil {
+			s.repl.StopMemberReads()
+		}
 		done := make(chan struct{})
 		go func() { s.wg.Wait(); close(done) }()
 		select {

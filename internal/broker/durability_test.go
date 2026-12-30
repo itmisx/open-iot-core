@@ -237,24 +237,6 @@ func (s committedClaimError) ClaimQueued(st *session.State) ([]session.QueuedMsg
 	}
 	return nil, errSessionWriteFailed
 }
-func TestAmbiguousClaimFailureDoesNotEraseCommittedQueue(t *testing.T) {
-	r := newPolicyRig(t, policyFull, nil)
-	st := &session.State{ClientID: "ambiguous-claim", ExpiryInterval: 3600, ProtoVer: 5,
-		Queued: []session.QueuedMsg{{Topic: "t", Payload: []byte("already-accepted"), QoS: 1}}}
-	if err := r.sess.Save(context.Background(), st); err != nil {
-		t.Fatal(err)
-	}
-	r.b.opt.Sessions = committedClaimError{r.sessFault}
-	sub := r.dial(ConnInfo{})
-	sub.connect(st.ClientID, false)
-	sub.expect(packet.DISCONNECT)
-	r.waitClientGone(st.ClientID)
-	saved, _, err := r.sess.Load(context.Background(), st.ClientID)
-	if err != nil || len(saved.PendingQueued) != 1 {
-		t.Fatalf("ambiguous commit lost: %+v %v", saved, err)
-	}
-}
-
 func TestFailedClaimStartsExpiryWithoutLosingBacklog(t *testing.T) {
 	for _, mode := range []string{"ambiguous-commit", "memory-budget"} {
 		t.Run(mode, func(t *testing.T) {

@@ -1370,21 +1370,25 @@ func (s *ShardGroup) barrierLocal(shard uint64, timeout time.Duration) error {
 // 启动时要等它：分片没就绪时 Propose 返回 ErrNotLeader，而那条错误
 // 在连接路径上会变成"设备连不上"。
 func (s *ShardGroup) Ready() bool {
-	return s.routingReady(false)
+	return s.routingReady(context.Background(), false)
 }
 
 // RemoteAccessReady 验证当前已发布路由可服务，但不要求本节点在本组拥有副本。
 // 宿主只能在另一数据组已经就绪时使用它；单凭元数据接纳不能开放设备入口。
-func (s *ShardGroup) RemoteAccessReady() bool {
-	return s.routingReady(true)
+// 它要问别的节点，没有多数派时很慢，所以接收 ctx 供关闭时叫停。
+func (s *ShardGroup) RemoteAccessReady(ctx context.Context) bool {
+	return s.routingReady(ctx, true)
 }
 
-func (s *ShardGroup) routingReady(allowRemote bool) bool {
+func (s *ShardGroup) routingReady(ctx context.Context, allowRemote bool) bool {
 	route := s.routingView()
 	if route.awaitingPlacement && !allowRemote {
 		return false
 	}
 	info := s.nh.GetNodeHostInfo(dragonboat.NodeHostInfoOption{SkipLogInfo: true})
+	// 一次探测只读一遍成员表：读它要多数派，逐副本去读会在失去多数派时把
+	// 等待乘以副本数，而它们给出的是同一份地址（CLU-322）。
+	var members []Member
 	for i := uint64(0); i < s.count; i++ {
 		shard := s.shardBase() + i
 		if route.placement.contains(shard, route.local(shard)) {
@@ -1398,24 +1402,30 @@ func (s *ShardGroup) routingReady(allowRemote bool) bool {
 			s.rememberLeaderIn(route, shard, leader)
 			continue
 		}
-		if !s.remoteShardReady(shard) {
+		if s.transport == nil {
+			return false
+		}
+		if members == nil {
+			members = s.transport.membersContext(ctx)
+		}
+		if !s.remoteShardReady(ctx, members, shard) {
 			return false
 		}
 	}
 	return true
 }
 
-func (s *ShardGroup) remoteShardReady(shard uint64) bool {
+func (s *ShardGroup) remoteShardReady(ctx context.Context, members []Member, shard uint64) bool {
 	route := s.routingView()
-	if s.transport == nil {
-		return false
-	}
 	for _, replica := range route.placement.members(shard) {
 		node := route.node(shard, replica)
 		if node == "" {
 			continue
 		}
-		if leader, ready, err := s.transport.forwardShardStatus(node, shard); err == nil && ready {
+		if ctx.Err() != nil {
+			return false
+		}
+		if leader, ready, err := s.transport.forwardShardStatusAt(ctx, node, s.transport.addrIn(members, node), shard); err == nil && ready {
 			s.rememberLeaderIn(route, shard, leader)
 			return true
 		}

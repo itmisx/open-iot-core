@@ -526,7 +526,7 @@ func (s *Server) startReplication(ctx context.Context) error {
 //
 // 没有分区组时（单机，或装配尚未走到那一步）回真：这个判据只在集群下
 // 有意义，而在单机下让它恒假会把就绪探针永久钉死。
-func (s *Server) shardsReady() bool {
+func (s *Server) shardsReady(ctx context.Context) bool {
 	shadowShards := s.shadowShards.Load()
 	sessionReady := s.shards == nil || s.shards.Ready()
 	shadowReady := shadowShards == nil || shadowShards.Ready()
@@ -536,21 +536,21 @@ func (s *Server) shardsReady() bool {
 	// HRW可能将某一组的全部副本迁出，但另一组仍承载业务。此时通过
 	// 已发布路由远程访问空组；两组均未分配时须另行验证显式接入资格。
 	if s.shards != nil && sessionReady && shadowShards != nil {
-		return s.emptyGroupRemoteReady("shadow", shadowShards)
+		return s.emptyGroupRemoteReady(ctx, "shadow", shadowShards)
 	}
 	if shadowShards != nil && shadowReady && s.shards != nil {
-		return s.emptyGroupRemoteReady("session", s.shards)
+		return s.emptyGroupRemoteReady(ctx, "session", s.shards)
 	}
 	if s.dataAccessAllowed.Load() && s.deviceServiceAllowed() && !s.deviceServingStopped() {
-		return (s.shards == nil || s.shards.RemoteAccessReady()) &&
-			(shadowShards == nil || shadowShards.RemoteAccessReady())
+		return (s.shards == nil || s.shards.RemoteAccessReady(ctx)) &&
+			(shadowShards == nil || shadowShards.RemoteAccessReady(ctx))
 	}
 	return false
 }
 
 // 空组远程兜底只适用于已完成的布局，不能掩盖目标learner启动失败。
 // 已明确授权的零副本接入另走资格检查，不从另一组的就绪推导资格。
-func (s *Server) emptyGroupRemoteReady(name string, group *cluster.ShardGroup) bool {
+func (s *Server) emptyGroupRemoteReady(ctx context.Context, name string, group *cluster.ShardGroup) bool {
 	raw, err := s.kv.Get(shardLayoutKey)
 	if err != nil {
 		return false
@@ -563,7 +563,7 @@ func (s *Server) emptyGroupRemoteReady(name string, group *cluster.ShardGroup) b
 		return false
 	}
 	state, exists := record.States[name]
-	return exists && state.Target == nil && group.RemoteAccessReady()
+	return exists && state.Target == nil && group.RemoteAccessReady(ctx)
 }
 
 // runShardReadiness 把会话分区组的就绪持续写进就绪探针（CLU-118）。
@@ -585,7 +585,10 @@ func (s *Server) runShardReadiness(ctx context.Context) {
 		case <-ctx.Done():
 			return
 		case <-t.C:
-			now := s.shardsReady()
+			now := s.shardsReady(ctx)
+			if ctx.Err() != nil {
+				return // 被关闭叫停的探测没有结论，不能当成「失去 leader」。
+			}
 			if now == was {
 				continue
 			}

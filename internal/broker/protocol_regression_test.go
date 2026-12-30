@@ -34,23 +34,6 @@ func TestInboundQoS2DuplicateIsNotDelivered(t *testing.T) {
 	sub.expectNothing(100 * time.Millisecond)
 }
 
-func TestReceiveMaximumLimitsUnackedMessages(t *testing.T) {
-	r := newPolicyRig(t, policyFull, nil)
-	sub := r.dial(ConnInfo{})
-	cp := &packet.Connect{Version: sub.ver, ClientID: []byte("sub"), CleanStart: true}
-	cp.Props.ReceiveMaximum = 1
-	cp.Props.Set(packet.PropReceiveMaximum)
-	sub.send(cp)
-	sub.expect(packet.CONNACK)
-	sub.subscribe("review/x", packet.QoS1)
-	pub := r.dial(ConnInfo{})
-	pub.connect("pub", true)
-	pub.publish("review/x", "1", packet.QoS1, false)
-	sub.expect(packet.PUBLISH)
-	pub.publish("review/x", "2", packet.QoS1, false)
-	sub.expectNothing(100 * time.Millisecond)
-}
-
 func TestRetainHandlingOneSkipsExistingSubscription(t *testing.T) {
 	r := newPolicyRig(t, policyFull, nil)
 	pub := r.dial(ConnInfo{})

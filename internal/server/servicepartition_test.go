@@ -215,7 +215,7 @@ func TestServicePermissionAsymmetricIngressPartition(t *testing.T) {
 	proxy.closeConnections()
 	// 整个恢复（许可续约、分片就绪、建连与接纳）仍限在原来的 15 秒内。
 	deadline = time.Now().Add(15 * time.Second)
-	for !a.s.deviceServiceAllowed() || !a.s.shardsReady() {
+	for !a.s.deviceServiceAllowed() || !a.s.shardsReady(context.Background()) {
 		if time.Now().After(deadline) {
 			t.Fatal("网络恢复后15秒内未恢复服务许可", a.s.ready.NotReady())
 		}
@@ -321,7 +321,7 @@ func TestServicePermissionQuorumLossAndRecovery(t *testing.T) {
 	}
 	b.start()
 	deadline = time.Now().Add(10 * time.Second)
-	for !a.s.deviceServiceAllowed() || !a.s.shardsReady() {
+	for !a.s.deviceServiceAllowed() || !a.s.shardsReady(context.Background()) {
 		if time.Now().After(deadline) {
 			t.Fatal("多数派恢复后许可或分片未就绪", a.s.ready.NotReady())
 		}

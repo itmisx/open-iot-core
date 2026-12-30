@@ -312,9 +312,7 @@ func (g *dragonGroup) Barrier(timeout time.Duration) error {
 }
 
 // Members 返回当前成员列表。
-func (g *dragonGroup) Members() []Member {
-	ctx, cancel := g.ctx()
-	defer cancel()
+func (g *dragonGroup) Members(ctx context.Context) []Member {
 	members, _ := g.readMembers(ctx, false)
 	return members
 }
@@ -369,7 +367,7 @@ func (g *dragonGroup) addMember(id NodeID, addr string, replicaID uint64, nonVot
 	if replica == 0 {
 		return fmt.Errorf("cluster: 节点 %q 没有副本号，加入时必须给出 replicaId", id)
 	}
-	for _, m := range g.Members() {
+	for _, m := range g.Members(context.Background()) {
 		if m.ID == id {
 			return ErrAlreadyMember
 		}

@@ -1346,7 +1346,7 @@ X.509，CA 必须先存在。但「裸 `docker run` 要两条命令」这一半�
         与变更通知都按它判断
   - [x] **TST-159** 两条判据用例，证伪都确认过：关掉 applied index 落盘，第一条
         报「冷层里没有 applied index」；关掉启动时重建，既有的
-        `TestClusterModeRecoversFromItsOwnLog` 报「重启后热视图里没有这台设备」
+        「日志恢复」用例（现为 `TestRestartKeepsEveryRecordKind`）报热视图里没有设备
         ——正是预测的那个形状「单独上 P1 等于把控制面清空」
   - [x] `make gate` 与 `make cluster-test`（含杀 leader）全绿
 - [x] **`dragonGroup` 写好并测通**（`internal/cluster/dragongroup.go`，未接线）：
@@ -1365,7 +1365,7 @@ X.509，CA 必须先存在。但「裸 `docker run` 要两条命令」这一半�
         dragonboat 跑通之前就拆掉旧路，等于把唯一的退路也拆了，而共识层正是
         最不该没有退路的地方。这个开关是过渡性的——跑通之后它连同旧实现一起删，
         共识实现不该让部署方来选。
-        判据是 `TestClusterModeOnDragonboat`：单节点集群跑在 dragonboat 上，
+        判据是 `TestClusterModeWritesThroughTheLog`：单节点集群跑在 dragonboat 上，
         策略与设备经真的共识日志写入、热视图更新、revision 取自日志序号、
         applied index 照样落盘（换了实现 CLU-109 的规矩不变）
 - [x] **阶段 2 收尾完成（2026-11-20）：hashicorp/raft 整条退场。**
@@ -1432,7 +1432,7 @@ X.509，CA 必须先存在。但「裸 `docker run` 要两条命令」这一半�
       CrashLoopBackOff，而错误说的是"选举未完成或对端不可达"，看起来像网络。
       现在只有真的第一次起这个集群（冷层里还没有 applied index，CLU-109）
       才等自己当选。三进程验收碰不到它：那里杀掉的 leader 不会被自动拉起来。
-      回归用例 `TestBootstrapNodeRestartsWhenItIsNoLongerLeader`
+      回归用例 `TestRestartKeepsEveryRecordKind`（TST-395 并入）
 - [x] 文档里现在就错的说法一并改掉：两份 README 的依赖表、架构图、集群一行、
       许可表；`CLAUDE.md` 的代码布局；`Dockerfile` 的纯 Go 注释；集群 README
       的恢复那段
@@ -4409,3 +4409,6 @@ TST-248）。三条的归属要分清，因为它改变了该怎么防下一次�
 - [ ] CLU-132 的 A/B 重测（`tests/bench/connect-stage-ab.sh`，5 与 20 毫秒两档）：原数据量在 CLU-321 修复之前，归因不成立。
 - [x] CLU-319 / CLU-320 / TST-389 / TST-390：重跑门禁时查出的两处偶发失败，均为产品缺陷而非负载。一是线性一致读只问一次，应答在对端重启或分片换主时丢失就空等满 5 秒，恢复越过 60 秒期限、影子读取超时；二是协调者移除自己时，后台先完成会让管理接口把已成功的移除报成「不是 leader」。修复后两条相关用例各在并行负载下再跑 4 次全过，期限均未放宽。
 - [x] API-141：成员变更遇到数据迁移在途时由 400 改为 409，与放置、排空、围栏接口一致；状态码映射用例先红后绿。
+- [x] TST-395：第二批重复用例合并，移除 8 条、缩短 2 条，独有断言先并入保留的用例。
+- [x] CLU-322 / TST-396：失去多数派时节点关闭不再等成员读逐次超时，零副本节点由 15 秒以上降到 1.6 秒。用例先红后绿；只给就绪探测接上关闭信号时仍要 15 秒，卡点换成兴趣通告循环，所以改为在成员读的唯一入口统一叫停。三进程集群验收（含杀 leader）与完整门禁通过：cluster 206/206，server 310/310，整体覆盖率 87.3%，全程 10 分 3 秒。
+- [ ] 关闭时的会话检查点没有总期限：`stopDeviceServing` 等每个在线持久会话写完断开检查点，失去多数派时一次写入等 10 秒（`applyTO`），先判定未发送再等换主还会叠加一轮，且不受 `ShutdownTimeout` 约束。完整门禁里 `TestNodeDrainHandsOffOfflineSubscriptions` 的收尾因此超过 15 秒一次；用例已改为趁多数派还在先断开设备，产品行为未改。缩短等待会让断开前最后的会话状态更容易丢，须先定取舍。

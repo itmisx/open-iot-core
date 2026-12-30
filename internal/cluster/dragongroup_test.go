@@ -79,7 +79,7 @@ func TestDragonGroupSurface(t *testing.T) {
 		t.Fatalf("Barrier 失败: %v", err)
 	}
 
-	members := g.Members()
+	members := g.Members(context.Background())
 	if len(members) != 1 || members[0].ID != "node-a" || members[0].Addr != addr {
 		t.Fatalf("Members = %+v，期望一条 node-a/%s", members, addr)
 	}

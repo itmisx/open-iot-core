@@ -1,6 +1,7 @@
 package cluster
 
 import (
+	"context"
 	"encoding/gob"
 	"errors"
 	"fmt"
@@ -165,9 +166,87 @@ type countedAddressMembership struct {
 	reads atomic.Int64
 }
 
-func (g *countedAddressMembership) Members() []Member {
+func (g *countedAddressMembership) Members(ctx context.Context) []Member {
 	g.reads.Add(1)
-	return g.replicationGroup.Members()
+	return g.replicationGroup.Members(ctx)
+}
+
+// blockedMembership 模拟失去多数派：成员读一直没有结果，直到 ctx 被取消。
+type blockedMembership struct {
+	countedAddressMembership
+	entered chan struct{}
+}
+
+func (g *blockedMembership) Members(ctx context.Context) []Member {
+	g.reads.Add(1)
+	select {
+	case g.entered <- struct{}{}:
+	default:
+	}
+	select {
+	case <-ctx.Done():
+	case <-time.After(time.Second): // 与真实实现一样有界，只是短一些。
+	}
+	return nil
+}
+
+// 失去多数派时，就绪探测只等一次成员读，而且关闭能立即叫停它（CLU-322）。
+// 逐副本各等一次就会把等待乘以副本数，零副本节点曾因此 15 秒都退不出去。
+func TestRemoteReadinessReadsMembersOnceAndStopsOnCancel(t *testing.T) {
+	groups, _ := newTLSPair(t)
+	a := groups["a"]
+	real := a.g()
+	blocked := &blockedMembership{entered: make(chan struct{}, 1)}
+	blocked.replicationGroup = real
+	a.group.Store(&groupRef{g: blocked})
+	defer a.group.Store(&groupRef{g: real})
+	state := PlacementState{Version: 1, Generation: 1, Base: 16, Count: 1,
+		Current: map[uint64]map[NodeID]PlacementReplica{16: {
+			"x": {ID: 2, Address: "127.0.0.1:1"}, "y": {ID: 3, Address: "127.0.0.1:2"}, "z": {ID: 4, Address: "127.0.0.1:3"}}},
+		HighWater: map[uint64]uint64{16: 4}}
+	route, err := routingSnapshotForState(state, "a", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := &ShardGroup{base: 16, count: 1, transport: a, nh: real.(*dragonGroup).nh}
+	s.routing.Store(route)
+	if s.RemoteAccessReady(context.Background()) {
+		t.Fatal("对端都不可达却报告就绪")
+	}
+	if reads := blocked.reads.Load(); reads != 1 {
+		t.Fatalf("一次探测读了 %d 遍成员表，期望 1", reads)
+	}
+	<-blocked.entered
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan bool, 1)
+	go func() { done <- s.RemoteAccessReady(ctx) }()
+	<-blocked.entered
+	cancel()
+	select {
+	case ready := <-done:
+		if ready {
+			t.Fatal("被叫停的探测报告就绪")
+		}
+	case <-time.After(500 * time.Millisecond):
+		t.Fatal("取消之后探测仍在等成员表")
+	}
+	// 关闭叫停全部成员读：在途的立即返回，之后回最近一次读到的列表。
+	a.lastMembers.Store(&[]Member{{ID: "late-joiner", Addr: "known"}})
+	members := make(chan []Member, 1)
+	go func() { members <- a.Members() }()
+	<-blocked.entered
+	a.StopMemberReads()
+	select {
+	case got := <-members:
+		if len(got) != 1 || got[0].ID != "late-joiner" {
+			t.Fatalf("叫停之后没有沿用最近的成员列表: %+v", got)
+		}
+	case <-time.After(500 * time.Millisecond):
+		t.Fatal("叫停之后成员读仍在等")
+	}
+	if addr := a.addrOf("late-joiner"); addr != "known" {
+		t.Fatalf("叫停之后丢了后加入节点的地址: %q", addr)
+	}
 }
 
 func TestPlacedProposalDoesNotReadMetadataMembership(t *testing.T) {
@@ -263,7 +342,7 @@ func TestSafeRerouteAcceptsRecoveredRemoteLeader(t *testing.T) {
 
 type noEvictionMembershipRead struct{ replicationGroup }
 
-func (noEvictionMembershipRead) Members() []Member {
+func (noEvictionMembershipRead) Members(context.Context) []Member {
 	panic("驱逐通知不应读取共识成员表")
 }
 
