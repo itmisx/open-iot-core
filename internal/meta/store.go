@@ -1,6 +1,7 @@
 package meta
 
 import (
+	"bytes"
 	"context"
 	"encoding/binary"
 	"errors"
@@ -703,6 +704,36 @@ func (s *LocalStore) applyTx(rev Revision, cmd Command, tx Transaction) (Change,
 // 必须在持有 s.mu 时调用。
 func (s *LocalStore) applyWithTx(rev Revision, cmd Command, tx Transaction) (Change, func(), error) {
 	ch := Change{Revision: rev, Kind: cmd.Kind}
+	if cmd.Kind == CmdCompareRecord {
+		if tx == nil {
+			if s.inTx == nil {
+				return ch, nil, errors.New("meta: 条件写入要求事务适配器")
+			}
+			err := s.inTx(func(inner Transaction) error {
+				_, _, err := s.applyWithTx(rev, cmd, inner)
+				return err
+			})
+			return ch, nil, err
+		}
+		op := cmd.Records[0]
+		found, matches := false, false
+		// Scan 的空结果表示缺失；不能把 Get 的任意错误都当成键不存在。
+		if err := tx.Scan(op.Key, func(key, value []byte) bool {
+			if bytes.Equal(key, op.Key) {
+				found, matches = true, bytes.Equal(value, cmd.Condition.Value)
+			}
+			return false
+		}); err != nil {
+			return ch, nil, err
+		}
+		if found != cmd.Condition.Exists || (found && !matches) {
+			return ch, nil, nil
+		}
+		if op.Delete {
+			return ch, nil, tx.Delete(op.Key)
+		}
+		return ch, nil, tx.Set(op.Key, op.Value)
+	}
 	switch cmd.Kind {
 	case CmdNop:
 		// 只推进 revision 与确认时间。

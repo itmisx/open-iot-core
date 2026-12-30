@@ -509,6 +509,9 @@ func (c *conn) rejectPublish(pp *packet.Publish, rc reason.Code) error {
 // 契约 02 的两条分支在此汇合：单机下 remote 恒为空，但代码路径存在，
 // 集群化时填充 Transport 实现即可，不必改动调用方。
 func (b *Broker) route(from *conn, msg *router.Message, pp *packet.Publish) int {
+	if !b.serviceAllowed() {
+		return 0
+	}
 	// 抓包在投递之前看一眼。它不占订阅，所以不能等「有没有订阅者」再决定记不记。
 	b.fanoutCapture(msg)
 	local, remote := b.opt.Router.Route([]byte(msg.Topic))
@@ -629,6 +632,9 @@ func (b *Broker) forward(remote []cluster.NodeID, msg *router.Message) int {
 // 这里再转一次就会在两个互相有兴趣的节点之间无限弹（而 Frame.Origin
 // 的存在正是为了让这类环路可被识别——但最省的办法是这条路径根本不转发）。
 func (b *Broker) DeliverRemote(from cluster.NodeID, batch []cluster.Frame) {
+	if !b.serviceAllowed() {
+		return
+	}
 	for i := range batch {
 		f := &batch[i]
 		if f.Version != cluster.FrameVersion {
@@ -683,6 +689,9 @@ func (b *Broker) DeliverRemote(from cluster.NodeID, batch []cluster.Frame) {
 // 理由见 finishPublish 的说明。订阅者自己的会话写入失败在这里就地处置：
 // 断开那条连接，让它重连后从存储恢复。
 func (b *Broker) deliverTo(ref router.SubRef, msg *router.Message) bool {
+	if !b.serviceAllowed() {
+		return false
+	}
 	if msg.ExpiryUnixMs != 0 && b.opt.Now() >= msg.ExpiryUnixMs {
 		return false
 	}

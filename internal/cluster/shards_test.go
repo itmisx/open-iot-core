@@ -231,8 +231,17 @@ func TestShardLeaderFailureKeepsCommittedOrder(t *testing.T) {
 	for time.Now().Before(deadline) {
 		leader, _, ready, leaderErr := shards[survivors[0]].nh.GetLeaderID(base)
 		if leaderErr == nil && ready && leader != 0 && leader != leaderReplica {
-			newLeader = leader
-			break
+			// 一个副本先收到新任期不代表另一个已收到心跳；在同一故障
+			// 预算内等待所有存活视图一致，再核验只有一个 leader。
+			converged := true
+			for _, id := range survivors {
+				view := shards[id].LocalLeadership()
+				converged = converged && len(view) == 1 && view[0].Ready && view[0].Leader == shards[id].replicaNode[leader]
+			}
+			if converged {
+				newLeader = leader
+				break
+			}
 		}
 		time.Sleep(20 * time.Millisecond)
 	}
@@ -572,6 +581,7 @@ func TestSessionReadRoutesToPlacedReplica(t *testing.T) {
 		// 启动仍保持 RF=all；本用例把目录切成 RF=1，验证 Access 节点
 		// 在真正停掉非成员副本之前已经具备正确的远程读路径。
 		sg.placement = placement
+		sg.routing.Store(initialRoutingSnapshot(sg))
 		shards[id] = sg
 		fsms[id] = fsm
 		t.Cleanup(func() { _ = sg.Close() })
@@ -641,6 +651,8 @@ func TestSelectiveSessionReplicasServeNonMemberAccessNode(t *testing.T) {
 	}
 	_ = waitLeader(t, allGroups, 15*time.Second)
 	replicas := replicasOf(addrs)
+	layout := &ShardLayout{Version: 1, Generation: 1, Base: shardSessionBase,
+		Count: 4, RF: 3, Replicas: replicas, Peers: addrs}
 
 	shards := make(map[NodeID]*ShardGroup, len(ids))
 	fsms := make(map[NodeID]*shardFSM, len(ids))
@@ -649,7 +661,9 @@ func TestSelectiveSessionReplicasServeNonMemberAccessNode(t *testing.T) {
 		fsm := newShardFSM()
 		sg, err := groups[id].StartSessionShards(ShardOptions{
 			Count: 4, ReplicationFactor: 3,
-			Replicas: replicas, Peers: addrs, Bootstrap: id == "a",
+			// 各节点只交本地身份，分片成员必须来自同一份复制布局。
+			Layout: layout, Replicas: map[NodeID]uint64{id: replicas[id]},
+			Peers: map[NodeID]string{id: addrs[id]}, Bootstrap: id == "a",
 			Apply: fsm.apply, AppliedIndex: fsm.appliedIndex,
 			SnapshotTo:  func(uint64, io.Writer) error { return nil },
 			RestoreFrom: func(uint64, io.Reader) error { return nil },

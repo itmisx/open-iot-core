@@ -43,6 +43,7 @@ const (
 	sessionOpResume            uint8 = 10
 	sessionOpEnqueueBounded    uint8 = 11
 	sessionOpSaveQueuedBounded uint8 = 12
+	sessionOpSourceFence       uint8 = 13
 )
 
 // MergeSessionProposals 把多个 Access 节点已经形成的会话 batch 在 shard
@@ -92,6 +93,12 @@ func splitSessionProposal(raw []byte, viewScratch []json.RawMessage,
 	if err != nil {
 		return nil, false, err
 	}
+	if cmd.op == sessionOpSourceFence {
+		if _, err := decodeSessionCmd(raw); err != nil {
+			return nil, false, err
+		}
+		return append(partScratch, raw), true, nil
+	}
 	if cmd.op == sessionOpExpire {
 		return append(partScratch, raw), true, nil
 	}
@@ -106,7 +113,10 @@ func splitSessionProposal(raw []byte, viewScratch []json.RawMessage,
 	}
 	for _, part := range parts {
 		sub, derr := decodeSessionMergeView(part, false, nil)
-		if derr != nil || sub.op == sessionOpBatch || sub.op == sessionOpExpire {
+		if derr == nil && sub.op == sessionOpSourceFence {
+			return nil, false, errors.New("store: 会话业务批不能包含来源围栏")
+		}
+		if derr != nil || sub.op == sessionOpBatch || sub.op == sessionOpExpire || sub.op == sessionOpSourceFence {
 			return parts, true, nil
 		}
 	}
@@ -303,7 +313,9 @@ type sessionCmd struct {
 	NowMs int64 `json:"n,omitempty"`
 	// Batch 仅在 Op=sessionOpBatch 时有值。用 RawMessage 避免把已经
 	// 编码好的子命令再做一次 base64；子命令仍各自带版本号。
-	Batch []json.RawMessage `json:"b,omitempty"`
+	Batch  []json.RawMessage   `json:"b,omitempty"`
+	Source string              `json:"source,omitempty"`
+	Fence  *SessionSourceFence `json:"source_fence,omitempty"`
 }
 
 const (
@@ -451,6 +463,13 @@ func decodeSessionCmd(raw []byte) (*sessionCmd, error) {
 	}
 	if c.V != sessionCmdVersion {
 		return nil, fmt.Errorf("store: 会话命令版本 %d 不支持", c.V)
+	}
+	if c.Op == sessionOpSourceFence {
+		if c.Fence == nil || c.Fence.Source == "" || c.Fence.Generation == 0 || c.ClientID != "" || c.Source != "" || c.State != nil || c.Msg != nil || c.Epoch != 0 || c.LiveEpoch != 0 || c.Checkpoint != nil || c.QueueLimit != 0 || c.UpTo != 0 || c.NowMs != 0 || len(c.Batch) != 0 {
+			return nil, errors.New("store: 无效会话来源围栏")
+		}
+	} else if c.Fence != nil {
+		return nil, errors.New("store: 非围栏会话命令携带围栏")
 	}
 	return &c, nil
 }

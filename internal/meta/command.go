@@ -20,12 +20,16 @@ const (
 	// CmdSetThings 在一条日志里原子地写入一批设备。它只用于有界的控制面
 	// 批量开通，避免百万设备产生百万条 Raft 日志。
 	CmdSetThings
+	// CmdCompareRecord 仅在事务内的旧记录与预期一致时替换一条冷记录。
+	// 独立命令号使旧二进制拒绝它，不能在旧 CmdNop 上加一个会被忽略的条件。
+	CmdCompareRecord
 )
 
 var cmdKindName = [...]string{
 	"Nop", "SetCert", "DeleteCert", "SetThing", "DeleteThing",
 	"SetPolicySet", "DeletePolicySet", "SetAttrSlots",
 	"SetThings",
+	"CompareRecord",
 }
 
 // MaxThingsPerCommand 限制一条复制日志里的设备数，防止管理面用超大请求
@@ -104,6 +108,13 @@ type RecordOp struct {
 	Delete bool
 }
 
+// RecordCondition 区分「键不存在」与「存在但值为空」。比较失败是已应用的
+// 无操作，Apply 返回的 revision 只证明命令已执行；调用方须读取记录确认结果。
+type RecordCondition struct {
+	Exists bool   `json:"exists"`
+	Value  []byte `json:"value,omitempty"`
+}
+
 // Command 是复制日志中的一条命令。
 //
 // 状态机对相同 ID 幂等（PRD CLU-036）：同一条命令被重复投递时，
@@ -128,7 +139,8 @@ type Command struct {
 	// 可以单独出现在 CmdNop 上：角色别名、已注册 CA、检索开关这几样
 	// 不进热视图，但在集群里同样必须复制，否则它们只存在于收到请求的
 	// 那一个节点上。
-	Records []RecordOp
+	Records   []RecordOp
+	Condition *RecordCondition
 
 	// Shadow 是一条影子命令的编码，本包不解释它（与 Records 同一模式）。
 	//
@@ -143,6 +155,19 @@ type Command struct {
 // 状态机在应用前校验，避免把非法命令写进日志——日志一旦提交就无法回滚，
 // 只能以新命令补偿（PRD CLU-046）。
 func (c *Command) Validate() error {
+	if c.Kind == CmdCompareRecord {
+		if c.ID == "" || c.Condition == nil || len(c.Records) != 1 || len(c.Records[0].Key) == 0 ||
+			c.Cert != nil || c.Thing != nil || len(c.Things) != 0 || c.Policy != nil || len(c.AttrSlots) != 0 || len(c.Shadow) != 0 || c.RequestedRevision != 0 {
+			return errors.New("meta: 条件写入仅允许幂等 ID、一个冷记录与其比较条件")
+		}
+		if !c.Condition.Exists && len(c.Condition.Value) != 0 {
+			return errors.New("meta: 不存在条件不能携带旧值")
+		}
+		return nil
+	}
+	if c.Condition != nil {
+		return errors.New("meta: 比较条件仅允许用于 CompareRecord")
+	}
 	for i := range c.Records {
 		if len(c.Records[i].Key) == 0 {
 			return errors.New("meta: 冷层记录的键为空")

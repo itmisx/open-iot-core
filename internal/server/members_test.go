@@ -1,6 +1,7 @@
 package server
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"net/http"
@@ -9,7 +10,74 @@ import (
 	"testing"
 
 	"github.com/itmisx/open-iot-core/internal/cluster"
+	"github.com/itmisx/open-iot-core/internal/config"
 )
+
+func TestListMembersExcludesNonVotingFromQuorum(t *testing.T) {
+	r := newAdminRig(t, func(c *config.Config) {
+		clusterConfig(t, c, "a")
+		c.Cluster.Replication.MetadataVoterLimit = 1
+	})
+	r.start()
+	if code, body := r.adminReq(t, "POST", "/api/admin/v1/cluster/members", map[string]any{
+		"id": "extra-voter", "addr": freeAddr(t), "replicaId": 3,
+	}); code == http.StatusOK {
+		t.Fatalf("越过复制的 voter 上限: %s", body)
+	}
+	if code, body := r.adminReq(t, "POST", "/api/admin/v1/cluster/members", map[string]any{
+		"id": "observer", "addr": freeAddr(t), "replicaId": 2, "nonVoting": true,
+	}); code != http.StatusOK {
+		t.Fatalf("非投票加入请求: %d %s", code, body)
+	}
+	code, body := r.adminReq(t, "GET", "/api/admin/v1/cluster/members", nil)
+	var got struct {
+		Members []memberResponse `json:"members"`
+		Quorum  int              `json:"quorum"`
+	}
+	if code != http.StatusOK {
+		t.Fatalf("%d: %s", code, body)
+	}
+	if err := json.Unmarshal(body, &got); err != nil {
+		t.Fatal(err)
+	}
+	if len(got.Members) != 2 || got.Quorum != 1 {
+		t.Fatalf("非投票节点改变了多数派: %+v", got)
+	}
+	for _, member := range got.Members {
+		if member.ID == "observer" && member.NonVoting {
+			if err := r.s.RemoveClusterMember("a"); !errors.Is(err, cluster.ErrLastMember) {
+				t.Fatal("允许删除最后一个 voter", err)
+			}
+			// 该装置的 observer 没有运行进程；分别验证复制排除与底层移除。
+			// 真正设备排空及生产删除入口由双 Server 扩缩容用例覆盖。
+			if err := r.s.excludePlacementNode(context.Background(), "observer"); err != nil {
+				t.Fatal(err)
+			}
+			if err := r.s.repl.RemoveMember("observer"); err != nil {
+				t.Fatal(err)
+			}
+			raw, err := r.s.kv.Get(shardLayoutKey)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var record shardLayoutsRecord
+			if err := json.Unmarshal(raw, &record); err != nil {
+				t.Fatal(err)
+			}
+			if !record.ExcludedNodes["observer"] {
+				t.Fatal("删除前未持久化放置排除记录")
+			}
+			if _, err := planPlacementRecord(raw, map[cluster.NodeID]string{"a": r.cfg.Cluster.Replication.Addr, "observer": freeAddr(t)}); err == nil {
+				t.Fatal("退役节点重新进入数据放置")
+			}
+			if err := r.s.AddClusterNonVotingMember("observer", freeAddr(t), 3); err == nil {
+				t.Fatal("退役节点被重新接纳")
+			}
+			return
+		}
+	}
+	t.Fatalf("未暴露非投票成员角色: %+v", got)
+}
 
 // TestListMembersReportsQuorum 成员接口要给出多数派所需票数。
 //
@@ -51,6 +119,8 @@ func TestMemberChangeNeedsToken(t *testing.T) {
 	r.start()
 	for _, c := range []struct{ method, path string }{
 		{"GET", "/api/admin/v1/cluster/members"},
+		{"GET", "/api/admin/v1/cluster/placement"},
+		{"PUT", "/api/admin/v1/cluster/placement"},
 		{"POST", "/api/admin/v1/cluster/members"},
 		{"DELETE", "/api/admin/v1/cluster/members/d"},
 	} {
@@ -106,6 +176,8 @@ func TestMemberErrorStatusCodes(t *testing.T) {
 		{cluster.ErrAlreadyMember, http.StatusConflict},
 		{cluster.ErrNotMember, http.StatusConflict},
 		{cluster.ErrLastMember, http.StatusConflict},
+		// 数据迁移在途：与放置、排空、围栏接口给出同一个码（API-141）
+		{errPlacementBusy, http.StatusConflict},
 		{errors.New("别的毛病"), http.StatusBadRequest},
 	}
 	for _, c := range cases {
@@ -148,19 +220,9 @@ func TestMemberChangeNeedsReplication(t *testing.T) {
 	}
 }
 
-// TestSelectiveReplicaPlacementFreezesMembership 选择性副本因子要冻结成员变更。
-//
-// 两个因子都要查。放置由 replicas 与 RF 算出、不落盘、也没有副本迁移
-// 流程，所以在线加一个节点之后新成员算出的是另一套放置，而已有节点的
-// 数据是按旧放置裁剪过的——丢的那部分不指向成员变更。
-//
-// 只查会话那一个是这条规则的上一版：影子那一侧同样做过 PruneNonLocal，
-// 于是只开影子 RF 时成员变更照常通过，丢的是影子。
-//
-// 这里测的是判定本身而不是两个入口：入口要走到判定之后那一步需要一个
-// 真的复制组（repl 是具体类型，造不出替身），而"单机先拒"由上面那条
-// 用例盯着。活的那条路径在 make cluster-test 里。
-func TestSelectiveReplicaPlacementFreezesMembership(t *testing.T) {
+// 旧布局缺少逐副本身份，不能允许在线成员变更；版本 2 由复制目标
+// 驱动迁移。会话与影子的旧配置诊断必须保持一致。
+func TestLegacySelectiveReplicaPlacementFreezesMembership(t *testing.T) {
 	cases := []struct {
 		name     string
 		session  uint64
@@ -176,6 +238,12 @@ func TestSelectiveReplicaPlacementFreezesMembership(t *testing.T) {
 		s := &Server{}
 		s.cfg.Cluster.Replication.SessionReplicationFactor = c.session
 		s.cfg.Cluster.Replication.ShadowReplicationFactor = c.shadow
+		if err := s.requireDynamicMembershipLayout(shardLayoutsRecord{Version: 2}); err != nil {
+			t.Errorf("%s: 身份布局仍被无条件冻结: %v", c.name, err)
+		}
+		if err := s.requireDynamicMembershipLayout(shardLayoutsRecord{Version: 1}); err == nil {
+			t.Errorf("%s: 旧布局绕过动态身份检查", c.name)
+		}
 		got := s.selectiveReplicaPlacement()
 		if got != c.wantKnob {
 			t.Errorf("%s: 生效的旋钮 = %q，期望 %q", c.name, got, c.wantKnob)

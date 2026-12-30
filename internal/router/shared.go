@@ -235,6 +235,16 @@ func (s *SharedGroups) LeaveAll(clientID string) int {
 	return n
 }
 
+func (s *SharedGroups) eachClient(fn func(string)) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	for _, g := range s.groups {
+		for i := range g.members {
+			fn(g.members[i].ClientID)
+		}
+	}
+}
+
 // MatchInto 为一个主题选出所有匹配组各自的投递目标。
 //
 // 多个含通配符的共享订阅同时命中时，每个匹配组各投递一份副本

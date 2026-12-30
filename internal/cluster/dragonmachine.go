@@ -43,6 +43,7 @@ type ShardEntry struct {
 }
 
 type metaMachine struct {
+	prepare func() error
 	// apply 应用一条已提交日志，index 即 raft 日志序号。
 	// 它必须在返回前把状态与 index 一起落盘（见 Update 的说明）。
 	//
@@ -79,6 +80,11 @@ func (m *metaMachine) Open(stopc <-chan struct{}) (uint64, error) {
 	}
 	if m.appliedIndex == nil {
 		return 0, errors.New("cluster: 状态机没有提供 applied index")
+	}
+	if m.prepare != nil {
+		if err := m.prepare(); err != nil {
+			return 0, err
+		}
 	}
 	return m.appliedIndex(), nil
 }

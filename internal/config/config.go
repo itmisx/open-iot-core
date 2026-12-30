@@ -115,6 +115,10 @@ type ClusterConfig struct {
 // 是另一条信任链——拿设备证书就能冒充节点，等于把元数据写入权发给了
 // 任何一台设备（CLU-068）。
 type ReplicationConfig struct {
+	// MetadataNonVoting 仅用于 join；初始角色跨重启保持不变。
+	MetadataNonVoting bool `yaml:"metadata_non_voting"`
+	// MetadataVoterLimit 在初始复制布局中固定；0 保留旧集群无限制行为。
+	MetadataVoterLimit uint64 `yaml:"metadata_voter_limit"`
 	// Addr 是本节点的复制监听地址。
 	Addr string `yaml:"addr"`
 	// Peers 是**初始**成员：节点 ID 到复制地址的映射，须含本节点自己。
@@ -193,11 +197,9 @@ type ReplicationConfig struct {
 	// 所有初始投票节点承载全部分片。生产建议在至少 4 个节点时设为 3，
 	// 让会话写入不再随集群节点数等比例放大。
 	//
-	// 它与初始 Replicas、分片数一起算出放置，而放置固化在本节点的
-	// `session-layout.json` 里：落盘之后**不可变**，下次启动算出不一样
-	// 就拒绝启动（CLU-140）。缺的是逐分片的 Raft 副本迁移，所以非零值
-	// 会让在线增删成员直接被拒绝（见 server.selectiveReplicaPlacement），
-	// 而不是先成功再丢数据。要改放置只能重建数据目录。
+	// 初始放置由 Replicas、RF 和分片数决定，静态布局守卫禁止直接改配置。
+	// 版本 2 复制布局允许接纳新成员，再通过显式目标逐副本迁移；
+	// 接纳本身不分配数据，旧布局仍拒绝在线成员变更。
 	SessionReplicationFactor uint64 `yaml:"session_replication_factor"`
 	// ShadowShards 把新影子写入从 metadata Raft 日志拆到独立日志。
 	// 0 保持旧路径，便于滚动升级；启用时所有节点必须同时配置相同值。
@@ -206,7 +208,7 @@ type ReplicationConfig struct {
 	// ShadowReplicationFactor 是每个影子分片的副本数。0 保持 RF=all；
 	// 启用 shadow_shards 的新集群建议设为 3。
 	//
-	// 与 SessionReplicationFactor 同一条约束：非零值冻结在线成员变更。
+	// 与 SessionReplicationFactor 一样，仅版本 2 身份布局允许在线迁移。
 	// 这一侧还多一件事——启用时会把本节点不该承载的历史影子裁掉
 	// （PruneNonLocal），所以它比会话那一侧更不能靠"事后再改回 0"。
 	ShadowReplicationFactor uint64 `yaml:"shadow_replication_factor"`

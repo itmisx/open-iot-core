@@ -13,6 +13,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"sort"
 	"strings"
@@ -181,7 +182,10 @@ func (r *testRig) stop() {
 	select {
 	case <-r.done:
 	case <-time.After(15 * time.Second):
-		r.t.Error("节点未在 15 秒内退出")
+		// 保留原期限并记录阻塞栈，便于区分复制、网络与设备排空。
+		stack := make([]byte, 1<<20)
+		n := runtime.Stack(stack, true)
+		r.t.Errorf("节点 %s 未在 15 秒内退出\n%s", r.mf.NodeID, stack[:n])
 	}
 	r.cancel = nil
 }
@@ -301,7 +305,7 @@ func (c *mqttClient) expect(want packet.Type) packet.Packet {
 		c.t.Fatalf("期望 %s，读取失败: %v", want, err)
 	}
 	if p.Type() != want {
-		c.t.Fatalf("收到 %s，期望 %s", p.Type(), want)
+		c.t.Fatalf("收到 %s (%+v)，期望 %s", p.Type(), p, want)
 	}
 	return p
 }
@@ -442,7 +446,7 @@ func TestHealthAndReadyEndpoints(t *testing.T) {
 		// shards 在单机下恒为就绪（没有分区组），但仍要出现在报告里：
 		// 集群下它是"会话写得进去吗"的唯一出口（CLU-118），而一个只在
 		// 集群下才出现的组件会让两种形态的探针输出不是同一个形状。
-		compShards: true,
+		compShards: true, compService: true,
 	}
 	for _, c := range ready.Components {
 		if !want[c.Name] {
@@ -1813,5 +1817,71 @@ func TestControlPlaneSurvivesRestart(t *testing.T) {
 	}
 	if got.Attributes["site"] != "sh" {
 		t.Errorf("属性 = %v", got.Attributes)
+	}
+}
+
+// connackWithin 按**剩余的恢复预算**读 CONNACK，而不是 recv 默认的 5 秒。
+//
+// 每次集群 CONNECT 都必经一轮所有权 Claim 的写语义 RPC，而它由分片的
+// applyTimeout（默认 10 秒）兜底——刚从单向黑洞里恢复的节点上，这一步
+// 本来就可能慢于 5 秒。用 5 秒读超时去等它，等于把产品自己允许的慢
+// 路径记成用例失败，而 TST-327 要证明的是「15 秒内真的拿到成功 CONNACK」，
+// 那个总期限才是判据。读超时之外的错误仍然立即失败。
+func connackWithin(c *mqttClient, clientID string, budget time.Duration) (*packet.Connack, error) {
+	c.t.Helper()
+	c.send(&packet.Connect{Version: packet.V5, ClientID: []byte(clientID), CleanStart: true})
+	deadline := time.Now().Add(budget)
+	for {
+		p, err := c.recv()
+		if err == nil {
+			ack, ok := p.(*packet.Connack)
+			if !ok {
+				return nil, errors.New("收到的不是 CONNACK: " + p.Type().String())
+			}
+			return ack, nil
+		}
+		var timeout net.Error
+		if !errors.As(err, &timeout) || !timeout.Timeout() || !time.Now().Before(deadline) {
+			return nil, err
+		}
+	}
+}
+
+// connectDeviceWithin 在给定预算内取得一次成功 CONNACK，这一族恢复用例
+// 反复踩到同样两件事：
+//
+//  1. CONNACK 可以慢于单次读超时（见 connackWithin）；
+//  2. 明确的 ServerUnavailable 只能退避**至少 1 秒**后换新连接重试——同一
+//     clientId 的连接速率是 1/秒（QTA-028），25ms 一轮的重连风暴自己就会
+//     把 CONNACK 变成 ConnectionRateExceeded，于是用例读到的是「被非暂时
+//     原因拒绝」，真正的恢复路径根本没被验到。
+//
+// 其余拒绝码与非超时读错误立即失败；预算是调用方给的那一份，不延长，
+// 也不重放任何业务写。
+func connectDeviceWithin(t *testing.T, dial func() (*mqttClient, error),
+	clientID string, budget time.Duration,
+) *mqttClient {
+	t.Helper()
+	deadline := time.Now().Add(budget)
+	for attempt := 1; ; attempt++ {
+		c, err := dial()
+		if err != nil {
+			t.Fatal("建连失败", err, "尝试", attempt)
+		}
+		ack, err := connackWithin(c, clientID, time.Until(deadline))
+		if err != nil {
+			t.Fatal("预算内未收到 CONNACK", err, "尝试", attempt)
+		}
+		if ack.Code == reason.Success {
+			return c
+		}
+		_ = c.nc.Close()
+		if ack.Code != reason.ServerUnavailable {
+			t.Fatal("连接被非暂时原因拒绝", ack.Code, "尝试", attempt)
+		}
+		if time.Until(deadline) <= 1100*time.Millisecond {
+			t.Fatal("预算内无法再次退避", ack.Code, "尝试", attempt)
+		}
+		time.Sleep(1100 * time.Millisecond)
 	}
 }

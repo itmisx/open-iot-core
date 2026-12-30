@@ -52,7 +52,8 @@ read off the code — gate-enforced conventions, the usual traps and their accep
 
 ```bash
 make gate      # Merge gate; must be entirely green
-make test      # Fast regression
+make test-quick # Everyday subset; skips the multi-node cluster tests
+make test      # All tests, without race detection or coverage
 make console   # Required after changing web/console/src/ or docs/tutorial/
 make sim       # Simulation sweep (run after changing the broker; not in CI)
 make fuzz-long # Long fuzz (run after changing mqtt/authz/shadow; not in CI)
@@ -63,6 +64,14 @@ make help      # All targets
 `make gate` = `fmt-check` `vet` `contract` `test-race` `cover-check` `cross` `fuzz-short`.
 Coverage thresholds: `internal/mqtt`, `internal/authz` and `internal/shadow` at no less than
 **95%**, overall no less than **85%**.
+
+Tests in `internal/server` and `internal/cluster` run once, collecting race detection and coverage together, and the
+result is shared by `test-race` and `cover-check`. To run just these two, put them in one
+command: `make test-race cover-check`. The tests run in parallel across several processes. The degree of parallelism
+follows the CPU core count; use `TEST_JOBS=1 make gate` to run them serially. On macOS, test
+data is placed on a temporary RAM disk that is unmounted afterwards; set `TEST_RAMDISK=0` to use
+the regular disk. Do not let the machine sleep or close its lid during a run; tests that span the
+sleep fail with timeouts.
 
 ## Suites outside the gate
 

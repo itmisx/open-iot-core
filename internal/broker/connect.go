@@ -10,7 +10,6 @@ import (
 	"github.com/itmisx/open-iot-core/internal/mqtt/packet"
 	"github.com/itmisx/open-iot-core/internal/mqtt/reason"
 	"github.com/itmisx/open-iot-core/internal/quota"
-	"github.com/itmisx/open-iot-core/internal/router"
 	"github.com/itmisx/open-iot-core/internal/session"
 )
 
@@ -80,6 +79,9 @@ func (c *conn) timedSessionWrite(f func() error) error {
 // 最后才抢占所有权（有副作用，会踢掉别人）。
 func (c *conn) handleConnect(ctx context.Context, cp *packet.Connect) error {
 	c.ver = cp.Version
+	if !c.b.serviceAllowed() {
+		return ErrServiceUnavailable
+	}
 	if c.ver == packet.V5 && cp.Props.MaximumPacketSize != 0 {
 		c.retryState().peerMaxPacket = cp.Props.MaximumPacketSize
 	}
@@ -716,35 +718,7 @@ func (c *conn) replaySubscriptions(st *session.State) {
 	if n := len(st.Subscriptions); n > 0 {
 		c.b.opt.Limiter.Acquire(quota.SubsPerConn, st.ClientID, n)
 	}
-	for _, s := range st.Subscriptions {
-		filter := s.Filter
-		if s.Share != "" {
-			filter = "$share/" + s.Share + "/" + s.Filter
-		}
-		// 全局额度按"这一条是不是真的要往路由表里新加"来占。
-		//
-		// 常见情形是不占：持久会话断开期间订阅一直留在路由表里，额度也
-		// 从未归还，重放只是就地替换。但有两种情形是真的要新加，而它们
-		// 此前都在白拿路由表条目——① 节点重启：路由表是内存的，从 bbolt
-		// 恢复出来的持久会话重放时路由表是空的，于是额度永久少记（下次
-		// 重订阅同一条时才被当成新订阅补上，到那时账已经歪了）；
-		// ② 接管一个清洁会话：它的 persist 已经把订阅从路由表摘掉并归还
-		// 了额度，而接过来的运行时状态里还有。
-		// 两种都只能问路由表，问会话会给出相反的答案。
-		if !c.b.opt.Router.Has(st.ClientID, filter) {
-			c.b.opt.Limiter.Acquire(quota.Subscriptions, "", 1)
-		}
-		_ = c.b.opt.Router.Subscribe(router.Subscription{
-			ClientID:       st.ClientID,
-			Filter:         filter,
-			QoS:            s.QoS,
-			NoLocal:        s.NoLocal,
-			RetainAsPub:    s.RetainAsPub,
-			RetainHandling: s.RetainHandling,
-			ID:             s.ID,
-			Persistent:     st.ExpiryInterval > 0,
-		})
-	}
+	c.b.installRoutes(st)
 }
 
 // flushQueued atomically claims offline messages into a durable online backlog.

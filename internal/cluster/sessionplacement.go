@@ -11,9 +11,8 @@ import (
 
 // sessionPlacement 是会话 Raft 分片的确定性副本放置表。
 //
-// 当前运行路径仍使用 RF=all；先把「哪些节点承载哪个分片」从
-// StartSessionShards 的隐含假设抽出来，后续才能安全地切到 RF=3。
-// 放置输入必须来自持久化的初始成员表，不能每次按当前成员临时重算：
+// 生产装配的输入来自元数据日志中的初始布局；直接使用此包的装配仍可
+// 传入初始成员表。支持 RF=all 与选择性副本，不能按当前成员临时重算：
 // 加一个节点若直接改变既有分片的副本集，而没有先做 Raft 成员迁移，
 // 等于让新节点把空目录当成已有日志启动。
 type sessionPlacement struct {
@@ -171,6 +170,10 @@ func ensureShardLayout(dir, name, label string, want sessionLayoutRecord, hasExi
 		if err := json.Unmarshal(raw, &got); err != nil {
 			return fmt.Errorf("cluster: %s布局 %s 损坏: %w", label, path, err)
 		}
+		// v2 是动态迁移的不可逆本地守卫；仅新读取器接受，不能写回 v1。
+		if got.Version == 2 || got.Version == 3 || got.Version == 4 || got.Version == 5 {
+			want.Version = got.Version
+		}
 		wantRaw, _ := json.Marshal(want)
 		gotRaw, _ := json.Marshal(got)
 		if string(wantRaw) != string(gotRaw) {
@@ -184,7 +187,12 @@ func ensureShardLayout(dir, name, label string, want sessionLayoutRecord, hasExi
 	if hasExisting && !want.All {
 		return fmt.Errorf("cluster: 现有 RF=all %s日志不能直接切为选择性副本；须先执行 Raft 副本迁移", label)
 	}
-	raw, err = json.MarshalIndent(want, "", "  ")
+	return writeShardLayout(dir, name, label, want)
+}
+
+func writeShardLayout(dir, name, label string, want sessionLayoutRecord) error {
+	path := filepath.Join(dir, name)
+	raw, err := json.MarshalIndent(want, "", "  ")
 	if err != nil {
 		return err
 	}

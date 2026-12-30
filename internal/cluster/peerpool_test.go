@@ -306,3 +306,12 @@ func TestPeerPoolDropsStaleAndCapsSize(t *testing.T) {
 		t.Fatal("drop 之后不该还取得出连接")
 	}
 }
+
+func TestShadowWriteCarriesAuthenticatedSource(t *testing.T) {
+	groups, _ := newTLSPair(t)
+	groups["b"].SetShadowHandlersWithSource(func(from NodeID, raw []byte) ([]byte, error) { return []byte(string(from) + ":" + string(raw)), nil }, nil)
+	raw, err := groups["a"].ForwardShadowWrite("b", []byte(`{"source":"forged"}`))
+	if err != nil || string(raw) != `a:{"source":"forged"}` {
+		t.Fatal(string(raw), err)
+	}
+}

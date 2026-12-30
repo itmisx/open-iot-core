@@ -317,16 +317,17 @@ func NewShardOwnership(group *TLSGroup, shards *ShardGroup, evictBuf int) (*Shar
 }
 
 func (o *ShardOwnership) route(clientID string) (uint64, NodeID, bool, error) {
+	route := o.shards.routingView()
 	shard := o.shards.ShardOf(clientID)
-	if !o.shards.placement.contains(shard, o.shards.replica) {
+	if !route.placement.contains(shard, route.local(shard)) {
 		// 非副本 Access 节点的 NodeHost 不认识这个 shard。先把请求发给
 		// 放置表的首选 leader；接收端仍会用当前 Raft term 做权威判定，
 		// 所以这里绝不能自行制造 epoch。
-		replica, ok := o.shards.placement.leader(shard)
+		replica, ok := route.placement.leader(shard)
 		if !ok {
 			return shard, "", false, ErrNotLeader
 		}
-		node := o.shards.replicaNode[replica]
+		node := route.node(shard, replica)
 		if node == "" {
 			return shard, "", false, ErrNotLeader
 		}
@@ -336,11 +337,11 @@ func (o *ShardOwnership) route(clientID string) (uint64, NodeID, bool, error) {
 	if err != nil || !ok {
 		return shard, "", false, ErrNotLeader
 	}
-	node := o.shards.replicaNode[leader]
+	node := route.node(shard, leader)
 	if node == "" || term == 0 || term > math.MaxUint32 {
 		return shard, "", false, ErrNotLeader
 	}
-	return shard, node, leader == o.shards.replica, nil
+	return shard, node, leader == route.local(shard), nil
 }
 
 func (o *ShardOwnership) Claim(ctx context.Context, clientID string, node NodeID) (Epoch, error) {
@@ -599,13 +600,14 @@ func (o *ShardOwnership) remoteTargets(clientID string, first NodeID) []NodeID {
 }
 
 func (o *ShardOwnership) claimLocal(shard uint64, clientID string, node NodeID) (Epoch, ownerRec, bool, error) {
+	route := o.shards.routingView()
 	o.mu.Lock()
 	defer o.mu.Unlock()
 	if o.closed {
 		return ZeroEpoch, ownerRec{}, false, ErrClosed
 	}
 	leader, term64, ok, err := o.shards.nh.GetLeaderID(shard)
-	if err != nil || !ok || leader != o.shards.replica || term64 == 0 || term64 > math.MaxUint32 {
+	if err != nil || !ok || leader != route.local(shard) || term64 == 0 || term64 > math.MaxUint32 {
 		return ZeroEpoch, ownerRec{}, false, ErrNotLeader
 	}
 	term := uint32(term64)
@@ -617,13 +619,20 @@ func (o *ShardOwnership) claimLocal(shard uint64, clientID string, node NodeID) 
 	if st.seq == math.MaxUint32 {
 		return ZeroEpoch, ownerRec{}, false, errors.New("cluster: 分片 epoch 序号耗尽")
 	}
-	st.seq++
-	ep := MakeEpoch(term, st.seq)
-	prev, had := st.put(clientID, node, ep)
-	return ep, prev, had, nil
+	var ep Epoch
+	var prev ownerRec
+	var had bool
+	err = o.withSource(shard, node, func() error {
+		st.seq++
+		ep = MakeEpoch(term, st.seq)
+		prev, had = st.put(clientID, node, ep)
+		return nil
+	})
+	return ep, prev, had, err
 }
 
 func (o *ShardOwnership) claimLocalBatch(shard uint64, claims []wireOwnershipClaimItem) []wireOwnershipResult {
+	route := o.shards.routingView()
 	out := make([]wireOwnershipResult, len(claims))
 	o.mu.Lock()
 	defer o.mu.Unlock()
@@ -634,7 +643,7 @@ func (o *ShardOwnership) claimLocalBatch(shard uint64, claims []wireOwnershipCla
 		return out
 	}
 	leader, term64, ok, err := o.shards.nh.GetLeaderID(shard)
-	if err != nil || !ok || leader != o.shards.replica || term64 == 0 || term64 > math.MaxUint32 {
+	if err != nil || !ok || leader != route.local(shard) || term64 == 0 || term64 > math.MaxUint32 {
 		for i := range out {
 			out[i].Err = ErrNotLeader.Error()
 		}
@@ -655,11 +664,15 @@ func (o *ShardOwnership) claimLocalBatch(shard uint64, claims []wireOwnershipCla
 			out[i].Err = "cluster: 分片 epoch 序号耗尽"
 			continue
 		}
-		st.seq++
-		ep := MakeEpoch(term, st.seq)
-		prev, had := st.put(claim.ClientID, NodeID(claim.Node), ep)
-		out[i] = wireOwnershipResult{
-			Epoch: uint64(ep), PrevNode: string(prev.node), PrevEpoch: uint64(prev.epoch), Had: had,
+		err := o.withSource(shard, NodeID(claim.Node), func() error {
+			st.seq++
+			ep := MakeEpoch(term, st.seq)
+			prev, had := st.put(claim.ClientID, NodeID(claim.Node), ep)
+			out[i] = wireOwnershipResult{Epoch: uint64(ep), PrevNode: string(prev.node), PrevEpoch: uint64(prev.epoch), Had: had}
+			return nil
+		})
+		if err != nil {
+			out[i].Err = err.Error()
 		}
 	}
 	return out
@@ -702,13 +715,14 @@ func (o *ShardOwnership) Release(_ context.Context, clientID string, e Epoch) er
 }
 
 func (o *ShardOwnership) releaseLocal(shard uint64, clientID string, e Epoch) error {
+	route := o.shards.routingView()
 	o.mu.Lock()
 	defer o.mu.Unlock()
 	if o.closed {
 		return ErrClosed
 	}
 	leader, term64, ok, err := o.shards.nh.GetLeaderID(shard)
-	if err != nil || !ok || leader != o.shards.replica {
+	if err != nil || !ok || leader != route.local(shard) {
 		return ErrNotLeader
 	}
 	if term64 != uint64(e.Term()) {
@@ -751,10 +765,11 @@ func (o *ShardOwnership) Lookup(_ context.Context, clientID string) (NodeID, Epo
 }
 
 func (o *ShardOwnership) lookupLocal(shard uint64, clientID string) (NodeID, Epoch, bool, error) {
+	route := o.shards.routingView()
 	o.mu.Lock()
 	defer o.mu.Unlock()
 	leader, term64, ok, err := o.shards.nh.GetLeaderID(shard)
-	if err != nil || !ok || leader != o.shards.replica {
+	if err != nil || !ok || leader != route.local(shard) {
 		return "", ZeroEpoch, false, ErrNotLeader
 	}
 	st := o.state[shard]
@@ -888,4 +903,37 @@ func (o *ShardOwnership) Close() error {
 	}
 	o.group.ownershipMu.Unlock()
 	return nil
+}
+
+func (o *ShardOwnership) withSource(shard uint64, node NodeID, grant func() error) error {
+	if o.shards.withOwnershipSource != nil {
+		return o.shards.withOwnershipSource(shard, string(node), grant)
+	}
+	return grant()
+}
+
+// Claim identities must match the mTLS-authenticated sender. Validate the whole
+// batch before dispatch so a malformed suffix cannot partially allocate epochs.
+func validateOwnershipSource(from string, req wireOwnership) error {
+	switch req.Op {
+	case wireOwnershipClaim:
+		if from == "" || req.Node != from {
+			return errors.New("cluster: ownership source mismatch")
+		}
+	case wireOwnershipClaimBatch:
+		for _, claim := range req.Claims {
+			if from == "" || claim.Node != from {
+				return errors.New("cluster: ownership source mismatch")
+			}
+		}
+	}
+	return nil
+}
+
+// SetOwnershipIngressGuard orders all authenticated ownership RPC handlers with
+// service-origin fencing, including Release and Evict which do not write Raft.
+func (g *TLSGroup) SetOwnershipIngressGuard(guard func(NodeID, func()) error) {
+	g.ownershipMu.Lock()
+	g.ownershipIngress = guard
+	g.ownershipMu.Unlock()
 }

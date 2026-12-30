@@ -48,7 +48,8 @@ flowchart LR
 
 ```bash
 make gate      # 合并门禁，必须全绿
-make test      # 快速回归
+make test-quick # 日常快档，跳过多节点集群用例
+make test      # 全部用例，不带竞态检测与覆盖率
 make console   # 修改 web/console/src/ 或 docs/tutorial/ 后必须执行
 make sim       # 模拟深扫（改 broker 后手动跑，不在 CI）
 make fuzz-long # 长时 fuzz（改 mqtt/authz/shadow 后手动跑，不在 CI）
@@ -59,6 +60,12 @@ make help      # 全部目标
 `make gate` = `fmt-check` `vet` `contract` `test-race` `cover-check` `cross` `fuzz-short`。
 覆盖率门槛：`internal/mqtt`、`internal/authz`、`internal/shadow` 不低于 **95%**，整体不
 低于 **85%**。
+
+`internal/server` 与 `internal/cluster` 的用例只执行一遍，竞态检测与覆盖率同时采集，由 `test-race` 与
+`cover-check` 共用；单独执行这两档时请写在同一条命令里：`make test-race cover-check`。
+这些用例以多个进程并行执行，并发度按 CPU 核数选取，可用
+`TEST_JOBS=1 make gate` 改为串行。在 macOS 上，用例数据放入临时内存盘，结束后自动卸载；
+`TEST_RAMDISK=0` 改用磁盘。运行期间请勿让机器休眠或合盖，否则跨越休眠的用例会超时失败。
 
 ## 门禁之外的验证套件
 

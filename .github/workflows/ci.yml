@@ -28,10 +28,9 @@ jobs:
         run: make vet
       - name: 架构契约检查
         run: make contract
-      - name: 竞态检测下的测试
-        run: make test-race
-      - name: 覆盖率门槛
-        run: make cover-check
+      # 两个目标写在一条命令里：server 包由它们共用，分成两步会跑两遍（TST-387）。
+      - name: 竞态检测下的测试与覆盖率门槛
+        run: make test-race cover-check
       - name: 交叉编译
         run: make cross
       - name: 短时 fuzz

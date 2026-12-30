@@ -8,6 +8,39 @@ import (
 	"github.com/itmisx/open-iot-core/internal/config"
 )
 
+func TestJoinUsesReplicatedReplicaCount(t *testing.T) {
+	cfg := config.Default()
+	cfg.Node.ID, cfg.Node.Mode, cfg.Node.DataDir = "d", config.ModeJoin, t.TempDir()
+	cfg.Node.Seeds = []string{"127.0.0.1:7000"}
+	cfg.Cluster.Voters = 1
+	cfg.Cluster.Replication = config.ReplicationConfig{
+		Addr: "127.0.0.1:7003", CertFile: "c.pem", KeyFile: "k.pem", CAFile: "ca.pem",
+		Peers: map[string]string{"d": "127.0.0.1:7003"}, Replicas: map[string]uint64{"d": 4},
+		SessionShards: 4, ShadowShards: 4, SessionReplicationFactor: 3, ShadowReplicationFactor: 3,
+		MetadataNonVoting: true,
+	}
+	if err := cfg.Validate(); err != nil {
+		t.Fatal("join 应从复制布局取得副本数", err)
+	}
+	for _, rf := range []uint64{1, 2} {
+		bad := cfg
+		bad.Cluster.Replication.SessionReplicationFactor = rf
+		if err := bad.Validate(); err == nil {
+			t.Fatalf("join 绕过副本因子下限/奇数约束: %d", rf)
+		}
+		bad = cfg
+		bad.Cluster.Replication.ShadowReplicationFactor = rf
+		if err := bad.Validate(); err == nil {
+			t.Fatalf("join 绕过影子副本因子约束: %d", rf)
+		}
+	}
+	cfg.Node.Mode, cfg.Node.Seeds = config.ModeBootstrap, nil
+	cfg.Cluster.Replication.MetadataNonVoting = false
+	if err := cfg.Validate(); err == nil {
+		t.Fatal("bootstrap 不能用不足三个初始成员建立 RF=3")
+	}
+}
+
 // TestReplicasMappingIsValidated 钉住副本号映射的三条校验（CLU-002 修订）。
 //
 // 三条都要在启动时拦，因为它们在运行时的症状都不指向这张表：缺一个节点
@@ -178,5 +211,46 @@ func TestSessionReplicationFactorValidation(t *testing.T) {
 		if (err == nil) != tc.want {
 			t.Errorf("shadow_shards=%d rf=%d err=%v，期望通过=%v", tc.shards, tc.rf, err, tc.want)
 		}
+	}
+}
+
+func TestMetadataNonVotingRequiresJoin(t *testing.T) {
+	for _, mode := range []config.Mode{config.ModeStandalone, config.ModeBootstrap, config.ModeJoin} {
+		c := config.Default()
+		c.Node.ID, c.Node.Mode, c.Node.DataDir = "b", mode, t.TempDir()
+		c.Cluster.Voters = 1
+		c.Cluster.Replication.MetadataNonVoting = true
+		if mode != config.ModeStandalone {
+			c.Cluster.Replication.Addr = "127.0.0.1:7001"
+			c.Cluster.Replication.Peers = map[string]string{"b": "127.0.0.1:7001"}
+			c.Cluster.Replication.Replicas = map[string]uint64{"b": 2}
+			c.Cluster.Replication.CertFile, c.Cluster.Replication.KeyFile, c.Cluster.Replication.CAFile = "cert", "key", "ca"
+		}
+		if mode == config.ModeJoin {
+			c.Node.Seeds = []string{"127.0.0.1:7000"}
+		}
+		err := c.Validate()
+		if mode == config.ModeJoin && err != nil {
+			t.Fatal(err)
+		}
+		if mode != config.ModeJoin && (err == nil || !strings.Contains(err.Error(), "metadata_non_voting")) {
+			t.Fatalf("%s: %v", mode, err)
+		}
+	}
+}
+
+func TestMetadataVoterLimitRejectsUndersizedBootstrap(t *testing.T) {
+	c := config.Default()
+	c.Node.ID, c.Node.Mode, c.Node.DataDir = "a", config.ModeBootstrap, t.TempDir()
+	c.Cluster.Voters = 3
+	c.Cluster.Replication.Peers = map[string]string{"a": "127.0.0.1:7000", "b": "127.0.0.1:7001", "c": "127.0.0.1:7002"}
+	c.Cluster.Replication.MetadataVoterLimit = 1
+	if err := c.Validate(); err == nil || !strings.Contains(err.Error(), "metadata_voter_limit") {
+		t.Fatalf("初始 voter 超上限未拒绝: %v", err)
+	}
+	c.Node.Mode = config.ModeStandalone
+	c.Node.Seeds = nil
+	if err := c.Validate(); err == nil {
+		t.Fatal("单机允许元数据投票上限")
 	}
 }

@@ -1,6 +1,7 @@
 package store
 
 import (
+	"bytes"
 	"context"
 	"encoding/binary"
 	"encoding/json"
@@ -258,6 +259,8 @@ func (s *ShadowStore) ShadowAppliedIndex(shard uint64) uint64 {
 // ShadowEntry 是一批已提交影子命令中的一条。Result/Err 在事务提交成功后
 // 才可交付给请求方；Err 只承载确定性的影子 4xx，存储错误直接返回。
 type ShadowEntry struct {
+	Source string
+	Fence  *ShadowSourceFence
 	Index  uint64
 	Data   []byte
 	Result *shadow.Result
@@ -274,6 +277,12 @@ func (s *ShadowStore) ApplyShadowBatch(shard uint64, ents []ShadowEntry,
 	}
 	cmds := make([]shadow.Command, len(ents))
 	for i := range ents {
+		if f := ents[i].Fence; f != nil {
+			if f.Source == "" || f.Generation == 0 || len(ents[i].Data) != 0 || ents[i].Source != "" {
+				return errors.New("store: 无效的影子围栏命令")
+			}
+			continue
+		}
 		cmd, err := shadow.DecodeCommand(ents[i].Data)
 		if err != nil {
 			return err
@@ -288,6 +297,20 @@ func (s *ShadowStore) ApplyShadowBatch(shard uint64, ents []ShadowEntry,
 			ents[i].Result, ents[i].Err = nil, nil
 		}
 		for i := range cmds {
+			if f := ents[i].Fence; f != nil {
+				if err := applyShadowFence(tx, shard, *f); err != nil {
+					return err
+				}
+				continue
+			}
+			if err := checkShadowFence(tx, shard, ents[i].Source); err != nil {
+				var domain *shadow.Error
+				if !errors.As(err, &domain) {
+					return err
+				}
+				ents[i].Err = err
+				continue
+			}
 			lane := s.lane(cmds[i].Thing)
 			lane.Lock()
 			res, err := applyShadowTo(tx, cmds[i])
@@ -327,6 +350,16 @@ func (s *ShadowStore) SnapshotShadowShard(shard uint64, owns func(string) bool,
 	if err != nil {
 		return err
 	}
+	if writeErr != nil {
+		return writeErr
+	}
+	err = s.kv.Scan(shadowFencePrefix(shard), func(key, value []byte) bool {
+		writeErr = writeKVHeader(w, key, value, &recordHeader)
+		return writeErr == nil
+	})
+	if err != nil {
+		return err
+	}
 	return writeErr
 }
 
@@ -348,6 +381,13 @@ func (s *ShadowStore) RestoreShadowShard(shard uint64, owns func(string) bool,
 	}); err != nil {
 		return err
 	}
+	if err := s.kv.Scan(shadowFencePrefix(shard), func(key, _ []byte) bool {
+		ops = append(ops, Op{Kind: OpDelete, Key: append([]byte(nil), key...)})
+		return true
+	}); err != nil {
+		return err
+	}
+	seenFences := map[string]bool{}
 	for {
 		key, value, err := readKV(r)
 		if errors.Is(err, io.EOF) {
@@ -355,6 +395,17 @@ func (s *ShadowStore) RestoreShadowShard(shard uint64, owns func(string) bool,
 		}
 		if err != nil {
 			return err
+		}
+		if bytes.HasPrefix(key, shadowFencePrefix(shard)) {
+			if len(key) == len(shadowFencePrefix(shard)) || len(value) != 8 || binary.BigEndian.Uint64(value) == 0 {
+				return errors.New("store: 影子快照围栏损坏")
+			}
+			if seenFences[string(key)] {
+				return errors.New("store: 影子快照围栏键重复")
+			}
+			seenFences[string(key)] = true
+			ops = append(ops, Op{Kind: OpSet, Key: key, Value: value})
+			continue
 		}
 		parts, ok := SplitKey(key, PrefixShadow, 2)
 		if !ok || owns == nil || !owns(parts[0]) {

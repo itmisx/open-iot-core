@@ -30,6 +30,9 @@ type sessionRecord struct {
 type SessionStore struct {
 	kv KV
 
+	// Serialize in-memory ownership grants with local fence application/restore.
+	sourceLanes [64]sync.RWMutex
+
 	// epochTies 是「epoch 相等但归属节点不同」的写入次数（CLU-131）。
 	//
 	// 它是这条路径唯一的外部信号：epoch 由各节点的本地所有权表发放，
@@ -427,6 +430,24 @@ func (s *SessionStore) Expire(_ context.Context, nowUnixMs int64) (int, error) {
 		return 0, err
 	}
 	return len(expired), nil
+}
+
+// OwnedBy 返回归属满足 owned 的持久会话的 clientId（CLU-312）。
+//
+// 只给 clientId 而不给状态：调用方随后要逐条重读再比较写入，在这里带出整份
+// 状态既过时又会把几十万份订阅同时留在内存里。这是一次全表扫描，只许在
+// 节点退役期间由后台协程调用。
+func (s *SessionStore) OwnedBy(owned func(clientID string, owner cluster.NodeID) bool,
+) ([]string, error) {
+	var out []string
+	err := s.kv.Scan([]byte{byte(PrefixSession)}, func(_, value []byte) bool {
+		st, derr := decodeSession(value)
+		if derr == nil && st.ExpiryInterval > 0 && owned(st.ClientID, st.Owner) {
+			out = append(out, st.ClientID)
+		}
+		return true
+	})
+	return out, err
 }
 
 // Count 返回已持久化的会话数，供启动日志与指标使用。

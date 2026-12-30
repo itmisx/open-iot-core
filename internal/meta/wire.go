@@ -21,17 +21,18 @@ import (
 // 在一处看全。Command 上多一个字段而这里忘了带，往返测试会红
 // （TestCommandWireRoundTripCoversEveryField）。
 type wireCmd struct {
-	V                 int          `json:"v"`
-	ID                string       `json:"id,omitempty"`
-	Kind              CmdKind      `json:"kind"`
-	RequestedRevision Revision     `json:"requestedRevision,omitempty"`
-	Cert              *wireCert    `json:"cert,omitempty"`
-	Thing             *ThingCmd    `json:"thing,omitempty"`
-	Things            []ThingCmd   `json:"things,omitempty"`
-	Policy            *PolicyCmd   `json:"policy,omitempty"`
-	AttrSlots         []string     `json:"attrSlots,omitempty"`
-	Records           []wireRecord `json:"records,omitempty"`
-	Shadow            []byte       `json:"shadow,omitempty"`
+	V                 int              `json:"v"`
+	ID                string           `json:"id,omitempty"`
+	Kind              CmdKind          `json:"kind"`
+	RequestedRevision Revision         `json:"requestedRevision,omitempty"`
+	Cert              *wireCert        `json:"cert,omitempty"`
+	Thing             *ThingCmd        `json:"thing,omitempty"`
+	Things            []ThingCmd       `json:"things,omitempty"`
+	Policy            *PolicyCmd       `json:"policy,omitempty"`
+	AttrSlots         []string         `json:"attrSlots,omitempty"`
+	Records           []wireRecord     `json:"records,omitempty"`
+	Shadow            []byte           `json:"shadow,omitempty"`
+	Condition         *RecordCondition `json:"condition,omitempty"`
 }
 
 // wireCert 把指纹编成十六进制。
@@ -67,7 +68,7 @@ func EncodeCommand(cmd Command) ([]byte, error) {
 		RequestedRevision: cmd.RequestedRevision,
 		Thing:             cmd.Thing, Things: cmd.Things,
 		Policy: cmd.Policy, AttrSlots: cmd.AttrSlots,
-		Shadow: cmd.Shadow,
+		Shadow: cmd.Shadow, Condition: cmd.Condition,
 	}
 	if cmd.Cert != nil {
 		w.Cert = &wireCert{
@@ -95,7 +96,7 @@ func DecodeCommand(raw []byte) (Command, error) {
 	cmd := Command{
 		ID: w.ID, Kind: w.Kind, RequestedRevision: w.RequestedRevision,
 		Thing: w.Thing, Things: w.Things, Policy: w.Policy, AttrSlots: w.AttrSlots,
-		Shadow: w.Shadow,
+		Shadow: w.Shadow, Condition: w.Condition,
 	}
 	if w.Cert != nil {
 		fp, ok := ParseFingerprint(w.Cert.Fingerprint)

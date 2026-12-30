@@ -331,6 +331,25 @@ func (r *Router) RemoveClient(clientID string) int {
 	return n
 }
 
+// Clients 返回路由表里有订阅的全部 clientId，含只加入共享组的。
+//
+// 退役移交要靠它枚举（CLU-312）；它要拷一遍全部键，不得用在热路径上。
+func (r *Router) Clients() []string {
+	seen := make(map[string]struct{})
+	r.shared.eachClient(func(id string) { seen[id] = struct{}{} })
+	r.mu.RLock()
+	for id := range r.handles {
+		seen[id] = struct{}{}
+	}
+	r.mu.RUnlock()
+	out := make([]string, 0, len(seen))
+	for id := range seen {
+		out = append(out, id)
+	}
+	sort.Strings(out)
+	return out
+}
+
 // Route 返回主题的本地订阅者与须转发的远端节点。
 //
 // 契约 02 的核心：从 v0.1 起就返回两份结果。单机下 remote 恒为空，

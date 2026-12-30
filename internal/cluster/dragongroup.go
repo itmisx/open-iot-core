@@ -47,6 +47,7 @@ type DragonOptions struct {
 	Transport dbconfig.TransportFactory
 
 	Bootstrap    bool
+	NonVoting    bool
 	RTT          time.Duration
 	ElectionRTT  uint64
 	HeartbeatRTT uint64
@@ -96,6 +97,12 @@ func raftTicks(rtt time.Duration) (heartbeat, election uint64) {
 	return heartbeat, election
 }
 
+func isolatedApplyEngineConfig() dbconfig.EngineConfig {
+	engine := dbconfig.GetDefaultEngineConfig()
+	engine.ApplyShards = shardSessionBase + 64
+	return engine
+}
+
 // dragonGroup 是建在 dragonboat 上的元数据复制组。
 //
 // 方法面与 RaftGroup 一一对应（Propose/IsLeader/LeaderID/AppliedIndex/
@@ -103,10 +110,11 @@ func raftTicks(rtt time.Duration) (heartbeat, election uint64) {
 // （TLSGroup 与装配层）不感知换了哪一个实现——这正是 LANG-015 要的
 // "可模块级替换"。
 type dragonGroup struct {
-	nh      *dragonboat.NodeHost
-	self    NodeID
-	replica uint64
-	applyTO time.Duration
+	nh          *dragonboat.NodeHost
+	self        NodeID
+	replica     uint64
+	applyTO     time.Duration
+	identityDir string
 
 	// byID 与 byReplica 是两个方向的身份映射。
 	//
@@ -122,12 +130,15 @@ type dragonGroup struct {
 
 // newDragonGroup 建起复制组。
 func newDragonGroup(opt DragonOptions) (*dragonGroup, error) {
+	if opt.Bootstrap && opt.NonVoting {
+		return nil, errors.New("cluster: 非投票元数据副本不能 bootstrap")
+	}
 	replica, ok := opt.Replicas[opt.ID]
 	if !ok || replica == 0 {
 		return nil, fmt.Errorf("cluster: 副本号映射里没有本节点 %q", opt.ID)
 	}
 	g := &dragonGroup{
-		self: opt.ID, replica: replica,
+		self: opt.ID, replica: replica, identityDir: opt.Dir,
 		applyTO:      opt.ApplyTimeout,
 		byID:         make(map[NodeID]uint64, len(opt.Replicas)),
 		byReplica:    make(map[uint64]NodeID, len(opt.Replicas)),
@@ -139,6 +150,10 @@ func newDragonGroup(opt DragonOptions) (*dragonGroup, error) {
 	for id, n := range opt.Replicas {
 		g.byID[id] = n
 		g.byReplica[n] = id
+	}
+
+	if err := g.restoreMemberIdentities(); err != nil {
+		return nil, err
 	}
 
 	// RTT 是库的 tick 间隔，心跳与选举超时都按它的倍数计。
@@ -160,12 +175,21 @@ func newDragonGroup(opt DragonOptions) (*dragonGroup, error) {
 		RaftAddress: opt.Peers[opt.ID],
 	}
 	nhc.Expert.TransportFactory = opt.Transport
+	// 默认按 shardID % 16 分配应用线程，使影子2与会话18共用线程。
+	// learner重放会独占整批应用，阻塞另一条日志的在线检查点。配置允许
+	// 最多64个会话分片（16..79），因此用有界80个槽覆盖全部正式分片。
+	// 只改运行时ApplyShards；ExecShards参与持久化日志分区，必须保留。
+	nhc.Expert.Engine = isolatedApplyEngineConfig()
 
 	nh, err := dragonboat.NewNodeHost(nhc)
 	if err != nil {
 		return nil, fmt.Errorf("cluster: 建 NodeHost 失败: %w", err)
 	}
 	g.nh = nh
+	if err := ensureMetadataRole(opt.Dir, opt.NonVoting, nh.HasNodeInfo(metaShardID, replica)); err != nil {
+		nh.Close()
+		return nil, err
+	}
 
 	machine := &metaMachine{
 		// 元数据组不用返回值：提案方从本地视图读 revision。
@@ -180,7 +204,9 @@ func newDragonGroup(opt DragonOptions) (*dragonGroup, error) {
 	cfg := dbconfig.Config{
 		ReplicaID: replica, ShardID: metaShardID,
 		ElectionRTT: opt.ElectionRTT, HeartbeatRTT: opt.HeartbeatRTT,
-		CheckQuorum: true,
+		CheckQuorum:         true,
+		IsNonVoting:         opt.NonVoting,
+		OrderedConfigChange: true,
 	}
 	// 心跳与选举的刻度数跟着 RTT 缩放，使**实际时长不随 RTT 变**。
 	//
@@ -282,36 +308,54 @@ func (g *dragonGroup) Barrier(timeout time.Duration) error {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
-	_, err := g.nh.SyncRead(ctx, metaShardID, barrierQuery{})
-	return err
+	return syncBarrier(ctx, g.nh, metaShardID)
 }
 
 // Members 返回当前成员列表。
 func (g *dragonGroup) Members() []Member {
 	ctx, cancel := g.ctx()
 	defer cancel()
-	ms, err := g.nh.SyncGetShardMembership(ctx, metaShardID)
+	members, _ := g.readMembers(ctx, false)
+	return members
+}
+
+func (g *dragonGroup) readMembers(ctx context.Context, strictIdentity bool) ([]Member, error) {
+	ctx, cancel := context.WithTimeout(ctx, g.applyTO)
+	defer cancel()
+	ms, err := syncMembership(ctx, g.nh, metaShardID)
 	if err != nil {
-		return nil
+		return nil, err
 	}
 	g.mu.RLock()
 	defer g.mu.RUnlock()
-	out := make([]Member, 0, len(ms.Nodes))
-	for replica, addr := range ms.Nodes {
-		id := g.byReplica[replica]
-		if id == "" {
-			// 映射里没有这个副本号：它是本节点启动之后加进来的成员。
-			// 用号当名字而不是丢掉——丢掉会让成员数对不上，而那正是
-			// 多数派算术的依据。
-			id = NodeID(fmt.Sprintf("replica-%d", replica))
+	out := make([]Member, 0, len(ms.Nodes)+len(ms.NonVotings))
+	appendMembers := func(nodes map[uint64]string, nonVoting bool) {
+		for replica, addr := range nodes {
+			id := g.byReplica[replica]
+			if id == "" && !strictIdentity {
+				// 映射里没有这个副本号：它是本节点启动之后加进来的成员。
+				// 用号当名字而不是丢掉——丢掉会让成员数对不上，而那正是
+				// 多数派算术的依据。
+				id = NodeID(fmt.Sprintf("replica-%d", replica))
+			}
+			out = append(out, Member{ID: id, Addr: addr, NonVoting: nonVoting, replicaID: replica, membershipVersion: ms.ConfigChangeID})
 		}
-		out = append(out, Member{ID: id, Addr: addr})
 	}
-	return out
+	appendMembers(ms.Nodes, false)
+	appendMembers(ms.NonVotings, true)
+	return out, nil
 }
 
 // AddMember 把一个节点加进成员列表（CLU-090）。只有 leader 能做。
 func (g *dragonGroup) AddMember(id NodeID, addr string, replicaID uint64) error {
+	return g.addMember(id, addr, replicaID, false, 0, nil)
+}
+
+func (g *dragonGroup) AddNonVotingMember(id NodeID, addr string, replicaID uint64) error {
+	return g.addMember(id, addr, replicaID, true, 0, nil)
+}
+
+func (g *dragonGroup) addMember(id NodeID, addr string, replicaID uint64, nonVoting bool, voterLimit uint64, authorize func() (uint64, error)) error {
 	if !g.IsLeader() {
 		return ErrNotLeader
 	}
@@ -332,17 +376,31 @@ func (g *dragonGroup) AddMember(id NodeID, addr string, replicaID uint64) error 
 	}
 	ctx, cancel := g.ctx()
 	defer cancel()
-	// configChangeIndex 传 0 表示"不做乐观并发检查"。
-	// 成员变更一次只允许一个在途（CLU-091），由上层串行化。
-	if err := g.nh.SyncRequestAddReplica(ctx, metaShardID, replica, addr, 0); err != nil {
+	// 计数与变更绑定同一个成员版本；并发请求不能各自看到剩余名额后都加入。
+	ms, err := syncMembership(ctx, g.nh, metaShardID)
+	if err != nil {
+		return err
+	}
+	// 策略读取排在成员版本之后；若期间发生删除，旧版本加入将被 Raft 拒绝。
+	if authorize != nil {
+		voterLimit, err = authorize()
+		if err != nil {
+			return err
+		}
+	}
+	if !nonVoting && voterLimit != 0 && uint64(len(ms.Nodes)) >= voterLimit {
+		return fmt.Errorf("cluster: 已达到元数据投票成员上限 %d，请使用非投票角色", voterLimit)
+	}
+	if nonVoting {
+		err = g.nh.SyncRequestAddNonVoting(ctx, metaShardID, replica, addr, ms.ConfigChangeID)
+	} else {
+		err = g.nh.SyncRequestAddReplica(ctx, metaShardID, replica, addr, ms.ConfigChangeID)
+	}
+	if err != nil {
 		return err
 	}
 	// 记住新成员的号：之后报 leader、列成员都要用它反查节点 ID。
-	g.mu.Lock()
-	g.byID[id] = replica
-	g.byReplica[replica] = id
-	g.mu.Unlock()
-	return nil
+	return g.rememberMemberIdentity(replica, id)
 }
 
 // RemoveMember 把一个节点移出成员列表。只有 leader 能做。
@@ -358,7 +416,14 @@ func (g *dragonGroup) RemoveMember(id NodeID) error {
 	}
 	ctx, cancel := g.ctx()
 	defer cancel()
-	return g.nh.SyncRequestDeleteReplica(ctx, metaShardID, replica, 0)
+	ms, err := syncMembership(ctx, g.nh, metaShardID)
+	if err != nil {
+		return err
+	}
+	if _, voting := ms.Nodes[replica]; voting && len(ms.Nodes) == 1 {
+		return ErrLastMember
+	}
+	return g.nh.SyncRequestDeleteReplica(ctx, metaShardID, replica, ms.ConfigChangeID)
 }
 
 // Snapshot 主动做一次快照。
@@ -377,5 +442,55 @@ func (g *dragonGroup) Snapshot() error {
 // Close 停掉复制组。
 func (g *dragonGroup) Close() error {
 	g.nh.Close()
+	return nil
+}
+
+// 删除以本次权威读取里的副本号和成员版本为条件，不依赖接纳者的内存名字表。
+func (g *dragonGroup) removeKnownMember(ctx context.Context, member Member) error {
+	if !g.IsLeader() {
+		return ErrNotLeader
+	}
+	ms, err := syncMembership(ctx, g.nh, metaShardID)
+	if err != nil {
+		return err
+	}
+	address, voting := ms.Nodes[member.replicaID]
+	if !voting {
+		address = ms.NonVotings[member.replicaID]
+	}
+	if member.replicaID == 0 || address == "" || address != member.Addr || ms.ConfigChangeID != member.membershipVersion {
+		return errors.New("cluster: 成员删除依据已过期，须重新读取")
+	}
+	if voting && len(ms.Nodes) == 1 {
+		return ErrLastMember
+	}
+	return g.nh.SyncRequestDeleteReplica(ctx, metaShardID, member.replicaID, member.membershipVersion)
+}
+
+func (g *dragonGroup) rememberMemberIdentity(replica uint64, id NodeID) error {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if old := g.byReplica[replica]; old != "" && old != id {
+		return errors.New("cluster: 副本身份与已知映射冲突")
+	}
+	if old := g.byID[id]; old != 0 && old != replica {
+		return errors.New("cluster: 节点身份对应多个副本号")
+	}
+	if replica == 0 || id == "" {
+		return errors.New("cluster: invalid metadata identity")
+	}
+	if g.byReplica[replica] == id && g.byID[id] == replica {
+		return nil
+	}
+	if err := g.persistMemberIdentity(replica, id); err != nil {
+		return err
+	}
+	if g.byReplica == nil {
+		g.byReplica = map[uint64]NodeID{}
+	}
+	if g.byID == nil {
+		g.byID = map[NodeID]uint64{}
+	}
+	g.byReplica[replica], g.byID[id] = id, replica
 	return nil
 }

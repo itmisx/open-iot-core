@@ -213,6 +213,9 @@ func (b *Broker) dropPendingWills() {
 // from 为发布者所在连接，仅用于 No Local 判定；延迟发布时连接早已不在，
 // 传 nil——route 对平台自己发布的消息本就支持这一点。
 func (b *Broker) publishWill(from *conn, w session.WillMsg) {
+	if !b.serviceAllowed() {
+		return
+	}
 	msg := &router.Message{
 		Topic:          w.Topic,
 		Payload:        w.Payload,

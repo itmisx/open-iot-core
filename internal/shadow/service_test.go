@@ -1019,3 +1019,13 @@ func TestDeltaMetadataMissingKeys(t *testing.T) {
 		t.Errorf("= %v，期望 nil", got)
 	}
 }
+
+func TestGetPreservesServiceUnavailable(t *testing.T) {
+	r := newRig(t, nil)
+	unavailable := &Error{Code: 503, Message: "数据面服务许可无效"}
+	r.svc.localGet = func(context.Context, string, string) (*Document, bool, error) { return nil, false, unavailable }
+	out := r.svc.Get(context.Background(), req("device", "", OpGet), nil)
+	if out.Err != unavailable {
+		t.Fatalf("领域错误丢失: %v", out.Err)
+	}
+}

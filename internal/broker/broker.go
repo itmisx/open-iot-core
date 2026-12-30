@@ -195,6 +195,9 @@ type Options struct {
 	// MaxViewStalenessMs 是视图陈旧度上限。超过时对新连接 fail-closed，
 	// 但不断开已有连接（PRD CLU-023 至 CLU-025）。
 	MaxViewStalenessMs int64
+	// ServiceAllowed 是宿主提供的短期服务许可；nil 保持单机行为。
+	// 必须并发安全且只做本地检查，不能在设备热路径发起网络读取。
+	ServiceAllowed func() bool
 
 	// WriterWorkers 是写出池的工作协程数。
 	WriterWorkers int
@@ -247,6 +250,8 @@ type Broker struct {
 	thingVersion atomic.Uint64
 
 	closed atomic.Bool
+	// draining 之后不再接纳设备，但投递与离线入队照常（CLU-312）。
+	draining atomic.Bool
 
 	// meshSeq 给转发出去的帧编号。(Origin, Seq) 是跨节点的顺序来源
 	// （契约 08 禁止用墙上时钟排序）。
@@ -1001,7 +1006,11 @@ func (b *Broker) lookup(clientID string) *conn {
 //
 // 调用方负责 Accept 与 TLS 握手，并把传输层事实填入 info。
 func (b *Broker) Serve(ctx context.Context, nc net.Conn, info ConnInfo) error {
-	if b.closed.Load() {
+	if !b.serviceAllowed() {
+		_ = nc.Close()
+		return ErrServiceUnavailable
+	}
+	if b.closed.Load() || b.draining.Load() {
 		_ = nc.Close()
 		return ErrClosed
 	}
@@ -1017,7 +1026,11 @@ func (b *Broker) Serve(ctx context.Context, nc net.Conn, info ConnInfo) error {
 func (b *Broker) serveHandoff(ctx context.Context, nc net.Conn, info ConnInfo,
 	launch func(run func()),
 ) error {
-	if b.closed.Load() {
+	if !b.serviceAllowed() {
+		_ = nc.Close()
+		return ErrServiceUnavailable
+	}
+	if b.closed.Load() || b.draining.Load() {
 		_ = nc.Close()
 		return ErrClosed
 	}
@@ -1330,6 +1343,9 @@ var ErrRateLimited = errors.New("broker: 请求过多")
 // retain 为真时先写入保留表再投递，与设备自己发布的顺序一致：
 // 新订阅者应看到这次发布，而不是上一条。空负载加 retain 会清掉该主题。
 func (b *Broker) PublishData(ctx context.Context, topicName string, payload []byte, qos uint8, retain bool) error {
+	if !b.serviceAllowed() {
+		return ErrServiceUnavailable
+	}
 	if platformTopic(topicName) {
 		return b.denyPlatform(viaData)
 	}
@@ -1360,4 +1376,11 @@ func (b *Broker) PublishData(ctx context.Context, topicName string, payload []by
 // RetainedStore 返回保留消息表，供数据面读取。
 func (b *Broker) RetainedStore() *router.RetainedStore {
 	return b.opt.Router.Retained()
+}
+
+// ErrServiceUnavailable 表示本节点没有有效的数据面服务许可。
+var ErrServiceUnavailable = errors.New("broker: 数据面服务许可无效")
+
+func (b *Broker) serviceAllowed() bool {
+	return b.opt.ServiceAllowed == nil || b.opt.ServiceAllowed()
 }

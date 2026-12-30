@@ -50,6 +50,31 @@ const (
 
 // ShardOptions 是会话分片组的构造参数。
 type ShardOptions struct {
+	State *PlacementState
+	// PlacementSource 必须在元数据读屏障后返回权威记录，不得回显 RPC 输入。
+	PlacementSource func(context.Context) (PlacementState, error)
+	// ConfirmSourceFence checks authorized and locally applied fence state; caller adds leader barriers.
+	ConfirmSourceFence  func(context.Context, uint64, NodeID, uint64) error
+	ConfirmIngressFence func(context.Context, NodeID, uint64) error
+	// PlacementCapabilities 仅声明服务层实际装配的额外能力；缺省不推断服务围栏。
+	PlacementCapabilities func() []string
+	// PlacementParticipants 返回权威控制面服务成员；协商仍包含全部新旧数据节点。
+	PlacementParticipants func(context.Context) ([]NodeID, error)
+	// PlacementAuthorize 在控制动作与本地成员变更前检查持久协商证据。
+	// 服务装配时必须提供；能力探测不调用它，避免首次协商循环依赖。
+	PlacementAuthorize func(context.Context, PlacementState) error
+	// PrepareMetadataVotersAuthorize须核对复制的全参与者能力证据，不能
+	// 仅凭远端请求允许不可逆提高本地读取版本。
+	PrepareMetadataVotersAuthorize func(context.Context, PlacementState) error
+	// 零本地副本接入须先核验全组复制证据，再持久化最低读取版本。
+	PrepareDataAccessAuthorize func(context.Context, PlacementState) error
+	// PlacementOmissions returns freshly verified permanent fences, never mere unreachable nodes.
+	PlacementOmissions func(context.Context, PlacementState) (map[NodeID]uint64, error)
+	// PrepareReplica 在状态机 Open 内调用；fresh 为新生命期。实现须把
+	// 身份标记与物化状态重置原子提交，且同身份重试不得再次清空。
+	PrepareReplica func(shard, replica uint64, fresh bool) error
+	// Layout 非空时配置只提供本地身份，实际放置来自已提交的复制布局。
+	Layout *ShardLayout
 	// Base 是本组第一个 Dragonboat shard ID。0 保持会话历史值 16。
 	Base uint64
 	// LayoutName 是独立的持久化布局文件名。空值保持 session-layout.json。
@@ -61,11 +86,8 @@ type ShardOptions struct {
 	// ReplicationFactor 是每个 cell 的副本数。0 保持历史行为：所有节点
 	// 承载全部分片，于是读一定是本地读。
 	//
-	// 非零值把放置变成「由 Replicas、这个数与分片数算出来的」输入，并由
-	// ensureShardLayout 固化到布局文件里：落盘之后不可变，下次启动算出
-	// 不一样就拒绝启动（CLU-140）。缺的是**逐分片的副本迁移**，所以
-	// **启用它等于冻结在线成员变更**（由 server.selectiveReplicaPlacement
-	// 拦住，不是只写在这里）。
+	// 非零值参与初始放置，静态布局守卫拒绝直接改配置重算。
+	// 在线变更通过版本 2 复制布局逐副本迁移，不能绕过身份与路由交接。
 	//
 	// 校验与取值建议在 config.ReplicationConfig 那两个字段上，不在这里
 	// 重复一遍——两处说法里总有一处会旧，这一行原先就是那个旧的。
@@ -102,6 +124,8 @@ type ShardOptions struct {
 	// ReadSession 为未承载该分片的 Access 节点提供只读会话快照。
 	// 返回的是上层自描述编码，cluster 不解释内容，避免反向依赖 store/session。
 	ReadSession func(clientID string) ([]byte, bool, error)
+	// WithOwnershipSource serializes a local ownership mutation with applied source fences.
+	WithOwnershipSource func(shard uint64, source string, grant func() error) error
 	// MergeProposals 允许当前 shard leader 把来自多个 Access 节点的物理
 	// 提案再次合并。返回值 widths 描述合并结果位图中每个输入占几位；
 	// consumed 是实际消费的输入前缀。nil 表示关闭 leader 侧二级合批。
@@ -124,12 +148,19 @@ type ShardOptions struct {
 
 // ShardGroup 是一组会话分片。
 type ShardGroup struct {
-	nh      *dragonboat.NodeHost
-	base    uint64
-	count   uint64
-	replica uint64
-	applyTO time.Duration
-	applied func(shard uint64) uint64
+	reconcileCursor   atomic.Uint64
+	lifecycleMu       sync.Mutex
+	lifecycleClosed   bool
+	runningReplicas   map[uint64]uint64
+	replicaOptions    *ShardOptions
+	routing           atomic.Pointer[shardRoutingSnapshot]
+	awaitingPlacement bool
+	nh                *dragonboat.NodeHost
+	base              uint64
+	count             uint64
+	replica           uint64
+	applyTO           time.Duration
+	applied           func(shard uint64) uint64
 	// transport 复用集群已有的 TLS 长连接池；replicaNode 把
 	// Dragonboat 的数字副本号还原为对端节点 ID。
 	transport   *TLSGroup
@@ -144,23 +175,24 @@ type ShardGroup struct {
 	// placement 把当前 RF=all 也表达成显式放置表。后续切 RF=3 时，
 	// 启动哪些本地副本、读请求发给谁和 leader 均衡都必须读同一张表，
 	// 不能各自再算一遍。
-	placement    sessionPlacement
-	read         func(clientID string) ([]byte, bool, error)
-	readRemote   func(shard uint64, clientIDs []string) ([]sessionReadResult, error)
-	readMu       sync.Mutex
-	readWG       sync.WaitGroup
-	readLane     map[uint64]*sessionReadLane
-	readStop     bool
-	claimReadMu  sync.Mutex
-	claimReads   map[claimedSessionKey]sessionReadResult
-	merge        func(items [][]byte) ([]byte, []uint8, int, error)
-	mergeMax     int
-	mergeNoValue bool
-	mergeMu      sync.Mutex
-	mergeWG      sync.WaitGroup
-	mergeLane    map[uint64]*leaderProposalLane
-	mergeStop    bool
-	mergeReqFree []*leaderProposalRequest
+	placement           sessionPlacement
+	read                func(clientID string) ([]byte, bool, error)
+	withOwnershipSource func(uint64, string, func() error) error
+	readRemote          func(shard uint64, clientIDs []string) ([]sessionReadResult, error)
+	readMu              sync.Mutex
+	readWG              sync.WaitGroup
+	readLane            map[uint64]*sessionReadLane
+	readStop            bool
+	claimReadMu         sync.Mutex
+	claimReads          map[claimedSessionKey]sessionReadResult
+	merge               func(items [][]byte) ([]byte, []uint8, int, error)
+	mergeMax            int
+	mergeNoValue        bool
+	mergeMu             sync.Mutex
+	mergeWG             sync.WaitGroup
+	mergeLane           map[uint64]*leaderProposalLane
+	mergeStop           bool
+	mergeReqFree        []*leaderProposalRequest
 
 	stats shardStats
 }
@@ -329,10 +361,11 @@ type ShardLeadership struct {
 // LocalLeadership 返回本节点各本地副本的 leader 视图，供运维指标和
 // 故障注入脚本精确选择目标。该方法只读 Dragonboat 本地状态，不走网络。
 func (s *ShardGroup) LocalLeadership() []ShardLeadership {
+	route := s.routingView()
 	out := make([]ShardLeadership, 0, s.count)
 	for i := uint64(0); i < s.count; i++ {
 		shard := s.shardBase() + i
-		if !s.placement.contains(shard, s.replica) {
+		if !route.placement.contains(shard, route.local(shard)) {
 			continue
 		}
 		leaderReplica, _, ready, err := s.nh.GetLeaderID(shard)
@@ -345,8 +378,8 @@ func (s *ShardGroup) LocalLeadership() []ShardLeadership {
 			continue
 		}
 		out = append(out, ShardLeadership{
-			Shard: shard, Leader: s.replicaNode[leaderReplica], Ready: true,
-			IsLeader: leaderReplica == s.replica, AppliedIndex: applied,
+			Shard: shard, Leader: route.node(shard, leaderReplica), Ready: true,
+			IsLeader: leaderReplica == route.local(shard), AppliedIndex: applied,
 		})
 	}
 	return out
@@ -384,6 +417,7 @@ func (s *ShardGroup) Stats() ShardStats {
 // 它用于一次性本地数据迁移标记；包含 replica ID，因此同一布局
 // 不同节点不会共用一个逻辑标识。
 func (s *ShardGroup) PlacementFingerprint() string {
+	route := s.routingView()
 	h := sha256.New()
 	var word [8]byte
 	put := func(v uint64) {
@@ -392,11 +426,14 @@ func (s *ShardGroup) PlacementFingerprint() string {
 	}
 	put(s.base)
 	put(s.count)
-	put(s.replica)
+	put(route.legacyReplica)
 	for i := uint64(0); i < s.count; i++ {
 		shard := s.base + i
 		put(shard)
-		members := s.placement.members(shard)
+		if route.localIDs != nil {
+			put(route.local(shard))
+		}
+		members := route.placement.members(shard)
 		put(uint64(len(members)))
 		for _, member := range members {
 			put(member)
@@ -463,11 +500,13 @@ func (s *ShardGroup) ShardIDs() []uint64 {
 // 不是瞬时 Raft leader；后续 Access/Core 路由先用它定位 session cell，
 // cell 内部再按当前任期决定真正 leader。
 func (s *ShardGroup) PreferredNode(clientID string) (NodeID, bool) {
-	replica, ok := s.placement.leader(s.ShardOf(clientID))
+	route := s.routingView()
+	shard := s.ShardOf(clientID)
+	replica, ok := route.placement.leader(shard)
 	if !ok {
 		return "", false
 	}
-	node := s.replicaNode[replica]
+	node := route.node(shard, replica)
 	return node, node != ""
 }
 
@@ -491,10 +530,12 @@ func (s *ShardGroup) Count() int { return int(s.count) }
 
 // ReplicaNodes 返回 clientId 所属分片的放置节点，首项是首选节点。
 func (s *ShardGroup) ReplicaNodes(clientID string) []NodeID {
-	members := s.placement.members(s.ShardOf(clientID))
+	route := s.routingView()
+	shard := s.ShardOf(clientID)
+	members := route.placement.members(shard)
 	out := make([]NodeID, 0, len(members))
 	for _, replica := range members {
-		if node := s.replicaNode[replica]; node != "" {
+		if node := route.node(shard, replica); node != "" {
 			out = append(out, node)
 		}
 	}
@@ -502,19 +543,24 @@ func (s *ShardGroup) ReplicaNodes(clientID string) []NodeID {
 }
 
 func (s *ShardGroup) rememberLeader(shard, leader uint64) {
+	s.rememberLeaderIn(s.routingView(), shard, leader)
+}
+
+func (s *ShardGroup) rememberLeaderIn(route shardRoutingSnapshot, shard, leader uint64) {
 	if leader == 0 || shard < s.shardBase() {
 		return
 	}
 	off := shard - s.shardBase()
-	if off >= uint64(len(s.leaderCache)) || !s.placement.contains(shard, leader) {
+	if off >= uint64(len(route.leaderCache)) || !route.placement.contains(shard, leader) {
 		return
 	}
-	s.leaderCache[off].Store(leader)
+	route.leaderCache[off].Store(leader)
 }
 
 // LeaderNode 返回当前已知的权威leader。缓存为空时只做幂等状态查询，
 // 不发送写；选举窗口返回false，让上层快速拒绝而不是把写挂进旧任期。
 func (s *ShardGroup) LeaderNode(clientID string) (NodeID, bool) {
+	route := s.routingView()
 	shard := s.ShardOf(clientID)
 	off := shard - s.shardBase()
 	// 本节点承载该分片时，NodeHost 的当前任期视图是权威来源，必须先于
@@ -522,17 +568,17 @@ func (s *ShardGroup) LeaderNode(clientID string) (NodeID, bool) {
 	// 误判成 leader；影子层随后走本地 Apply，leader 已提交后又同步等待这个
 	// follower 追平，最坏正好卡满10秒 apply预算。非副本才需要跨节点探针
 	// 缓存，因为它的 NodeHost 根本不认识这个 shard。
-	if s.placement.contains(shard, s.replica) && s.nh != nil {
+	if route.placement.contains(shard, route.local(shard)) && s.nh != nil {
 		leader, _, ready, err := s.nh.GetLeaderID(shard)
 		if err == nil && ready {
-			s.rememberLeader(shard, leader)
-			return s.replicaNode[leader], s.replicaNode[leader] != ""
+			s.rememberLeaderIn(route, shard, leader)
+			return route.node(shard, leader), route.node(shard, leader) != ""
 		}
 		return "", false
 	}
-	if off < uint64(len(s.leaderCache)) {
-		if leader := s.leaderCache[off].Load(); leader != 0 {
-			if node := s.replicaNode[leader]; node != "" {
+	if off < uint64(len(route.leaderCache)) {
+		if leader := route.leaderCache[off].Load(); leader != 0 {
+			if node := route.node(shard, leader); node != "" {
 				return node, true
 			}
 		}
@@ -556,8 +602,8 @@ func (s *ShardGroup) LeaderNode(clientID string) (NodeID, bool) {
 		}
 		// 单飞发起者若找到 leader 已写入缓存；否则本次快速失败，
 		// 下一条独立请求再开启新一轮，避免同一批等待者同时重试。
-		if leader := s.leaderCache[off].Load(); leader != 0 {
-			if node := s.replicaNode[leader]; node != "" {
+		if leader := route.leaderCache[off].Load(); leader != 0 {
+			if node := route.node(shard, leader); node != "" {
 				return node, true
 			}
 		}
@@ -567,7 +613,7 @@ func (s *ShardGroup) LeaderNode(clientID string) (NodeID, bool) {
 		s.leaderProbe[off].CompareAndSwap(probe, nil)
 		close(probe.done)
 	}()
-	members := s.placement.members(shard)
+	members := route.placement.members(shard)
 	type statusResult struct {
 		replica uint64
 		leader  uint64
@@ -583,7 +629,7 @@ func (s *ShardGroup) LeaderNode(clientID string) (NodeID, bool) {
 		results := make(chan statusResult, len(members))
 		probes := 0
 		for _, replica := range members {
-			node := s.replicaNode[replica]
+			node := route.node(shard, replica)
 			if node == "" {
 				continue
 			}
@@ -606,13 +652,13 @@ func (s *ShardGroup) LeaderNode(clientID string) (NodeID, bool) {
 				return "", false
 			}
 			responses++
-			if result.err == nil && result.ready && s.placement.contains(shard, result.leader) &&
+			if result.err == nil && result.ready && route.placement.contains(shard, result.leader) &&
 				result.leader == result.replica {
 				// follower 在换届窗口可能仍暂存旧 leader；只接受
 				// 新 leader 对自己身份的自证。
 				round.Stop()
-				s.rememberLeader(shard, result.leader)
-				leaderNode := s.replicaNode[result.leader]
+				s.rememberLeaderIn(route, shard, result.leader)
+				leaderNode := route.node(shard, result.leader)
 				return leaderNode, leaderNode != ""
 			}
 			if responses >= quorum {
@@ -635,14 +681,15 @@ func (s *ShardGroup) LeaderNode(clientID string) (NodeID, bool) {
 // ForgetLeader 只在目标仍是缓存值时失效它，避免并发请求把刚学到的新
 // leader清掉。模糊写失败不能重试当前请求，但必须让下一条独立请求重查。
 func (s *ShardGroup) ForgetLeader(clientID string, target NodeID) {
+	route := s.routingView()
 	shard := s.ShardOf(clientID)
 	off := shard - s.shardBase()
-	if off >= uint64(len(s.leaderCache)) {
+	if off >= uint64(len(route.leaderCache)) {
 		return
 	}
-	for replica, node := range s.replicaNode {
+	for replica, node := range route.nodeMap(shard) {
 		if node == target {
-			s.leaderCache[off].CompareAndSwap(replica, 0)
+			route.leaderCache[off].CompareAndSwap(replica, 0)
 			return
 		}
 	}
@@ -650,19 +697,24 @@ func (s *ShardGroup) ForgetLeader(clientID string, target NodeID) {
 
 // HasLocalReplica 报告本节点是否承载 clientId 所属分片。
 func (s *ShardGroup) HasLocalReplica(clientID string) bool {
-	return s.placement.contains(s.ShardOf(clientID), s.replica)
+	route := s.routingView()
+	shard := s.ShardOf(clientID)
+	return route.placement.contains(shard, route.local(shard))
 }
 
 // HasLocalReplicaBytes 是大规模存储迁移的零分配版本；key 只在调用期间有效。
 func (s *ShardGroup) HasLocalReplicaBytes(key []byte) bool {
-	return s.placement.contains(shardForBytes(s.shardBase(), s.count, key), s.replica)
+	route := s.routingView()
+	shard := shardForBytes(s.shardBase(), s.count, key)
+	return route.placement.contains(shard, route.local(shard))
 }
 
 // ReadSession 从放置副本读取一份会话快照。读是幂等的，首选副本不可达时
 // 可以依次尝试其余副本；写入仍只走当前 Raft leader。
 func (s *ShardGroup) ReadSession(clientID string) ([]byte, bool, error) {
+	route := s.routingView()
 	shard := s.ShardOf(clientID)
-	if s.placement.contains(shard, s.replica) {
+	if route.placement.contains(shard, route.local(shard)) {
 		return s.readLocalSession(shard, clientID)
 	}
 	if s.transport == nil || s.readRemote == nil {
@@ -711,17 +763,18 @@ func (s *ShardGroup) TakeClaimedSession(clientID string, epoch Epoch) (
 }
 
 func (s *ShardGroup) readRemoteSessions(shard uint64, clientIDs []string) ([]sessionReadResult, error) {
+	route := s.routingView()
 	out := make([]sessionReadResult, len(clientIDs))
 	pending := make([]int, len(clientIDs))
 	lastErr := make([]error, len(clientIDs))
 	for i := range pending {
 		pending[i] = i
 	}
-	for _, replica := range s.placement.members(shard) {
+	for _, replica := range route.placement.members(shard) {
 		if len(pending) == 0 {
 			return out, nil
 		}
-		node := s.replicaNode[replica]
+		node := route.node(shard, replica)
 		if node == "" {
 			continue
 		}
@@ -823,7 +876,8 @@ func (s *ShardGroup) runSessionReadLane(shard uint64, lane *sessionReadLane) {
 }
 
 func (s *ShardGroup) readLocalSession(shard uint64, clientID string) ([]byte, bool, error) {
-	if s.ShardOf(clientID) != shard || !s.placement.contains(shard, s.replica) {
+	route := s.routingView()
+	if s.ShardOf(clientID) != shard || !route.placement.contains(shard, route.local(shard)) {
 		return nil, false, ErrNotMember
 	}
 	if s.read == nil {
@@ -847,14 +901,18 @@ func (s *ShardGroup) Propose(clientID string, data []byte) (uint64, error) {
 // 直接按分片号提交的用处是那些**没有 clientId 可言**的命令：会话过期
 // 清理是全库扫描，它的归属不是某个设备，而是"这个分片负责的那一批"。
 func (s *ShardGroup) ProposeShard(shard uint64, data []byte) (uint64, error) {
+	route := s.routingView()
 	start := nowMonotonic()
 	// Access 节点可能不承载这个 session cell。此时本地 NodeHost 根本
 	// 不认识 shard，不能用 GetLeaderID；按持久化放置表逐个问副本。
 	// 只有明确的 ErrNotLeader 证明命令未被接收，才允许换下一个目标。
 	// ErrNoQuorum/超时可能是“已提交但应答丢失”，重发会造成重复写。
-	if !s.placement.contains(shard, s.replica) {
+	if !route.placement.contains(shard, route.local(shard)) {
 		s.stats.remote.Add(1)
 		value, err := s.proposePlaced(shard, data)
+		if errors.Is(err, ErrNotLeader) || errors.Is(err, ErrRequestUnsent) || errors.Is(err, ErrDraining) {
+			value, err = s.proposeAfterLeaderChange(shard, 0, data)
+		}
 		s.stats.observe(float64(nowMonotonic().Sub(start).Microseconds()) / 1000)
 		if err != nil {
 			s.stats.fail.Add(1)
@@ -867,7 +925,7 @@ func (s *ShardGroup) ProposeShard(shard uint64, data []byte) (uint64, error) {
 	// 复制结束时的状态，而要归因的是这条提案走了哪条路。
 	leader, _, ok, leaderErr := s.nh.GetLeaderID(shard)
 	if leaderErr == nil && ok {
-		s.rememberLeader(shard, leader)
+		s.rememberLeaderIn(route, shard, leader)
 	}
 	var value uint64
 	var err error
@@ -879,7 +937,7 @@ func (s *ShardGroup) ProposeShard(shard uint64, data []byte) (uint64, error) {
 		// 完成换届也要等满 apply timeout。等权威视图出现再提交，既不
 		// 重发也不会把每个客户端各挂住一条请求。
 		value, err = s.proposeAfterLeaderChange(shard, 0, data)
-	case leader == s.replica:
+	case leader == route.local(shard):
 		s.stats.local.Add(1)
 		value, err = s.proposeLocalLeader(shard, data)
 		if errors.Is(err, ErrRequestUnsent) {
@@ -893,11 +951,14 @@ func (s *ShardGroup) ProposeShard(shard uint64, data []byte) (uint64, error) {
 		}
 	default:
 		s.stats.remote.Add(1)
-		to := s.replicaNode[leader]
-		if to == "" || s.transport == nil {
+		to := route.node(shard, leader)
+		if s.transport == nil {
 			err = ErrNotLeader
+		} else if to == "" {
+			// leader 已交给目标副本，但目标路由尚未发布；本次尚未发送。
+			value, err = s.proposeAfterLeaderChange(shard, 0, data)
 		} else {
-			value, err = s.transport.forwardShard(to, shard, data)
+			value, err = s.forwardRoutedShard(route, shard, leader, data)
 			if errors.Is(err, ErrRequestUnsent) || errors.Is(err, ErrDraining) {
 				// 旧 leader 已经不可拨达且这条请求确定没有发出去。
 				// 等本地视图真正进入新一届再提交；立刻 SyncPropose 会把
@@ -919,18 +980,19 @@ func (s *ShardGroup) ProposeShard(shard uint64, data []byte) (uint64, error) {
 }
 
 func (s *ShardGroup) proposePlaced(shard uint64, data []byte) (uint64, error) {
+	route := s.routingView()
 	if s.transport == nil {
 		return 0, ErrNotLeader
 	}
 	var lastErr error
-	for _, replica := range s.placement.members(shard) {
-		to := s.replicaNode[replica]
+	for _, replica := range route.placement.members(shard) {
+		to := route.node(shard, replica)
 		if to == "" {
 			continue
 		}
-		value, err := s.transport.forwardShard(to, shard, data)
+		value, err := s.forwardRoutedShard(route, shard, replica, data)
 		if err == nil {
-			s.rememberLeader(shard, replica)
+			s.rememberLeaderIn(route, shard, replica)
 			return value, nil
 		}
 		lastErr = err
@@ -945,8 +1007,8 @@ func (s *ShardGroup) proposePlaced(shard uint64, data []byte) (uint64, error) {
 	return 0, lastErr
 }
 
-// proposeAfterLeaderChange 等本地 NodeHost 的权威 leader 视图离开 oldLeader，
-// 再把一条“已证明尚未发送”的命令交给新 leader。故障窗口才走这条冷路径，
+// proposeAfterLeaderChange 重查本地 NodeHost 的权威 leader 视图，
+// 再把一条“已证明尚未发送”的命令交给可用 leader。故障窗口才走这条冷路径，
 // 10ms 轮询不会进入正常写入热路径，也不会为每条成功更新增加 timer。
 //
 // oldLeader 传 0 表示“还没有权威视图”，等到任何一个 leader 出现即可。
@@ -954,38 +1016,57 @@ func (s *ShardGroup) proposePlaced(shard uint64, data []byte) (uint64, error) {
 // （复查失败最常见的形态是“此刻无 leader”，而不是“已经换人”）。
 // 只认“离开 oldLeader”会在那一支上等一个不会发生的变化，白白挂满
 // applyTimeout（默认 10 秒）才失败——比不重路由的立刻失败更糟。
+// 远端身份不变时等待一轮后也可重试；任何不确定提交错误仍立即返回。
 func (s *ShardGroup) proposeAfterLeaderChange(shard, oldLeader uint64, data []byte) (uint64, error) {
 	deadline := time.NewTimer(s.applyTO)
 	ticker := time.NewTicker(10 * time.Millisecond)
 	defer deadline.Stop()
 	defer ticker.Stop()
+	// A remote leader can recover without changing its replica ID. Only known
+	// unsent requests reach this loop; retry that identity after a bounded wait.
+	retryUnchanged := false
 	for {
-		leader, _, ready, err := s.nh.GetLeaderID(shard)
-		if err == nil && ready && leader != 0 &&
-			(leader != oldLeader || leader == s.replica) {
-			s.rememberLeader(shard, leader)
-			if leader == s.replica {
-				return s.proposeLocalLeader(shard, data)
+		// 本地身份可能在等待期间被迁出；每轮重读已发布路由，不能继续
+		// 等待一个已经停止的本地 Raft 副本报告 leader。
+		route := s.routingView()
+		if !route.placement.contains(shard, route.local(shard)) {
+			value, err := s.proposePlaced(shard, data)
+			if !errors.Is(err, ErrNotLeader) && !errors.Is(err, ErrRequestUnsent) && !errors.Is(err, ErrDraining) {
+				return value, err
 			}
-			to := s.replicaNode[leader]
-			if to != "" && s.transport != nil {
-				value, forwardErr := s.transport.forwardShard(to, shard, data)
-				switch {
-				case forwardErr == nil:
-					return value, nil
-				case errors.Is(forwardErr, ErrNotLeader),
-					errors.Is(forwardErr, ErrRequestUnsent),
-					errors.Is(forwardErr, ErrDraining):
-					// 明确未接收，可以继续等下一次权威视图；若这个
-					// 新 leader 也失效，必须等 leader ID 再次变化。
-					oldLeader = leader
-				default:
-					return 0, forwardErr
+		} else {
+			leader, _, ready, err := s.nh.GetLeaderID(shard)
+			if err == nil && ready && leader != 0 &&
+				(leader != oldLeader || leader == route.local(shard) || retryUnchanged) {
+				s.rememberLeaderIn(route, shard, leader)
+				if leader == route.local(shard) {
+					value, proposeErr := s.proposeLocalLeader(shard, data)
+					if !errors.Is(proposeErr, ErrRequestUnsent) {
+						return value, proposeErr
+					}
+				}
+				to := route.node(shard, leader)
+				if leader != route.local(shard) && to != "" && s.transport != nil {
+					value, forwardErr := s.forwardRoutedShard(route, shard, leader, data)
+					switch {
+					case forwardErr == nil:
+						return value, nil
+					case errors.Is(forwardErr, ErrNotLeader),
+						errors.Is(forwardErr, ErrRequestUnsent),
+						errors.Is(forwardErr, ErrDraining):
+						// 明确未接收，稍后重查权威视图。相同身份也可能
+						// 已恢复；不能只等副本 ID 变化。
+						oldLeader = leader
+						retryUnchanged = false
+					default:
+						return 0, forwardErr
+					}
 				}
 			}
 		}
 		select {
 		case <-ticker.C:
+			retryUnchanged = true
 		case <-deadline.C:
 			return 0, ErrNotLeader
 		}
@@ -1038,20 +1119,30 @@ func (s *ShardGroup) syncPropose(shard uint64, data []byte) (uint64, []byte, err
 	ctx, cancel := context.WithTimeout(context.Background(), s.applyTO)
 	defer cancel()
 	res, err := s.nh.SyncPropose(ctx, s.nh.GetNoOPSession(shard), data)
-	if errors.Is(err, dragonboat.ErrShardNotReady) || errors.Is(err, dragonboat.ErrTimeout) {
-		return 0, nil, ErrNotLeader
-	}
 	if err != nil {
-		return 0, nil, err
+		return 0, nil, shardProposalError(err)
 	}
 	return res.Value, res.Data, nil
+}
+
+func shardProposalError(err error) error {
+	// Dragonboat 明确 dropped 的提案尚未进入日志（包括 leader transfer
+	// 窗口）；超时没有这项保证，必须继续保留结果不确定的错误语义。
+	if errors.Is(err, dragonboat.ErrShardNotReady) {
+		return ErrRequestUnsent
+	}
+	if errors.Is(err, dragonboat.ErrTimeout) {
+		return ErrNoQuorum
+	}
+	return err
 }
 
 // proposeLocalLeader 是跨节点路由的接收端。它不再路由，且只在
 // 本副本仍是 leader 时才提交，防止两个过期 leader 视图互相弹回。
 func (s *ShardGroup) proposeLocalLeader(shard uint64, data []byte) (uint64, error) {
+	route := s.routingView()
 	leader, _, ok, err := s.nh.GetLeaderID(shard)
-	if err != nil || !ok || leader != s.replica {
+	if err != nil || !ok || leader != route.local(shard) {
 		// 与合批出队时的复查同一个判据：还没进 SyncPropose，这条命令
 		// 可以严格证明没有被任何日志接受。转发到达时 leader 已经换人
 		// 是换届期最常见的一种，压成 ErrNotLeader 会和“提交了但应答
@@ -1222,8 +1313,9 @@ func (s *ShardGroup) runLeaderProposalLane(shard uint64, lane *leaderProposalLan
 }
 
 func (s *ShardGroup) syncProposeIfLeader(shard uint64, data []byte) (uint64, []byte, error) {
+	route := s.routingView()
 	leader, _, ok, err := s.nh.GetLeaderID(shard)
-	if err != nil || !ok || leader != s.replica {
+	if err != nil || !ok || leader != route.local(shard) {
 		// 尚未进入SyncPropose，调用方可明确知道没有任何日志被接受。
 		// 与SyncPropose返回的超时/NotLeader分开，否则上层要么丢掉一条
 		// 本可安全重路由的CONNECT，要么冒险重放一条可能已提交的写。
@@ -1234,17 +1326,18 @@ func (s *ShardGroup) syncProposeIfLeader(shard uint64, data []byte) (uint64, []b
 
 // Barrier 等某个分片追平到当前已提交的位置。
 func (s *ShardGroup) Barrier(clientID string, timeout time.Duration) error {
+	route := s.routingView()
 	if timeout <= 0 {
 		timeout = s.applyTO
 	}
 	shard := s.ShardOf(clientID)
-	if !s.placement.contains(shard, s.replica) {
+	if !route.placement.contains(shard, route.local(shard)) {
 		if s.transport == nil {
 			return ErrNotMember
 		}
 		var lastErr error
-		for _, replica := range s.placement.members(shard) {
-			node := s.replicaNode[replica]
+		for _, replica := range route.placement.members(shard) {
+			node := route.node(shard, replica)
 			if node == "" {
 				continue
 			}
@@ -1263,13 +1356,13 @@ func (s *ShardGroup) Barrier(clientID string, timeout time.Duration) error {
 }
 
 func (s *ShardGroup) barrierLocal(shard uint64, timeout time.Duration) error {
-	if !s.placement.contains(shard, s.replica) {
+	route := s.routingView()
+	if !route.placement.contains(shard, route.local(shard)) {
 		return ErrNotMember
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
-	_, err := s.nh.SyncRead(ctx, shard, barrierQuery{})
-	return err
+	return retryReadBarrier(ctx, func() error { return syncBarrier(ctx, s.nh, shard) })
 }
 
 // Ready 报告所有分片是否都已选出 leader。
@@ -1277,14 +1370,32 @@ func (s *ShardGroup) barrierLocal(shard uint64, timeout time.Duration) error {
 // 启动时要等它：分片没就绪时 Propose 返回 ErrNotLeader，而那条错误
 // 在连接路径上会变成"设备连不上"。
 func (s *ShardGroup) Ready() bool {
+	return s.routingReady(false)
+}
+
+// RemoteAccessReady 验证当前已发布路由可服务，但不要求本节点在本组拥有副本。
+// 宿主只能在另一数据组已经就绪时使用它；单凭元数据接纳不能开放设备入口。
+func (s *ShardGroup) RemoteAccessReady() bool {
+	return s.routingReady(true)
+}
+
+func (s *ShardGroup) routingReady(allowRemote bool) bool {
+	route := s.routingView()
+	if route.awaitingPlacement && !allowRemote {
+		return false
+	}
+	info := s.nh.GetNodeHostInfo(dragonboat.NodeHostInfoOption{SkipLogInfo: true})
 	for i := uint64(0); i < s.count; i++ {
 		shard := s.shardBase() + i
-		if s.placement.contains(shard, s.replica) {
+		if route.placement.contains(shard, route.local(shard)) {
+			if !servingReplicaRecovered(info.ShardInfoList, shard, route.local(shard)) {
+				return false
+			}
 			leader, _, ok, err := s.nh.GetLeaderID(shard)
 			if err != nil || !ok {
 				return false
 			}
-			s.rememberLeader(shard, leader)
+			s.rememberLeaderIn(route, shard, leader)
 			continue
 		}
 		if !s.remoteShardReady(shard) {
@@ -1295,16 +1406,17 @@ func (s *ShardGroup) Ready() bool {
 }
 
 func (s *ShardGroup) remoteShardReady(shard uint64) bool {
+	route := s.routingView()
 	if s.transport == nil {
 		return false
 	}
-	for _, replica := range s.placement.members(shard) {
-		node := s.replicaNode[replica]
+	for _, replica := range route.placement.members(shard) {
+		node := route.node(shard, replica)
 		if node == "" {
 			continue
 		}
 		if leader, ready, err := s.transport.forwardShardStatus(node, shard); err == nil && ready {
-			s.rememberLeader(shard, leader)
+			s.rememberLeaderIn(route, shard, leader)
 			return true
 		}
 	}
@@ -1312,14 +1424,30 @@ func (s *ShardGroup) remoteShardReady(shard uint64) bool {
 }
 
 func (s *ShardGroup) localShardStatus(shard uint64) (uint64, bool, error) {
-	if !s.placement.contains(shard, s.replica) {
+	route := s.routingView()
+	if !route.placement.contains(shard, route.local(shard)) {
 		return 0, false, ErrNotMember
+	}
+	info := s.nh.GetNodeHostInfo(dragonboat.NodeHostInfoOption{SkipLogInfo: true})
+	if !servingReplicaRecovered(info.ShardInfoList, shard, route.local(shard)) {
+		return 0, false, nil
 	}
 	leader, _, ok, err := s.nh.GetLeaderID(shard)
 	if err == nil && ok {
-		s.rememberLeader(shard, leader)
+		s.rememberLeaderIn(route, shard, leader)
 	}
 	return leader, ok, err
+}
+
+// 动态副本重启时先以最初 learner 角色恢复。已知 leader 并不表示历史
+// 晋升已经重放，必须等对应身份的状态机与投票角色恢复后才对外报就绪。
+func servingReplicaRecovered(infos []dragonboat.ShardInfo, shard, replica uint64) bool {
+	for _, info := range infos {
+		if info.ShardID == shard && info.ReplicaID == replica {
+			return !info.Pending && !info.IsNonVoting && !info.IsWitness
+		}
+	}
+	return false
 }
 
 // BalanceLeaders 请求当前 leader 把各分片转移到确定性的
@@ -1329,16 +1457,41 @@ func (s *ShardGroup) localShardStatus(shard uint64) (uint64, bool, error) {
 // 就绪后调这个方法，但一个分片只会有一个发起者。转移是
 // Dragonboat 自身的 Raft leader transfer，不改副本集、不停服。
 func (s *ShardGroup) BalanceLeaders() (int, error) {
+	return s.BalanceLeadersExcluding(nil)
+}
+
+// BalanceLeadersExcluding keeps fenced service nodes as replicas while moving
+// leadership to an eligible placed replica. It does not change membership.
+func (s *ShardGroup) BalanceLeadersExcluding(excluded map[NodeID]uint64) (int, error) {
+	route := s.routingView()
 	requested := 0
 	var firstErr error
 	for i := uint64(0); i < s.count; i++ {
 		shard := s.shardBase() + i
-		if !s.placement.contains(shard, s.replica) {
+		// Access-only nodes must also stop trusting a cached fenced leader.
+		// Clearing only this matching value preserves a concurrent fresh probe.
+		if i < uint64(len(route.leaderCache)) {
+			cached := route.leaderCache[i].Load()
+			if cached != 0 && excluded[route.node(shard, cached)] != 0 {
+				route.leaderCache[i].CompareAndSwap(cached, 0)
+			}
+		}
+		if !route.placement.contains(shard, route.local(shard)) {
 			continue
 		}
 		leader, _, ok, err := s.nh.GetLeaderID(shard)
-		target, placed := s.placement.leader(shard)
-		if err != nil || !ok || !placed || leader != s.replica || leader == target {
+		target, placed := route.placement.leader(shard)
+		if placed && excluded[route.node(shard, target)] != 0 {
+			placed = false
+			for _, candidate := range route.placement.members(shard) {
+				node := route.node(shard, candidate)
+				if node != "" && excluded[node] == 0 {
+					target, placed = candidate, true
+					break
+				}
+			}
+		}
+		if err != nil || !ok || !placed || leader != route.local(shard) || leader == target {
 			continue
 		}
 		if err := s.nh.RequestLeaderTransfer(shard, target); err != nil {
@@ -1354,13 +1507,14 @@ func (s *ShardGroup) BalanceLeaders() (int, error) {
 
 // LeadersBalanced 报告全部分片是否已落在目标 leader 上。
 func (s *ShardGroup) LeadersBalanced() bool {
+	route := s.routingView()
 	for i := uint64(0); i < s.count; i++ {
 		shard := s.shardBase() + i
-		if !s.placement.contains(shard, s.replica) {
+		if !route.placement.contains(shard, route.local(shard)) {
 			continue
 		}
 		leader, _, ok, err := s.nh.GetLeaderID(shard)
-		target, placed := s.placement.leader(shard)
+		target, placed := route.placement.leader(shard)
 		if err != nil || !ok || !placed || leader != target {
 			return false
 		}
@@ -1373,6 +1527,15 @@ func (s *ShardGroup) LeadersBalanced() bool {
 // 不关 NodeHost：它是元数据组的，由那边关（两者共享同一个实例，
 // 这正是分片的意义所在）。
 func (s *ShardGroup) Close() error {
+	route := s.routingView()
+	s.lifecycleMu.Lock()
+	s.lifecycleClosed = true
+	running := make(map[uint64]uint64, len(s.runningReplicas))
+	for shard, id := range s.runningReplicas {
+		running[shard] = id
+	}
+	managed := s.runningReplicas != nil
+	s.lifecycleMu.Unlock()
 	s.readMu.Lock()
 	s.readStop = true
 	s.readMu.Unlock()
@@ -1389,13 +1552,17 @@ func (s *ShardGroup) Close() error {
 	var firstErr error
 	for i := uint64(0); i < s.count; i++ {
 		shard := s.shardBase() + i
-		if !s.placement.contains(shard, s.replica) {
+		replica := route.local(shard)
+		if managed {
+			replica = running[shard]
+		}
+		if replica == 0 || (!managed && !route.placement.contains(shard, replica)) {
 			continue
 		}
 		// 副本号要传本节点真实的那个。传 0 会得到 "shard not found"
 		// ——库不会据此去查，0 就是一个不存在的副本号。那个错误在停机
 		// 路径上无害，但它会盖掉停机过程里真正的那个。
-		if err := s.nh.StopReplica(shard, s.replica); err != nil &&
+		if err := s.nh.StopReplica(shard, replica); err != nil &&
 			firstErr == nil {
 			firstErr = err
 		}
@@ -1462,7 +1629,41 @@ func (g *TLSGroup) StartShardGroup(opt ShardOptions) (*ShardGroup, error) {
 	if !ok || replica == 0 {
 		return nil, fmt.Errorf("cluster: 副本号映射里没有本节点 %q", g.id)
 	}
+	admitted := true
+	if opt.Layout != nil {
+		var err error
+		opt, admitted, err = opt.Layout.options(opt, g.id)
+		if err != nil {
+			return nil, err
+		}
+	}
 
+	initiallyAdmitted := admitted
+	dynamic := opt.State != nil && opt.State.Generation > 1
+	if opt.State != nil {
+		if err := opt.State.Validate(); err != nil {
+			return nil, err
+		}
+		if opt.State.Base != base || opt.State.Count != count {
+			return nil, errors.New("cluster: 恢复布局分片范围不符")
+		}
+		if dynamic {
+			if opt.PrepareReplica == nil {
+				return nil, errors.New("cluster: 动态恢复缺少副本身份准备回调")
+			}
+			admitted = false
+			serving := opt.State.Current
+			if opt.State.RoutingTarget {
+				serving = opt.State.Target
+			}
+			for _, members := range serving {
+				if _, ok := members[g.id]; ok {
+					admitted = true
+					break
+				}
+			}
+		}
+	}
 	placement, err := newShardPlacement(base, opt.Replicas, count, opt.ReplicationFactor)
 	if err != nil {
 		return nil, err
@@ -1474,24 +1675,35 @@ func (g *TLSGroup) StartShardGroup(opt ShardOptions) (*ShardGroup, error) {
 			break
 		}
 	}
-	if err := ensureShardLayout(g.dir, layoutName, label,
-		makeSessionLayout(count, opt.ReplicationFactor, opt.Replicas),
-		hasExisting); err != nil {
-		return nil, err
+	// 未分配数据分片的新成员只挂远程访问结构，继续保持不就绪。
+	// 不在其磁盘写布局守卫，否则会把尚未迁移的节点伪装成初始副本。
+	// 动态迁入节点从未承载初始布局，不能把其新身份日志误认成旧 RF=all
+	// 日志。它通过复制布局及 PrepareReplica 验证身份；初始节点仍检查旧守卫。
+	if admitted && (!dynamic || initiallyAdmitted) {
+		if err := ensureShardLayout(g.dir, layoutName, label,
+			makeSessionLayout(count, opt.ReplicationFactor, opt.Replicas),
+			hasExisting); err != nil {
+			return nil, err
+		}
+	} else if hasExisting && !dynamic {
+		return nil, errors.New("cluster: 本地存在分片日志但复制布局不包含本节点")
 	}
 	s := &ShardGroup{
+		awaitingPlacement: !admitted,
+		runningReplicas:   make(map[uint64]uint64), replicaOptions: &opt,
 		nh: dg.nh, base: base, count: count, replica: replica, applyTO: opt.ApplyTimeout,
-		applied:      opt.AppliedIndex,
-		placement:    placement,
-		leaderCache:  make([]atomic.Uint64, count),
-		leaderProbe:  make([]atomic.Pointer[leaderProbeState], count),
-		read:         opt.ReadSession,
-		readLane:     make(map[uint64]*sessionReadLane),
-		merge:        opt.MergeProposals,
-		mergeMax:     opt.MergeMaxItems,
-		mergeNoValue: opt.MergeIgnoresResult,
-		mergeLane:    make(map[uint64]*leaderProposalLane),
-		transport:    g, replicaNode: make(map[uint64]NodeID, len(opt.Replicas)),
+		applied:             opt.AppliedIndex,
+		placement:           placement,
+		leaderCache:         make([]atomic.Uint64, count),
+		leaderProbe:         make([]atomic.Pointer[leaderProbeState], count),
+		read:                opt.ReadSession,
+		withOwnershipSource: opt.WithOwnershipSource,
+		readLane:            make(map[uint64]*sessionReadLane),
+		merge:               opt.MergeProposals,
+		mergeMax:            opt.MergeMaxItems,
+		mergeNoValue:        opt.MergeIgnoresResult,
+		mergeLane:           make(map[uint64]*leaderProposalLane),
+		transport:           g, replicaNode: make(map[uint64]NodeID, len(opt.Replicas)),
 	}
 	if s.mergeMax == 0 {
 		s.mergeMax = leaderProposalMergeDefaultMax
@@ -1511,8 +1723,68 @@ func (g *TLSGroup) StartShardGroup(opt ShardOptions) (*ShardGroup, error) {
 		s.applyTO = 10 * time.Second
 	}
 
+	s.routing.Store(initialRoutingSnapshot(s))
+	if dynamic {
+		route, err := routingSnapshotForState(*opt.State, g.id, opt.State.RoutingTarget)
+		if err != nil {
+			return nil, err
+		}
+		route.awaitingPlacement = !admitted
+		s.routing.Store(route)
+	}
 	for i := uint64(0); i < count; i++ {
 		shard := base + i
+		if dynamic {
+			local, exists := opt.State.Current[shard][g.id]
+			fresh := false
+			if !exists {
+				local, exists = opt.State.Target[shard][g.id]
+				fresh = exists
+			}
+			if !exists {
+				continue
+			}
+			retired, err := replicaRetired(g.dir, shard, local.ID)
+			if err != nil {
+				_ = s.Close()
+				return nil, err
+			}
+			if retired {
+				_, retained := opt.State.Target[shard][g.id]
+				if !opt.State.RoutingTarget || retained {
+					_ = s.Close()
+					return nil, errors.New("cluster: 复制布局要求恢复已退役身份")
+				}
+				continue
+			}
+			machine := newShardMachine(opt, shard, local.ID, fresh)
+			create := func(uint64, uint64) sm.IOnDiskStateMachine { return machine }
+			// Dragonboat 会校验持久化 bootstrap 信息，既有初始副本必须
+			// 重放原始参数；不能因为布局已升级就把 bootstrap 改成 join。
+			bootstrap := false
+			initial := map[uint64]dragonboat.Target{}
+			if dg.nh.HasNodeInfo(shard, local.ID) && local.ID == opt.Replicas[g.id] && placement.contains(shard, local.ID) {
+				bootstrap = opt.Bootstrap
+				if opt.ReplicationFactor != 0 {
+					starter, _ := placement.leader(shard)
+					bootstrap = local.ID == starter
+				}
+				if bootstrap {
+					for _, member := range placement.members(shard) {
+						initial[member] = opt.Peers[s.replicaNode[member]]
+					}
+				}
+			}
+			// 动态加入的身份最初都是 learner；即使布局已经完成，也必须
+			// 保持该启动角色，交由历史晋升日志恢复投票权，否则重放会 panic。
+			startedAsLearner := local.ID != opt.Replicas[g.id] || !placement.contains(shard, local.ID)
+			if err := dg.nh.StartOnDiskReplica(initial, !bootstrap, create, shardReplicaConfig(dg.nh, shard, local.ID, fresh || startedAsLearner)); err != nil {
+				_ = s.Close()
+				return nil, fmt.Errorf("cluster: 恢复分片 %d 身份 %d: %w", shard, local.ID, err)
+			}
+			s.runningReplicas[shard] = local.ID
+			continue
+		}
 		if !placement.contains(shard, replica) {
 			continue
 		}
@@ -1536,32 +1808,14 @@ func (g *TLSGroup) StartShardGroup(opt ShardOptions) (*ShardGroup, error) {
 				initial[member] = addr
 			}
 		}
-		// 每个分片一套回调：状态机那头按分片号分开存，于是分片之间的
-		// applied index 互不影响（它们是独立的日志）。
-		machine := &metaMachine{
-			appliedIndex: func() uint64 { return opt.AppliedIndex(shard) },
-			snapshotTo:   func(w io.Writer) error { return opt.SnapshotTo(shard, w) },
-			restoreFrom:  func(r io.Reader) error { return opt.RestoreFrom(shard, r) },
-		}
-		if opt.Apply != nil {
-			machine.apply = func(index uint64, data []byte) (uint64, error) {
-				return opt.Apply(shard, index, data)
-			}
-		}
-		if opt.ApplyBatch != nil {
-			machine.applyBatch = func(ents []ShardEntry) error {
-				return opt.ApplyBatch(shard, ents)
-			}
-		}
-		cfg := dbconfig.Config{
-			ReplicaID: replica, ShardID: shard,
-			ElectionRTT: 10, HeartbeatRTT: 1, CheckQuorum: true,
-		}
+		machine := newShardMachine(opt, shard, replica, false)
+		cfg := shardReplicaConfig(dg.nh, shard, replica, false)
 		create := func(uint64, uint64) sm.IOnDiskStateMachine { return machine }
 		if err := dg.nh.StartOnDiskReplica(initial, !bootstrap, create, cfg); err != nil {
 			_ = s.Close()
 			return nil, fmt.Errorf("cluster: 启动%s分片 %d 失败: %w", label, shard, err)
 		}
+		s.runningReplicas[shard] = replica
 	}
 	if err := g.registerShardGroup(s); err != nil {
 		_ = s.Close()
@@ -1578,6 +1832,22 @@ func (g *TLSGroup) StartShardGroup(opt ShardOptions) (*ShardGroup, error) {
 		g.shardMu.Unlock()
 	}
 	return s, nil
+}
+
+// shardReplicaConfig 是全部数据分片共用的 raft 参数。
+//
+// 刻度数按 NodeHost 实际使用的 RTT 折算，与元数据组一致（CLU-321）。取自 nh 而不是
+// 另传一个时长：分片就跑在这个 NodeHost 上，两处各说各的正是写死 10 与 1 时的
+// 毛病——RTT 配成 5 毫秒，分片 50 毫秒收不到心跳就换 leader。
+func shardReplicaConfig(nh *dragonboat.NodeHost, shard, replica uint64, nonVoting bool) dbconfig.Config {
+	rtt := time.Duration(nh.NodeHostConfig().RTTMillisecond) * time.Millisecond
+	heartbeat, election := raftTicks(rtt)
+	return dbconfig.Config{
+		ReplicaID: replica, ShardID: shard,
+		ElectionRTT: election, HeartbeatRTT: heartbeat, CheckQuorum: true,
+		// 迁移必须以刚读到的成员版本提交，不能让过期控制器修改新布局。
+		OrderedConfigChange: true, IsNonVoting: nonVoting,
+	}
 }
 
 // shardLeaderTargets 按 replica ID 排序后轮转分配分片 leader。

@@ -44,13 +44,14 @@ func (a *adminServer) mountAWS(mux *http.ServeMux) {
 		Account:   a.s.cfg.IoT.Account,
 		Endpoint:  c.EndpointAddress,
 		// 签发 CA 恒已加载（见 Server.New），所以这里无条件接上。
-		Issuer:   caIssuer{ca: a.s.ca},
-		Shadows:  a.s.shadowSvc,
-		Publish:  a.publishData,
-		Retained: retainedView{a.s.brk.RetainedStore()},
-		Now:      a.s.now,
-		Audit:    a.s.emitAudit,
-		Limiter:  a.s.lim,
+		Issuer:         caIssuer{ca: a.s.ca},
+		Shadows:        a.s.shadowSvc,
+		Publish:        a.publishData,
+		Retained:       retainedView{a.s.brk.RetainedStore()},
+		ServiceAllowed: a.s.deviceServiceAllowed,
+		Now:            a.s.now,
+		Audit:          a.s.emitAudit,
+		Limiter:        a.s.lim,
 		Online: func(thing string) bool {
 			conns, _ := a.s.brk.ListConns(broker.ConnQuery{Thing: thing, Limit: 1})
 			return len(conns) > 0
@@ -153,6 +154,16 @@ func (a *adminServer) mount(mux *http.ServeMux) {
 	// 令牌走查询参数，与事件流相同。
 	// 集群成员（CLU-090 至 CLU-094）。改成员是把元数据写入权发给
 	// 一个新节点，所以和其他写操作一样要管理面令牌，并写审计。
+	mux.Handle("POST "+p+"/cluster/fences", a.auth(a.handleRequestNodeFence))
+	mux.Handle("GET "+p+"/cluster/fences", a.auth(a.handleNodeFenceStatus))
+	mux.Handle("GET "+p+"/cluster/placement", a.auth(a.handlePlacementStatus))
+	mux.Handle("GET "+p+"/cluster/metadata-voter-policy", a.auth(a.handleMetadataVoterPolicy))
+	mux.Handle("PUT "+p+"/cluster/metadata-voter-policy", a.auth(a.handleMetadataVoterPolicy))
+	mux.Handle("GET "+p+"/cluster/placement-policy", a.auth(a.handlePlacementPolicy))
+	mux.Handle("PUT "+p+"/cluster/placement-policy", a.auth(a.handlePlacementPolicy))
+	mux.Handle("POST "+p+"/cluster/placement-drains", a.auth(a.handlePlacementDrain))
+	mux.Handle("GET "+p+"/cluster/retirements", a.auth(a.handleRetirementStatus))
+	mux.Handle("PUT "+p+"/cluster/placement", a.auth(a.handleRequestPlacement))
 	mux.Handle("GET "+p+"/cluster/members", a.auth(a.handleListMembers))
 	mux.Handle("POST "+p+"/cluster/members", a.auth(a.handleAddMember))
 	mux.Handle("DELETE "+p+"/cluster/members/{id}", a.auth(a.handleRemoveMember))
@@ -605,22 +616,28 @@ type memberResponse struct {
 	// Addr 是复制监听地址。单机下为空。
 	Addr string `json:"addr,omitempty"`
 	// Self 标出哪一条是本节点。
-	Self bool `json:"self,omitempty"`
+	Self      bool `json:"self,omitempty"`
+	NonVoting bool `json:"nonVoting,omitempty"`
 }
 
 func (a *adminServer) handleListMembers(w http.ResponseWriter, _ *http.Request) {
 	members := a.s.ClusterMembers()
 	out := make([]memberResponse, 0, len(members))
+	voters := 0
 	for _, m := range members {
+		if !m.NonVoting {
+			voters++
+		}
 		out = append(out, memberResponse{
 			ID: string(m.ID), Addr: m.Addr,
-			Self: string(m.ID) == a.s.mf.NodeID,
+			Self:      string(m.ID) == a.s.mf.NodeID,
+			NonVoting: m.NonVoting,
 		})
 	}
 	body := map[string]any{
 		"members": out,
 		// 多数派所需票数一并给出：运维要据此判断还能掉几个节点。
-		"quorum": len(members)/2 + 1,
+		"quorum": voters/2 + 1,
 	}
 	// 当前 leader 也给出（API-128）。运维在故障时第一个要知道的就是
 	// 「现在谁在接写入」，而原先这张表看不出来——它只说有哪些成员。
@@ -645,6 +662,7 @@ type addMemberRequest struct {
 	// 配置里的对不上，而那时新节点会以另一个身份加入，症状是它永远
 	// 追不平，日志里看不出是号不一致。
 	ReplicaID uint64 `json:"replicaId"`
+	NonVoting bool   `json:"nonVoting,omitempty"`
 }
 
 func (a *adminServer) handleAddMember(w http.ResponseWriter, r *http.Request) {
@@ -652,7 +670,7 @@ func (a *adminServer) handleAddMember(w http.ResponseWriter, r *http.Request) {
 	if !decodeBody(w, r, &in) {
 		return
 	}
-	if err := a.s.AddClusterMember(in.ID, in.Addr, in.ReplicaID); err != nil {
+	if err := a.s.addClusterMember(in.ID, in.Addr, in.ReplicaID, in.NonVoting); err != nil {
 		writeMemberError(w, err)
 		return
 	}
@@ -679,6 +697,14 @@ func writeMemberError(w http.ResponseWriter, err error) {
 	case errors.Is(err, cluster.ErrLastMember):
 		writeAPIError(w, http.StatusConflict, err.Error(),
 			"移除最后一个成员会让这个组再也选不出 leader")
+	case errors.Is(err, errPlacementBusy):
+		// 与放置、排空、围栏接口同码：同一个「迁移在途」不能在这里变成 400，
+		// 那会让脚本以为请求写错了而不再重试（API-141）。
+		writeAPIError(w, http.StatusConflict, err.Error(),
+			"等待当前迁移完成后重试；用 GET /api/admin/v1/cluster/placement 查看进度")
+	case errors.Is(err, cluster.ErrHandoffPending):
+		writeAPIError(w, http.StatusServiceUnavailable, err.Error(),
+			"退役意图已持久化，后台会继续；用 GET /api/admin/v1/cluster/retirements 查看是否完成")
 	case errors.Is(err, cluster.ErrNotLeader), errors.Is(err, cluster.ErrNoQuorum),
 		errors.Is(err, cluster.ErrConfInFlight), errors.Is(err, cluster.ErrDraining):
 		writeAPIError(w, http.StatusServiceUnavailable, err.Error(),

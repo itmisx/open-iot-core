@@ -6,6 +6,7 @@ import (
 	"io"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -83,6 +84,8 @@ func TestOwnershipStateInternsNodesAndCompactsAfterChurn(t *testing.T) {
 }
 
 func TestShardOwnershipUsesLeaderTermAndEvictsPreviousNode(t *testing.T) {
+	var fenced atomic.Value
+	fenced.Store("")
 	groups, addrs := newTLSPair(t)
 	_ = waitLeader(t, []*TLSGroup{groups["a"], groups["b"]}, 10*time.Second)
 	replicas := replicasOf(addrs)
@@ -97,6 +100,12 @@ func TestShardOwnershipUsesLeaderTermAndEvictsPreviousNode(t *testing.T) {
 			SnapshotTo:   func(uint64, io.Writer) error { return nil },
 			RestoreFrom:  func(uint64, io.Reader) error { return nil },
 			ApplyTimeout: 5 * time.Second,
+			WithOwnershipSource: func(_ uint64, source string, grant func() error) error {
+				if source == fenced.Load().(string) {
+					return fmt.Errorf("source fenced")
+				}
+				return grant()
+			},
 		})
 		if err != nil {
 			t.Fatalf("节点 %s 起分片: %v", id, err)
@@ -194,6 +203,59 @@ func TestShardOwnershipUsesLeaderTermAndEvictsPreviousNode(t *testing.T) {
 	used := owners[followerID].remoteBatches.Load() - beforeBatches
 	if used >= claims/2 {
 		t.Fatalf("%d 条并发 Claim 发了 %d 次 RPC，合批已退化", claims, used)
+	}
+
+	// A mixed spoofed batch must not allocate even the valid prefix.
+	_, err = groups[followerID].forwardOwnershipClaimBatch(leaderID, []wireOwnershipClaimItem{
+		{ClientID: "spoof-prefix", Node: string(followerID)},
+		{ClientID: "spoof-suffix", Node: string(leaderID)},
+	})
+	if err == nil {
+		t.Fatal("mTLS sender mismatch accepted")
+	}
+	if _, _, found := owners[leaderID].Lookup(context.Background(), "spoof-prefix"); found {
+		t.Fatal("spoofed batch partially allocated")
+	}
+	fenced.Store(string(followerID))
+	healthy, err := owners[leaderID].Claim(context.Background(), "fenced-claim", leaderID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := owners[followerID].Claim(context.Background(), "fenced-claim", followerID); err == nil {
+		t.Fatal("remote fenced claim accepted")
+	}
+	node, epoch, found := owners[leaderID].Lookup(context.Background(), "fenced-claim")
+	if !found || node != leaderID || epoch != healthy {
+		t.Fatal("denied batch changed owner", node, epoch, found)
+	}
+	next, err := owners[leaderID].Claim(context.Background(), "healthy-next", leaderID)
+	if err != nil || next.Seq() != healthy.Seq()+1 {
+		t.Fatal("denied claim consumed sequence", next, err)
+	}
+
+	// Even a previously valid epoch must not let a fenced sender release or
+	// evict a healthy owner's connection through the separate ownership RPC.
+	groups[leaderID].SetOwnershipIngressGuard(func(from NodeID, apply func()) error {
+		if from == followerID {
+			return fmt.Errorf("ownership source fenced")
+		}
+		apply()
+		return nil
+	})
+	if err := groups[followerID].forwardOwnershipRelease(leaderID, "fenced-claim", healthy); err == nil {
+		t.Fatal("fenced release accepted")
+	}
+	node, epoch, found = owners[leaderID].Lookup(context.Background(), "fenced-claim")
+	if !found || node != leaderID || epoch != healthy {
+		t.Fatal("fenced release mutated owner", node, epoch, found)
+	}
+	if err := groups[followerID].forwardOwnershipEviction(leaderID, Eviction{ClientID: "fenced-claim", PrevEpoch: healthy, NewEpoch: next, By: followerID, Reason: EvictTakenOver}); err == nil {
+		t.Fatal("fenced eviction accepted")
+	}
+	select {
+	case event := <-owners[leaderID].Evictions():
+		t.Fatal("fenced eviction reached broker", event)
+	default:
 	}
 }
 

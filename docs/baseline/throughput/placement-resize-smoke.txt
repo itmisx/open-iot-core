@@ -1,0 +1,36 @@
+goos: darwin
+goarch: arm64
+pkg: github.com/itmisx/open-iot-core/internal/cluster
+cpu: Apple M3 Pro
+BenchmarkPlacementScaleOut/3-to-4-11         	    1900	    112639 ns/op	        45.00 moved-shards	        23.44 replicas-pct	  125280 B/op	    1104 allocs/op
+BenchmarkPlacementScaleOut/3-to-4-11         	    2272	    122059 ns/op	        45.00 moved-shards	        23.44 replicas-pct	  125281 B/op	    1104 allocs/op
+BenchmarkPlacementScaleOut/3-to-4-11         	    2121	    109764 ns/op	        45.00 moved-shards	        23.44 replicas-pct	  125280 B/op	    1104 allocs/op
+BenchmarkPlacementScaleOut/7-to-8-11         	    1846	    137590 ns/op	        15.00 moved-shards	         7.812 replicas-pct	  153952 B/op	    1360 allocs/op
+BenchmarkPlacementScaleOut/7-to-8-11         	    1789	    138304 ns/op	        15.00 moved-shards	         7.812 replicas-pct	  153952 B/op	    1360 allocs/op
+BenchmarkPlacementScaleOut/7-to-8-11         	    1821	    132268 ns/op	        15.00 moved-shards	         7.812 replicas-pct	  153952 B/op	    1360 allocs/op
+BenchmarkPlacementScaleOut/15-to-16-11       	    1274	    188511 ns/op	        16.00 moved-shards	         8.333 replicas-pct	  220872 B/op	    1877 allocs/op
+BenchmarkPlacementScaleOut/15-to-16-11       	    1287	    193775 ns/op	        16.00 moved-shards	         8.333 replicas-pct	  220872 B/op	    1877 allocs/op
+BenchmarkPlacementScaleOut/15-to-16-11       	    1257	    193252 ns/op	        16.00 moved-shards	         8.333 replicas-pct	  220872 B/op	    1877 allocs/op
+BenchmarkPlacementScaleOut/31-to-32-11       	     759	    333858 ns/op	         8.000 moved-shards	         4.167 replicas-pct	  345577 B/op	    2903 allocs/op
+BenchmarkPlacementScaleOut/31-to-32-11       	     764	    319009 ns/op	         8.000 moved-shards	         4.167 replicas-pct	  345576 B/op	    2903 allocs/op
+BenchmarkPlacementScaleOut/31-to-32-11       	     736	    314874 ns/op	         8.000 moved-shards	         4.167 replicas-pct	  345577 B/op	    2903 allocs/op
+BenchmarkPlacementScaleOut/63-to-64-11       	     412	    604171 ns/op	         3.000 moved-shards	         1.562 replicas-pct	  570250 B/op	    4953 allocs/op
+BenchmarkPlacementScaleOut/63-to-64-11       	     393	    617806 ns/op	         3.000 moved-shards	         1.562 replicas-pct	  570250 B/op	    4953 allocs/op
+BenchmarkPlacementScaleOut/63-to-64-11       	     396	    608112 ns/op	         3.000 moved-shards	         1.562 replicas-pct	  570248 B/op	    4953 allocs/op
+BenchmarkPlacementScaleIn/4-to-3-11          	    2398	    104540 ns/op	        45.00 moved-shards	        23.44 replicas-pct	  118112 B/op	    1040 allocs/op
+BenchmarkPlacementScaleIn/4-to-3-11          	    2391	    105526 ns/op	        45.00 moved-shards	        23.44 replicas-pct	  118112 B/op	    1040 allocs/op
+BenchmarkPlacementScaleIn/4-to-3-11          	    2268	    102568 ns/op	        45.00 moved-shards	        23.44 replicas-pct	  118112 B/op	    1040 allocs/op
+BenchmarkPlacementScaleIn/8-to-7-11          	    1878	    128002 ns/op	        15.00 moved-shards	         7.812 replicas-pct	  147808 B/op	    1296 allocs/op
+BenchmarkPlacementScaleIn/8-to-7-11          	    1899	    125762 ns/op	        15.00 moved-shards	         7.812 replicas-pct	  147808 B/op	    1296 allocs/op
+BenchmarkPlacementScaleIn/8-to-7-11          	    1774	    126309 ns/op	        15.00 moved-shards	         7.812 replicas-pct	  147808 B/op	    1296 allocs/op
+BenchmarkPlacementScaleIn/16-to-15-11        	    1335	    190963 ns/op	        16.00 moved-shards	         8.333 replicas-pct	  208584 B/op	    1813 allocs/op
+BenchmarkPlacementScaleIn/16-to-15-11        	    1297	    181305 ns/op	        16.00 moved-shards	         8.333 replicas-pct	  208584 B/op	    1813 allocs/op
+BenchmarkPlacementScaleIn/16-to-15-11        	    1264	    181773 ns/op	        16.00 moved-shards	         8.333 replicas-pct	  208584 B/op	    1813 allocs/op
+BenchmarkPlacementScaleIn/32-to-31-11        	     757	    316743 ns/op	         8.000 moved-shards	         4.167 replicas-pct	  325096 B/op	    2839 allocs/op
+BenchmarkPlacementScaleIn/32-to-31-11        	     757	    311508 ns/op	         8.000 moved-shards	         4.167 replicas-pct	  325096 B/op	    2839 allocs/op
+BenchmarkPlacementScaleIn/32-to-31-11        	     780	    315087 ns/op	         8.000 moved-shards	         4.167 replicas-pct	  325096 B/op	    2839 allocs/op
+BenchmarkPlacementScaleIn/64-to-63-11        	     405	    617184 ns/op	         3.000 moved-shards	         1.562 replicas-pct	  557960 B/op	    4889 allocs/op
+BenchmarkPlacementScaleIn/64-to-63-11        	     394	    607905 ns/op	         3.000 moved-shards	         1.562 replicas-pct	  557975 B/op	    4889 allocs/op
+BenchmarkPlacementScaleIn/64-to-63-11        	     409	    589369 ns/op	         3.000 moved-shards	         1.562 replicas-pct	  557960 B/op	    4889 allocs/op
+PASS
+ok  	github.com/itmisx/open-iot-core/internal/cluster	9.682s

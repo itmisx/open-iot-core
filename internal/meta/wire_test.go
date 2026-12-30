@@ -29,7 +29,8 @@ func TestCommandWireRoundTripCoversEveryField(t *testing.T) {
 			{Key: []byte("tlamp-1"), Value: []byte(`{"name":"lamp-1"}`)},
 			{Key: []byte("cdeadbeef"), Delete: true},
 		},
-		Shadow: []byte(`{"v":1,"kind":1,"thing":"lamp-1"}`),
+		Shadow:    []byte(`{"v":1,"kind":1,"thing":"lamp-1"}`),
+		Condition: &RecordCondition{Exists: true, Value: []byte("previous")},
 	}
 
 	// 先确认这条命令真的每个字段都非零——否则这个测试会在

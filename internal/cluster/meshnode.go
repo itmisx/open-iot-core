@@ -25,6 +25,12 @@ type MeshPayload struct {
 	Frames  []Frame
 	Filters []string
 	Things  []string
+	// InterestSnapshot 表示 Filters 与 Shares 是一份完整快照，**为空也算**
+	// （CLU-316）。理由同 ThingSnapshot：gob 不传零长度切片，"一个都没有"
+	// 到了对端就是 nil，与"这次没带"分不开——于是最后一条通配订阅退订之后，
+	// 对端永远记着旧的那份，继续把帧转过来；共享组则会一直选中一个已经没有
+	// 成员的节点，那一条直接丢。
+	InterestSnapshot bool
 	// ThingEpoch 标识发送进程的本次生命周期，ThingFrom/ThingVersion 是
 	// 增量覆盖的版本区间。接收方只有在本地版本恰好等于 ThingFrom 时才
 	// 应用增量；进程重启或版本断档时用 ThingSync 请求一份快照。
@@ -77,11 +83,17 @@ type MeshPayload struct {
 	// 上下线是高频事件——把它放进复制日志会让日志被连接流量撑爆，
 	// 也会让连接路径上多一次 RPC（契约 05 刚好禁止这件事）。
 	Evict []string
+	// Backlog 是发送方此刻还压在队列里、没有得到接收方应答的帧数（CLU-316）。
+	//
+	// 只在带兴趣快照的周期通告里有意义。退役节点靠它知道"再没有给我的消息
+	// 在路上"：兴趣撤回只管得住之后的路由，管不住已经排进队列的那些，而它们
+	// 对应的发布者早就拿到 PUBACK 了。
+	Backlog int
 }
 
 // Empty 报告这条消息是否什么都没带。
 func (p MeshPayload) Empty() bool {
-	return len(p.Frames) == 0 && p.Filters == nil &&
+	return len(p.Frames) == 0 && p.Filters == nil && !p.InterestSnapshot &&
 		p.Things == nil && !p.ThingSnapshot && !p.ThingSync &&
 		len(p.ThingChanges) == 0 && p.ThingEpoch == 0 && p.Shares == nil &&
 		len(p.Evict) == 0 && len(p.Retained) == 0 &&
@@ -118,6 +130,15 @@ type RetainedUpdate struct {
 //
 // 处理函数在接收协程上被调用，可能并发于不同的对端。实现侧要自己同步。
 func (g *TLSGroup) SetMeshHandler(fn func(from NodeID, p MeshPayload)) {
+	if fn == nil {
+		g.SetMeshHandlerWithError(nil)
+		return
+	}
+	g.SetMeshHandlerWithError(func(from NodeID, p MeshPayload) error { fn(from, p); return nil })
+}
+
+// SetMeshHandlerWithError preserves explicit ingress refusal on the wire.
+func (g *TLSGroup) SetMeshHandlerWithError(fn func(NodeID, MeshPayload) error) {
 	g.meshMu.Lock()
 	g.meshFn = fn
 	g.meshMu.Unlock()
@@ -158,7 +179,9 @@ func (g *TLSGroup) deliverMesh(from NodeID, p MeshPayload) wireResp {
 		// 对端收到了，而那条消息从此不存在。
 		return wireResp{Err: "mesh handler not set"}
 	}
-	fn(from, p)
+	if err := fn(from, p); err != nil {
+		return wireResp{Err: err.Error()}
+	}
 	return wireResp{OK: true}
 }
 
@@ -359,6 +382,20 @@ func (t *MeshTransport) peekBatch(q *meshPeerQueue) ([]Frame, int) {
 	return append([]Frame(nil), q.frames[:n]...), bytes
 }
 
+// Pending 返回发往某个对端、尚未得到应答的帧数，含正在发送的那一批
+// （commitBatch 在对端应答之后才移除）。
+func (t *MeshTransport) Pending(node NodeID) int {
+	t.peersMu.Lock()
+	q := t.peers[node]
+	t.peersMu.Unlock()
+	if q == nil {
+		return 0
+	}
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	return len(q.frames)
+}
+
 func (t *MeshTransport) commitBatch(q *meshPeerQueue, n, bytes int) {
 	q.mu.Lock()
 	clear(q.frames[:n])
@@ -438,6 +475,42 @@ func (g *TLSGroup) AddMember(id NodeID, addr string, replicaID uint64) error {
 	return grp.AddMember(id, addr, replicaID)
 }
 
+// AddNonVotingMember 接纳数据节点而不增加元数据多数派大小。
+func (g *TLSGroup) AddNonVotingMember(id NodeID, addr string, replicaID uint64) error {
+	if id == "" || addr == "" || replicaID == 0 {
+		return errors.New("cluster: 非投票成员要给出节点 ID、地址与副本号")
+	}
+	grp, ok := g.g().(*dragonGroup)
+	if !ok {
+		return ErrNotLeader
+	}
+	return grp.AddNonVotingMember(id, addr, replicaID)
+}
+
+// AddVotingMemberWithinLimit 将上限校验与有序成员变更绑定。
+func (g *TLSGroup) AddVotingMemberWithinLimit(id NodeID, addr string, replicaID, limit uint64) error {
+	if id == "" || addr == "" {
+		return errors.New("cluster: 加入成员要给出节点 ID 与地址")
+	}
+	grp, ok := g.g().(*dragonGroup)
+	if !ok {
+		return ErrNotLeader
+	}
+	return grp.addMember(id, addr, replicaID, false, limit, nil)
+}
+
+// AddMemberAuthorized 在取得真实成员版本后读取应用层接纳策略。
+func (g *TLSGroup) AddMemberAuthorized(id NodeID, addr string, replicaID uint64, nonVoting bool, authorize func() (uint64, error)) error {
+	if id == "" || addr == "" || authorize == nil {
+		return errors.New("cluster: 加入成员缺少身份、地址或权威策略读取器")
+	}
+	grp, ok := g.g().(*dragonGroup)
+	if !ok {
+		return ErrNotLeader
+	}
+	return grp.addMember(id, addr, replicaID, nonVoting, 0, authorize)
+}
+
 // RemoveMember 把一个节点移出复制组。
 //
 // 移除自己是允许的（运维下线本节点），但移除最后一个成员不是：
@@ -447,7 +520,31 @@ func (g *TLSGroup) RemoveMember(id NodeID) error {
 	if grp == nil {
 		return ErrNotLeader
 	}
-	if err := grp.RemoveMember(id); err != nil {
+	if dragon, ok := grp.(*dragonGroup); ok {
+		if !dragon.IsLeader() {
+			return ErrNotLeader
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), g.applyTO)
+		defer cancel()
+		members, err := g.ReadMembers(ctx)
+		if err != nil {
+			return err
+		}
+		found := false
+		for _, member := range members {
+			if member.ID != id {
+				continue
+			}
+			found = true
+			if err := dragon.removeKnownMember(ctx, member); err != nil {
+				return err
+			}
+			break
+		}
+		if !found {
+			return ErrNotMember
+		}
+	} else if err := grp.RemoveMember(id); err != nil {
 		return err
 	}
 	// 顺手丢掉这个对端的空闲连接（CLU-038 的连接池）。

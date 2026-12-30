@@ -103,6 +103,11 @@ type connRetryState struct {
 	// Protected by deliveryMu: do not overwrite a newer durable claim after
 	// failing to materialize it within the node memory budget.
 	preserveCheckpoint bool
+	// disconnectSent 由 disconnectMu 保护；挨着上面那个 bool 只为用掉对齐字节。
+	disconnectSent bool
+	// disconnectMu 让服务端的 DISCONNECT 整条连接只写一次，并让关套接字的
+	// 一方等得到正在写的那一方（MQTT-166）。它不与其他锁嵌套。
+	disconnectMu sync.Mutex
 	// checkpoints 是本连接已成功落盘的检查点次数，**只在 deliveryMu 下
 	// 读写**（saveCheckpointLocked 的全部调用方都持着它）。
 	//
@@ -467,6 +472,10 @@ func (c *conn) setReadDeadline() error {
 }
 
 func (c *conn) dispatch(p packet.Packet) error {
+	if !c.b.serviceAllowed() {
+		c.close(reason.ServerUnavailable, cluster.EvictAdministrative)
+		return ErrServiceUnavailable
+	}
 	switch v := p.(type) {
 	case *packet.Publish:
 		return c.handlePublish(v)
@@ -593,6 +602,9 @@ func (c *conn) sendDirect(p packet.Packet) {
 // 而 sendDirect 与 enqueue 的 rt==nil 分支一个都没有。统一到这里。
 // 超时时长由调用方给：外部协程（evict）不该等上 WriteTimeout 那么久。
 func (c *conn) writeDirect(buf []byte, timeout time.Duration) error {
+	if !c.b.serviceAllowed() {
+		return ErrServiceUnavailable
+	}
 	if timeout <= 0 {
 		timeout = defaultWriteTimeout
 	}
@@ -650,8 +662,17 @@ func (c *conn) close(rc reason.Code, why cluster.EvictReason) {
 		c.flushWill()
 		c.persist(now)
 		// MQTT 5 的服务端主动断开须携带原因码（PRD MQTT-078）。
+		//
+		// 落盘那段时间里 evict 可能已经替本连接发过，或者正在发：拿到锁
+		// 才往下走，否则下面关套接字会把它写到一半的报文截断（MQTT-166）。
 		if c.ver == packet.V5 && rc != reason.NormalDisconnection {
-			c.sendDirect(c.disconnectPacket(rc))
+			st := c.retryState()
+			st.disconnectMu.Lock()
+			if !st.disconnectSent {
+				st.disconnectSent = true
+				c.sendDirect(c.disconnectPacket(rc))
+			}
+			st.disconnectMu.Unlock()
 		}
 		if c.rt != nil {
 			_ = c.rt.Close(now, why)
@@ -703,20 +724,39 @@ func (c *conn) disconnectPacket(rc reason.Code) *packet.Disconnect {
 // 套接字一关，读循环立刻醒来，带着这里登记的原因码走正常的拆解路径。
 // 对客户端而言时序没有变化：DISCONNECT 与断开仍是即刻的。
 func (c *conn) evict(rc reason.Code, why cluster.EvictReason) {
-	if !c.closedRC.CompareAndSwap(0, uint32(rc)+1) {
-		// 已经在关了：不重复发 DISCONNECT，但仍确保套接字关掉。
+	if c.closedRC.CompareAndSwap(0, uint32(rc)+1) {
+		c.evictWhy.Store(uint32(why) + 1)
+	} else if v := c.closedRC.Load() & connRCMask; v != 0 {
+		// 已经在关了：原因码以先登记的为准。
+		//
+		// 这里不能只关套接字（MQTT-166）：读协程的 close 先落盘、后发
+		// DISCONNECT，集群下落盘是一次复制往返，这时关掉套接字，设备看到
+		// 的就是连接被掐断。优雅关闭每次都有机会撞上——上下文先取消，读
+		// 协程自己开始关，随后 Broker.Close 才走到这里。
+		rc = reason.Code(v - 1)
+	} else {
+		// 只有写失败标记：这条连接已经写不出东西了。
 		_ = c.nc.Close()
 		return
 	}
-	c.evictWhy.Store(uint32(why) + 1)
 	// 编码到局部缓冲；外部协程不共享连接读协程的任何可变缓冲。
 	//
 	// 超时刻意比 WriteTimeout 短：这一段跑在**别人的**协程上（投递路径、
 	// 管理面踢出），不该让它为一个卡死的对端等满写超时。
 	if c.ver == packet.V5 && rc != reason.NormalDisconnection {
-		if buf, err := c.disconnectPacket(rc).EncodeTo(nil, c.ver); err == nil && c.packetSizeAllowed(len(buf)) {
-			_ = c.writeDirect(buf, time.Second)
+		st := c.retryState()
+		if !st.disconnectMu.TryLock() {
+			// 另一方正在写这条 DISCONNECT，它写完自己会关套接字。不等它
+			// （理由同上），也不抢先关——那会把它截断。
+			return
 		}
+		if !st.disconnectSent {
+			st.disconnectSent = true
+			if buf, err := c.disconnectPacket(rc).EncodeTo(nil, c.ver); err == nil && c.packetSizeAllowed(len(buf)) {
+				_ = c.writeDirect(buf, time.Second)
+			}
+		}
+		st.disconnectMu.Unlock()
 	}
 	_ = c.nc.Close()
 }

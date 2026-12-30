@@ -101,8 +101,15 @@ func (c *consoleWS) writeJSON(v any) error {
 }
 
 func (c *consoleWS) writeFrame(op byte, payload []byte) error {
+	return c.writeAllowedFrame(op, payload, nil)
+}
+
+func (c *consoleWS) writeAllowedFrame(op byte, payload []byte, allowed func() bool) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	if allowed != nil && !allowed() {
+		return broker.ErrServiceUnavailable
+	}
 	var hdr []byte
 	hdr = append(hdr, 0x80|op)
 	n := len(payload)
@@ -330,7 +337,15 @@ func (a *adminServer) writeConsoleMessages(ws *consoleWS, tap *broker.Tap) {
 				body["dropped"] = dropped
 			}
 			fillConsoleProps(body, m, a.s.brk)
-			if err := ws.writeJSON(body); err != nil {
+			raw, err := json.Marshal(body)
+			if err == nil {
+				err = ws.writeAllowedFrame(0x1, raw, a.s.deviceServiceAllowed)
+			}
+			if err != nil {
+				if errors.Is(err, broker.ErrServiceUnavailable) {
+					tap.Close()
+					_ = ws.conn.Close()
+				}
 				return
 			}
 		}

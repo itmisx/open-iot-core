@@ -203,7 +203,7 @@ func (r *ReplicatedSessionStore) Save(_ context.Context, st *session.State) erro
 	if st == nil || st.ClientID == "" {
 		return errors.New("store: 会话缺少 clientId")
 	}
-	data, err := encodeSessionCmd(&sessionCmd{
+	data, err := r.encodeSessionCommand(&sessionCmd{
 		Op: sessionOpSave, ClientID: st.ClientID, State: st,
 	})
 	if err != nil {
@@ -217,7 +217,7 @@ func (r *ReplicatedSessionStore) Replace(_ context.Context, st *session.State) e
 	if st == nil || st.ClientID == "" {
 		return errors.New("store: 会话缺少 clientId")
 	}
-	data, err := encodeSessionCmd(&sessionCmd{
+	data, err := r.encodeSessionCommand(&sessionCmd{
 		Op: sessionOpReplace, ClientID: st.ClientID, State: st,
 	})
 	if err != nil {
@@ -230,7 +230,7 @@ func (r *ReplicatedSessionStore) Replace(_ context.Context, st *session.State) e
 func (r *ReplicatedSessionStore) Delete(_ context.Context, clientID string,
 	e cluster.Epoch,
 ) error {
-	data, err := encodeSessionCmd(&sessionCmd{
+	data, err := r.encodeSessionCommand(&sessionCmd{
 		Op: sessionOpDelete, ClientID: clientID, Epoch: e,
 	})
 	if err != nil {
@@ -253,7 +253,7 @@ func (r *ReplicatedSessionStore) Delete(_ context.Context, clientID string,
 func (r *ReplicatedSessionStore) Expire(_ context.Context, nowUnixMs int64) (int, error) {
 	total := 0
 	for _, shard := range r.prop.ShardIDs() {
-		data, err := encodeSessionCmd(&sessionCmd{
+		data, err := r.encodeSessionCommand(&sessionCmd{
 			Op: sessionOpExpire, NowMs: nowUnixMs,
 		})
 		if err != nil {
@@ -270,7 +270,7 @@ func (r *ReplicatedSessionStore) Expire(_ context.Context, nowUnixMs int64) (int
 
 // AppendQueued 把入队提进复制日志。
 func (r *ReplicatedSessionStore) AppendQueued(clientID string, m session.QueuedMsg) error {
-	data, err := encodeSessionCmd(&sessionCmd{
+	data, err := r.encodeSessionCommand(&sessionCmd{
 		Op: sessionOpEnqueue, ClientID: clientID, Msg: &m,
 	})
 	if err != nil {
@@ -312,7 +312,7 @@ func (r *ReplicatedSessionStore) TakeQueued(clientID string) ([]session.QueuedMs
 	if len(msgs) == 0 {
 		return nil, nil
 	}
-	data, eerr := encodeSessionCmd(&sessionCmd{
+	data, eerr := r.encodeSessionCommand(&sessionCmd{
 		Op: sessionOpTake, ClientID: clientID, UpTo: upTo,
 	})
 	if eerr != nil {
@@ -548,7 +548,7 @@ func (r *ReplicatedSessionStore) ClaimQueued(st *session.State) ([]session.Queue
 	next := st.Clone()
 	next.Queued = nil
 	next.PendingQueued = append(next.PendingQueued, msgs...)
-	data, err := encodeSessionCmd(&sessionCmd{Op: sessionOpClaim, ClientID: clientID, State: next, UpTo: upTo})
+	data, err := r.encodeSessionCommand(&sessionCmd{Op: sessionOpClaim, ClientID: clientID, State: next, UpTo: upTo})
 	if err != nil {
 		return nil, err
 	}
@@ -559,7 +559,7 @@ func (r *ReplicatedSessionStore) ClaimQueued(st *session.State) ([]session.Queue
 }
 
 func (r *ReplicatedSessionStore) MarkDisconnected(clientID string, epoch cluster.Epoch, nowMs int64) error {
-	data, err := encodeSessionCmd(&sessionCmd{Op: sessionOpDisconnect,
+	data, err := r.encodeSessionCommand(&sessionCmd{Op: sessionOpDisconnect,
 		ClientID: clientID, Epoch: epoch, NowMs: nowMs})
 	if err != nil {
 		return err
@@ -578,7 +578,7 @@ func (r *ReplicatedSessionStore) SaveResumed(_ context.Context, st, expected *se
 		}
 		cmd.Checkpoint = &token
 	}
-	data, err := encodeSessionCmd(&cmd)
+	data, err := r.encodeSessionCommand(&cmd)
 	if err != nil {
 		return err
 	}
@@ -590,7 +590,7 @@ func (r *ReplicatedSessionStore) SaveResumed(_ context.Context, st, expected *se
 }
 
 func (r *ReplicatedSessionStore) AppendQueuedBounded(clientID string, msg session.QueuedMsg, limit int, epoch cluster.Epoch) error {
-	data, err := encodeSessionCmd(&sessionCmd{Op: sessionOpEnqueueBounded, ClientID: clientID, Msg: &msg, QueueLimit: limit, Epoch: epoch})
+	data, err := r.encodeSessionCommand(&sessionCmd{Op: sessionOpEnqueueBounded, ClientID: clientID, Msg: &msg, QueueLimit: limit, Epoch: epoch})
 	if err != nil {
 		return err
 	}
@@ -602,7 +602,7 @@ func (r *ReplicatedSessionStore) AppendQueuedBounded(clientID string, msg sessio
 }
 
 func (r *ReplicatedSessionStore) SaveQueuedBounded(_ context.Context, st *session.State, limit int) error {
-	data, err := encodeSessionCmd(&sessionCmd{Op: sessionOpSaveQueuedBounded, ClientID: st.ClientID, State: st, QueueLimit: limit})
+	data, err := r.encodeSessionCommand(&sessionCmd{Op: sessionOpSaveQueuedBounded, ClientID: st.ClientID, State: st, QueueLimit: limit})
 	if err != nil {
 		return err
 	}
@@ -611,4 +611,12 @@ func (r *ReplicatedSessionStore) SaveQueuedBounded(_ context.Context, st *sessio
 	} else {
 		return err
 	}
+}
+
+// 来源在 Access 提案编码时确定，leader 的二次合批不得改写子命令来源。
+func (r *ReplicatedSessionStore) encodeSessionCommand(cmd *sessionCmd) ([]byte, error) {
+	if source, ok := r.prop.(interface{ ServiceNodeID() string }); ok {
+		cmd.Source = source.ServiceNodeID()
+	}
+	return encodeSessionCmd(cmd)
 }

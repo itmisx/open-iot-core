@@ -244,12 +244,12 @@ func insecureAuth(t *testing.T, src string) InsecureNoAuth {
 }
 
 // newPolicyRig 构造一套以 InsecureNoAuth 加给定策略为认证器的装置。
-func newPolicyRig(t *testing.T, policy string, overrides map[quota.ID]int) *rig {
+func newPolicyRig(t *testing.T, policy string, overrides map[quota.ID]int, allowed ...func() bool) *rig {
 	t.Helper()
-	return newRig(t, insecureAuth(t, policy), overrides)
+	return newRig(t, insecureAuth(t, policy), overrides, allowed...)
 }
 
-func newRig(t *testing.T, auth Authenticator, overrides map[quota.ID]int) *rig {
+func newRig(t *testing.T, auth Authenticator, overrides map[quota.ID]int, allowed ...func() bool) *rig {
 	t.Helper()
 	clk := newClock()
 	limits := topic.DefaultLimits()
@@ -276,8 +276,13 @@ func newRig(t *testing.T, auth Authenticator, overrides map[quota.ID]int) *rig {
 	r.timers = &fakeTimers{clk: clk}
 	r.rt = router.New(router.Options{Self: "node-1", Limits: limits, Now: clk.now})
 
+	var serviceAllowed func() bool
+	if len(allowed) != 0 {
+		serviceAllowed = allowed[0]
+	}
 	b, err := New(Options{
 		Node:               "node-1",
+		ServiceAllowed:     serviceAllowed,
 		Meta:               r.store,
 		Router:             r.rt,
 		Sessions:           r.sessFault,

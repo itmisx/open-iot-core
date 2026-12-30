@@ -48,6 +48,8 @@ type Handler struct {
 	Publish func(ctx context.Context, topic string, payload []byte, qos uint8, retain bool) error
 	// Retained 读取保留消息。为空时相关路由返回 503。
 	Retained RetainedView
+	// ServiceAllowed 约束数据面入口；nil 表示单机或未启用集群许可。
+	ServiceAllowed func() bool
 	// Now 是 Unix 毫秒。列举命名影子时写入响应里的 timestamp。
 	Now func() int64
 	// Role 按 access key id 取这把钥匙的权限级别（AUTH-081）。
@@ -139,7 +141,13 @@ func (h Handler) authed(need Role, next func(http.ResponseWriter, *http.Request)
 
 // data 是数据面（服务名 iotdata）的同一道门。
 func (h Handler) data(need Role, next func(http.ResponseWriter, *http.Request)) http.HandlerFunc {
-	return h.gate(sigv4.ServiceIoTData, need, next)
+	return h.gate(sigv4.ServiceIoTData, need, func(w http.ResponseWriter, r *http.Request) {
+		if h.ServiceAllowed != nil && !h.ServiceAllowed() {
+			writeDataError(w, "ServiceUnavailableException", "数据面服务许可无效")
+			return
+		}
+		next(w, r)
+	})
 }
 
 // roleOf 取这把钥匙的级别。没装配 Role 时取不到，于是一律拒绝。

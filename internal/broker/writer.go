@@ -194,7 +194,13 @@ func (p *writerPool) flush(c *conn) {
 		// contract:allow-time-now 写超时是 net.Conn 的绝对时间接口要求，
 		// 仅用于超时判定，不参与任何排序或版本比较。
 		_ = c.nc.SetWriteDeadline(time.Now().Add(p.writeTimeout))
-		if _, err := c.nc.Write(buf); err != nil {
+		var err error
+		if !c.b.serviceAllowed() {
+			err = ErrServiceUnavailable
+		} else {
+			_, err = c.nc.Write(buf)
+		}
+		if err != nil {
 			p.writeErrs.Add(1)
 			if ne, ok := err.(interface{ Timeout() bool }); ok && ne.Timeout() {
 				p.timeouts.Add(1)

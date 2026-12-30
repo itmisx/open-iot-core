@@ -2,6 +2,7 @@ package server
 
 import (
 	"context"
+	"strings"
 	"time"
 
 	"github.com/itmisx/open-iot-core/internal/cluster"
@@ -23,6 +24,19 @@ import (
 // 四类负载按非空字段区分。帧只投本地订阅者、**不再转发**:否则两个
 // 互相有兴趣的节点之间会无限弹。
 func (s *Server) onMesh(from cluster.NodeID, p cluster.MeshPayload) {
+	_ = s.receiveMesh(from, p)
+}
+
+func (s *Server) receiveMesh(from cluster.NodeID, p cluster.MeshPayload) error {
+	apply := func() { s.applyMesh(from, p) }
+	if s.meshFence != nil {
+		return s.meshFence.accept(from, apply)
+	}
+	apply()
+	return nil
+}
+
+func (s *Server) applyMesh(from cluster.NodeID, p cluster.MeshPayload) {
 	// 记下通告过的节点：它被移出成员之后要把它的通告内容忘掉（CLU-101）。
 	if from != "" {
 		s.gossipMu.Lock()
@@ -37,8 +51,9 @@ func (s *Server) onMesh(from cluster.NodeID, p cluster.MeshPayload) {
 	}
 	// 通告是**全量快照**:丢一次或乱序都不会让兴趣集永久偏离
 	// （增量通告丢一条就永久少一个过滤器，而现象是"偶尔收不到"）。
-	if p.Filters != nil && s.rt != nil {
+	if (p.InterestSnapshot || p.Filters != nil) && s.rt != nil {
 		s.rt.Interest().Advertise(from, p.Filters)
+		s.notePeerBacklog(from, p.Backlog)
 	}
 	if s.remoteThings != nil {
 		switch {
@@ -73,7 +88,7 @@ func (s *Server) onMesh(from cluster.NodeID, p cluster.MeshPayload) {
 		s.thingSyncRequests[from] = true
 		s.thingSyncMu.Unlock()
 	}
-	if p.Shares != nil && s.rt != nil {
+	if (p.InterestSnapshot || p.Shares != nil) && s.rt != nil {
 		// 共享订阅组的成员数（MQTT-116）。同样是全量快照：丢一次通告
 		// 不会让视图永久偏离，而增量丢一条就永久少一个节点——现象是
 		// 那一组里有一台机器再也收不到消息。
@@ -126,20 +141,21 @@ func (s *Server) runGossip(ctx context.Context) {
 			if s.repl == nil {
 				continue
 			}
+			// 轮次在取过滤器快照**之前**递增：等待方据此判断某一轮是否
+			// 一定包含它刚装上的路由（CLU-313）。
+			round, announced := s.interestRound.Add(1), true
 			thingVersion, thingChanges := s.brk.DrainThingChanges()
 			thingFrom := thingPublishedVersion
 			base := cluster.MeshPayload{
 				Filters: s.rt.LocalWildcards(),
 				Shares:  s.rt.LocalSharedCounts(),
+				// 两个小快照为空时也要算数，不能靠切片是否为 nil 表达。
+				InterestSnapshot: true,
 			}
-			// 两个小快照都要给出非 nil 的切片：nil 表示"这次没带这类
-			// 负载"，而空切片表示"本节点一个都没有"。混同的后果是
-			// 最后一个订阅退订之后对端永远记着旧的那一份。
-			if base.Filters == nil {
-				base.Filters = []string{}
-			}
-			if base.Shares == nil {
-				base.Shares = []cluster.ShareCount{}
+			if s.interestWithdrawn.Load() {
+				// 离线订阅已全部移交：不再让对端把新消息转过来，但路由还留着，
+				// 已经在路上的那些照收（CLU-316）。
+				base.Filters, base.Shares = nil, nil
 			}
 			// 摘要每轮算一次，不是每个对端算一次：它要扫整个集合。
 			retainedRound := s.retainedSync.BeginRound()
@@ -155,6 +171,9 @@ func (s *Server) runGossip(ctx context.Context) {
 			peers := s.repl.Peers()
 			for _, peer := range peers {
 				p := base
+				if s.mesh != nil {
+					p.Backlog = s.mesh.Pending(peer)
+				}
 				p.ThingEpoch = s.thingEpoch
 				p.ThingSync = s.remoteThings != nil && s.remoteThings.NeedsSync(peer)
 				// 每个对端每轮只许问一次：这个调用有副作用（记一次不等、
@@ -179,14 +198,26 @@ func (s *Server) runGossip(ctx context.Context) {
 					p.ThingFrom, p.ThingVersion, p.Things = v, v, things
 				}
 				if err := s.repl.SendMesh(peer, p); err != nil {
+					// 对端还没开始服务（例如只接纳进元数据组的成员）：它没有
+					// 设备，也就没有消息会转过来或等着兴趣表。当成"没送达"
+					// 会让一个长期不就绪的成员挡住所有别的节点退役。
+					if strings.Contains(err.Error(), errMeshNotServing.Error()) {
+						s.notePeerBacklog(peer, 0)
+						thingSynced[peer] = false
+						continue
+					}
 					s.log.Debug("通告失败", "对端", string(peer), "错误", err.Error())
 					thingSynced[peer] = false
+					announced = false
 					continue
 				}
 				thingSynced[peer] = true
 				thingPeerVersion[peer] = p.ThingVersion
 			}
 			thingPublishedVersion = thingVersion
+			if announced {
+				s.interestAnnounced.Store(round)
+			}
 			// 新出现的对端要补一次保留消息全量（CLU-108）。两端各自
 			// 做这件事，所以 dump 天然是双向的——这同时把一个刚重启、
 			// Lamport 计数器落后的节点抬上来（MQTT-123 的接收规则）。

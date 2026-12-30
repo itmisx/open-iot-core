@@ -104,7 +104,11 @@ func TestMetadataSnapshotPreservesShadowPruneMarker(t *testing.T) {
 	for _, key := range [][]byte{
 		store.Key(store.PrefixShadow, "thing", ""),
 		store.Key(store.PrefixSystem, "shadow-applied-1024"),
+		store.Key(store.PrefixSystem, "shadow-replica-1024"),
+		store.Key(store.PrefixSystem, "session-replica-16"),
+		store.Key(store.PrefixSystem, "session-source-fence-16", "a"),
 		store.Key(store.PrefixSystem, "shadow-pruned-v1-layout"),
+		store.Key(store.PrefixSystem, "shadow-source-fence-2", "a"),
 	} {
 		if !s.preserveShardKey(key) {
 			t.Fatalf("metadata restore would overwrite shard-owned key %q", key)
@@ -291,5 +295,22 @@ func BenchmarkMergeShadowShardProposals64(b *testing.B) {
 		if _, _, consumed, err := mergeShadowShardProposals(items); err != nil || consumed != 64 {
 			b.Fatalf("consumed=%d err=%v", consumed, err)
 		}
+	}
+}
+
+func TestShadowReadUnavailablePreservesDomainError(t *testing.T) {
+	s := &Server{}
+	raw, err := json.Marshal(shadowRPCResponse{Domain: errShadowServiceUnavailable})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = s.tryShadowRead([]cluster.NodeID{"a", "b"}, nil,
+		func(cluster.NodeID, []byte) ([]byte, error) { return raw, nil })
+	var domain *shadow.Error
+	if !errors.As(err, &domain) || domain.Code != 503 {
+		t.Fatalf("领域错误丢失: %v", err)
+	}
+	if s.shadowRoute.remoteReadRPCs.Load() != 2 {
+		t.Fatal("未尝试其他副本")
 	}
 }

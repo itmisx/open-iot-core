@@ -15,6 +15,8 @@ func (a *adminServer) publishData(ctx context.Context, topic string, payload []b
 		return nil
 	}
 	switch {
+	case errors.Is(err, broker.ErrServiceUnavailable):
+		return &awsapi.DataError{Type: "ServiceUnavailableException", Message: err.Error()}
 	case errors.Is(err, broker.ErrPlatformTopic):
 		// 这一条要留痕（OBS-176）。判定在 broker，而 broker 没有 logger，
 		// 「谁在试」也只有这一层知道（access key id 在 ctx 里）；审计不记它，

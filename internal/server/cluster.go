@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/tls"
 	"crypto/x509"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -189,11 +190,13 @@ func (s *Server) preserveShardKey(key []byte) bool {
 		return s.cfg.Cluster.Replication.ShadowShards != 0
 	case store.PrefixSystem:
 		body := key[1:]
-		if bytes.HasPrefix(body, []byte("session-applied-")) {
+		if bytes.HasPrefix(body, []byte("session-applied-")) || bytes.HasPrefix(body, []byte("session-replica-")) || bytes.HasPrefix(body, []byte("session-source-fence-")) {
 			return true
 		}
 		return s.cfg.Cluster.Replication.ShadowShards != 0 &&
 			(bytes.HasPrefix(body, []byte("shadow-applied-")) ||
+				bytes.HasPrefix(body, []byte("shadow-replica-")) ||
+				bytes.HasPrefix(body, []byte("shadow-source-fence-")) ||
 				bytes.HasPrefix(body, []byte("shadow-pruned-v1-")))
 	default:
 		return false
@@ -214,10 +217,11 @@ func (s *Server) startReplicationGroup() error {
 		replicas[cluster.NodeID(id)] = n
 	}
 	group, err := cluster.ListenTLS(cluster.TLSOptions{
-		ID:       cluster.NodeID(s.mf.NodeID),
-		Addr:     rep.Addr,
-		Peers:    s.replPeers,
-		Replicas: replicas,
+		ResolveMemberIdentity: s.resolveMetadataIdentity,
+		ID:                    cluster.NodeID(s.mf.NodeID),
+		Addr:                  rep.Addr,
+		Peers:                 s.replPeers,
+		Replicas:              replicas,
 		// on-disk 状态机在 Open 时要这个数字（CLU-109）。取视图的
 		// revision：它只在 applied index 落盘成功之后才推进。
 		AppliedIndex: func() uint64 {
@@ -236,6 +240,7 @@ func (s *Server) startReplicationGroup() error {
 		SnapshotTo:  s.replStore.SnapshotTo,
 		RestoreFrom: s.replStore.RestoreFrom,
 		Bootstrap:   s.cfg.Node.Mode == config.ModeBootstrap,
+		NonVoting:   rep.MetadataNonVoting,
 		Output:      raftLogWriter{log: s.log},
 		// 0 表示取库那一侧的默认值（100 毫秒）。会话分片共用同一个
 		// NodeHost，所以 RTT 只在这里给一次就对两组都生效。
@@ -245,6 +250,10 @@ func (s *Server) startReplicationGroup() error {
 		return fmt.Errorf("server: 复制组监听 %s 失败: %w", rep.Addr, err)
 	}
 	s.repl = group
+	group.SetNodeQuiesceHandler(s.quiesceExcludedNode)
+	if s.meshFence != nil {
+		group.SetOwnershipIngressGuard(s.meshFence.accept)
+	}
 	s.replLate.set(group)
 	// 消息面复用同一条 TLS 连接（契约 07）。mesh 处理函数在这里统一分发：
 	// 消息帧交给 broker 投本地订阅者，兴趣与设备归属的快照更新路由表。
@@ -254,13 +263,9 @@ func (s *Server) startReplicationGroup() error {
 	}
 	// 跨节点来的帧只投本地订阅者，不再转发（DeliverRemote 的说明）。
 	s.mesh.OnReceive(s.brk.DeliverRemote)
-	group.SetMeshHandler(s.onMesh)
+	group.SetMeshHandlerWithError(s.receiveMesh)
 	group.SetQueryHandler(s.runLocalQuery)
-	// 会话分区组建在同一个 NodeHost 上，所以必须在复制组之后
-	// （见 cluster.StartSessionShards）。
-	if err := s.startSessionShards(replicas); err != nil {
-		return err
-	}
+	// 数据分片必须等元数据追平并取得复制布局后启动，见 startDataShards。
 	return nil
 }
 
@@ -284,6 +289,30 @@ func (s *Server) startSessionShards(replicas map[cluster.NodeID]uint64) error {
 	}
 	local := s.sessionLocal
 	g, err := s.repl.StartSessionShards(cluster.ShardOptions{
+		State:           s.shardStates["session"],
+		PlacementSource: func(ctx context.Context) (cluster.PlacementState, error) { return s.readPlacementState(ctx, "session") },
+		ConfirmSourceFence: func(ctx context.Context, shard uint64, source cluster.NodeID, generation uint64) error {
+			return s.confirmLocalSourceFence(ctx, shard, source, generation, s.sessionLocal.SessionSourceFenceGeneration)
+		},
+		ConfirmIngressFence:   s.confirmLocalIngressFence,
+		PlacementCapabilities: s.placementServiceCapabilities,
+		PlacementParticipants: s.placementServiceParticipants,
+		PlacementOmissions: func(ctx context.Context, state cluster.PlacementState) (map[cluster.NodeID]uint64, error) {
+			return s.placementRecoveryOmissions(ctx, "session", state)
+		},
+		PrepareDataAccessAuthorize: func(ctx context.Context, state cluster.PlacementState) error {
+			return s.authorizePolicyGuard(ctx, "session", state, dataAccessCapability)
+		},
+		PrepareMetadataVotersAuthorize: func(ctx context.Context, state cluster.PlacementState) error {
+			return s.authorizeMetadataVoterGuard(ctx, "session", state)
+		},
+		PlacementAuthorize: func(ctx context.Context, state cluster.PlacementState) error {
+			return s.authorizePlacement(ctx, "session", state)
+		},
+		PrepareReplica: func(shard, replica uint64, fresh bool) error {
+			return local.PrepareSessionReplica(shard, replica, fresh, owns(shard))
+		},
+		Layout:            s.shardLayouts["session"],
 		Count:             rep.SessionShards,
 		ReplicationFactor: int(rep.SessionReplicationFactor),
 		Replicas:          replicas,
@@ -317,7 +346,8 @@ func (s *Server) startSessionShards(replicas map[cluster.NodeID]uint64) error {
 		ReadSession: func(clientID string) ([]byte, bool, error) {
 			return local.ReadReplicaSnapshot(clientID)
 		},
-		MergeProposals: store.MergeSessionProposals,
+		WithOwnershipSource: local.WithSessionSource,
+		MergeProposals:      store.MergeSessionProposals,
 		// leader 二次合批的宽度上限（CLU-193）。
 		//
 		// 这一栏的天花板是**物理日志条数**，不是单条日志的大小：同机多
@@ -468,25 +498,9 @@ func (s *Server) startReplication(ctx context.Context) error {
 			if err := s.repl.Barrier(replicationRetryInterval * 10); err == nil {
 				s.replStore.MarkConfirmed(s.now())
 				s.ready.Set(compMeta, true, "")
-				// bootstrap 节点还要等到自己真的是 leader：紧接着的
-				// 文件化注册表导入是一次写入。
-				//
-				// **但只在真的"第一次起这个集群"时等**（判据是冷层里
-				// 还没有 applied index，CLU-109）。`node.mode` 在编排里
-				// 是按序号算死的——k8s 的 0 号 Pod 永远是 bootstrap——
-				// 而它被重建时集群早已存在、leader 多半是别人。继续等
-				// 自己当选就是永远等不到：进程 15 秒后退出，重启再等
-				// 15 秒，于是 CrashLoopBackOff，而错误说的是"选举未完成
-				// 或对端不可达"，看起来像网络问题。
-				//
-				// 这个场景在三进程验收里碰不到（那里杀掉的 leader 不会
-				// 被自动拉起来），只有真的在 k8s 上删一次 leader 的 Pod
-				// 才会显形。
-				firstBoot := s.initialRev == 0
-				if s.cfg.Node.Mode != config.ModeBootstrap || !firstBoot ||
-					s.repl.IsLeader() {
-					return nil
-				}
+				// 元数据写入支持转发到 leader。bootstrap 只需完成屏障；
+				// 等每个初始节点轮流当选会阻塞数据分片启动，无法形成多数派。
+				return nil
 			}
 		}
 		if time.Now().After(deadline) {
@@ -514,8 +528,42 @@ func (s *Server) startReplication(ctx context.Context) error {
 // 有意义，而在单机下让它恒假会把就绪探针永久钉死。
 func (s *Server) shardsReady() bool {
 	shadowShards := s.shadowShards.Load()
-	return (s.shards == nil || s.shards.Ready()) &&
-		(shadowShards == nil || shadowShards.Ready())
+	sessionReady := s.shards == nil || s.shards.Ready()
+	shadowReady := shadowShards == nil || shadowShards.Ready()
+	if sessionReady && shadowReady {
+		return true
+	}
+	// HRW可能将某一组的全部副本迁出，但另一组仍承载业务。此时通过
+	// 已发布路由远程访问空组；两组均未分配时须另行验证显式接入资格。
+	if s.shards != nil && sessionReady && shadowShards != nil {
+		return s.emptyGroupRemoteReady("shadow", shadowShards)
+	}
+	if shadowShards != nil && shadowReady && s.shards != nil {
+		return s.emptyGroupRemoteReady("session", s.shards)
+	}
+	if s.dataAccessAllowed.Load() && s.deviceServiceAllowed() && !s.deviceServingStopped() {
+		return (s.shards == nil || s.shards.RemoteAccessReady()) &&
+			(shadowShards == nil || shadowShards.RemoteAccessReady())
+	}
+	return false
+}
+
+// 空组远程兜底只适用于已完成的布局，不能掩盖目标learner启动失败。
+// 已明确授权的零副本接入另走资格检查，不从另一组的就绪推导资格。
+func (s *Server) emptyGroupRemoteReady(name string, group *cluster.ShardGroup) bool {
+	raw, err := s.kv.Get(shardLayoutKey)
+	if err != nil {
+		return false
+	}
+	if _, err := decodeShardLayouts(raw); err != nil {
+		return false
+	}
+	var record shardLayoutsRecord
+	if json.Unmarshal(raw, &record) != nil {
+		return false
+	}
+	state, exists := record.States[name]
+	return exists && state.Target == nil && group.RemoteAccessReady()
 }
 
 // runShardReadiness 把会话分区组的就绪持续写进就绪探针（CLU-118）。
@@ -544,13 +592,13 @@ func (s *Server) runShardReadiness(ctx context.Context) {
 			was = now
 			if now {
 				s.ready.Set(compShards, true, "")
-				if n, err := s.shards.BalanceLeaders(); err != nil {
+				if n, err := s.balanceServiceLeaders(s.shards); err != nil {
 					s.log.Warn("会话分片 leader 均衡请求部分失败", "错误", err)
 				} else if n > 0 {
 					s.log.Info("会话分片 leader 开始均衡", "转移数", n)
 				}
 				if shadowShards := s.shadowShards.Load(); shadowShards != nil {
-					if n, err := shadowShards.BalanceLeaders(); err != nil {
+					if n, err := s.balanceServiceLeaders(shadowShards); err != nil {
 						s.log.Warn("影子分片 leader 均衡请求部分失败", "错误", err)
 					} else if n > 0 {
 						s.log.Info("影子分片 leader 开始均衡", "转移数", n)
@@ -611,7 +659,7 @@ func (s *Server) runMetaConfirm(ctx context.Context) {
 		case <-ctx.Done():
 			return
 		case <-t.C:
-			if err := s.repl.Barrier(interval * 10); err != nil {
+			if err := s.renewServicePermission(interval * 10); err != nil {
 				// 同一个错误只报一次：追不上日志通常会连续失败，
 				// 每 200 毫秒一行会把日志冲掉。
 				if msg := err.Error(); msg != lastErr {

@@ -4,6 +4,10 @@
 # 本文件是其可执行形式。CI 与本地执行同一套目标。
 
 GO        ?= go
+# 真实集群、生产许可及九节点场景都在 server 包里，顺序执行累计超过30分钟
+# （TST-341）；整包预算不改变任何单场景期限。门禁把它拆到多个进程并行
+# （TST-383），这个预算在那里按单条用例生效，其余目标仍是整包。
+TEST_PACKAGE_TIMEOUT ?= 60m
 PKGS      := ./...
 # 整体覆盖率的分母是**随二进制发布的**包（TST-166）。
 #
@@ -13,6 +17,12 @@ PKGS      := ./...
 # 它们该有的那种验证是另一类：vet、fmt 与「量出来的数对不对」的用例
 # （tools/mqttbench/main_test.go 盯的是算错了也没有现象的那几处）。
 COVER_PKGS := ./cmd/... ./internal/...
+# server 与 cluster 两个包单独由 scripts/test-parallel.sh 跑，其余的照常 go test。
+# 用 = 而不是 :=，免得每个无关目标也付一次 go list。
+PARALLEL_RE = github.com/itmisx/open-iot-core/internal/(server|cluster)
+RACE_REST  = $(shell $(GO) list $(PKGS) | grep -vxE '$(PARALLEL_RE)')
+COVER_REST = $(shell $(GO) list $(COVER_PKGS) | grep -vxE '$(PARALLEL_RE)')
+PARALLEL   = GO='$(GO)' TEST_PACKAGE_TIMEOUT=$(TEST_PACKAGE_TIMEOUT) scripts/test-parallel.sh
 MQTT_PKGS  := ./internal/mqtt/...
 # TST-010 要求 95% 覆盖率的包：协议层与策略层
 # 严格档：语义保真度直接决定兼容性的包。
@@ -65,19 +75,47 @@ vet:
 contract:
 	@$(GO) run ./tools/contractcheck
 
+# 全部用例，不带竞态检测与覆盖率。server 与 cluster 同样走多进程并行（TST-391）：
+# 留在 go test ./... 里就是几百条在一个进程里排队，比门禁那一遍还慢。
 .PHONY: test
 test:
-	@$(GO) test $(PKGS)
+	@$(GO) test -timeout=$(TEST_PACKAGE_TIMEOUT) $(RACE_REST)
+	@$(PARALLEL) cluster
+	@$(PARALLEL) server
 
-# TST-074：竞态检测下全部测试通过
+# 日常改完就跑的一档：只少 server 里起多节点集群的那几十条（TST-393）。
+# 它不替代 gate；改到成员变更、放置、围栏时，另外点名跑对应的那几条。
+.PHONY: test-quick
+test-quick:
+	@$(GO) test -timeout=$(TEST_PACKAGE_TIMEOUT) $(RACE_REST)
+	@$(PARALLEL) cluster
+	@TEST_QUICK=1 $(PARALLEL) server
+
+# TST-074：竞态检测下全部测试通过。
+#
+# server 与 cluster 单列成 test-server、test-cluster，由 test-race 与 cover-check 共同
+# 依赖：它们占整个门禁的大头，竞态与覆盖率在同一遍里取（TST-387）。同一条 make 命令里各跑一次，
+# 所以两个目标要写在一条命令里（`make test-race cover-check`），分成两条就是两遍。
+# 其余包仍各跑一遍：内存基线在竞态插桩下量不准，而它们合起来只要几分钟。
 .PHONY: test-race
-test-race:
-	@$(GO) test -race $(PKGS)
+test-race: test-race-rest test-cluster test-server
 	@echo "race: 通过"
+
+.PHONY: test-race-rest
+test-race-rest:
+	@$(GO) test -timeout=$(TEST_PACKAGE_TIMEOUT) -race $(RACE_REST)
+
+.PHONY: test-server
+test-server:
+	@$(PARALLEL) server $(COVERFILE).server
+
+.PHONY: test-cluster
+test-cluster:
+	@$(PARALLEL) cluster $(COVERFILE).cluster
 
 .PHONY: cover
 cover:
-	@$(GO) test -coverprofile=$(COVERFILE) -coverpkg=$(PKGS) $(PKGS)
+	@$(GO) test -timeout=$(TEST_PACKAGE_TIMEOUT) -coverprofile=$(COVERFILE) -coverpkg=$(PKGS) $(PKGS)
 	@$(GO) tool cover -func=$(COVERFILE) | tail -1
 
 # TST-010：协议层与策略层不低于 95%，整体不低于 85%
@@ -94,21 +132,26 @@ cover:
 # 一行「--- FAIL: TestOfflineQueueDeliversAcrossSessions (30.00s)」——连那条
 # 用例自己打的服务端状态（rig.diag）都被吃掉了，而那正是定位的全部线索。
 # 所以这里连 `_test.go:NN:` 的消息行一起打，上限也从 20 行提到 40 行。
-cover-check:
+cover-check: test-cluster test-server
 	@for pkg in $(STRICT_PKGS); do \
-		$(GO) test -coverprofile=$(COVERFILE).strict -coverpkg=$$pkg $$pkg >/dev/null || exit 1; \
+		$(GO) test -timeout=$(TEST_PACKAGE_TIMEOUT) -coverprofile=$(COVERFILE).strict -coverpkg=$$pkg $$pkg >/dev/null || exit 1; \
 		pct=$$($(GO) tool cover -func=$(COVERFILE).strict | tail -1 | awk '{gsub("%","",$$3); print $$3}'); \
 		printf "%-24s 覆盖率: %s%%（门槛 95%%）\n" "$$pkg" "$$pct"; \
 		awk -v p=$$pct -v n=$$pkg 'BEGIN { if (p+0 < 95) { print n" 低于门槛 95%"; exit 1 } }' || exit 1; \
 	done
 	@out=$$(mktemp); \
-	if ! $(GO) test -coverprofile=$(COVERFILE) \
-		-coverpkg=$$(echo $(COVER_PKGS) | tr ' ' ,) $(COVER_PKGS) >$$out 2>&1; then \
+	if ! $(GO) test -timeout=$(TEST_PACKAGE_TIMEOUT) -coverprofile=$(COVERFILE) \
+		-coverpkg=$$(echo $(COVER_PKGS) | tr ' ' ,) $(COVER_REST) >$$out 2>&1; then \
 		grep -E "^(FAIL|panic)|(--- FAIL)|_test\.go:[0-9]+:" $$out | head -40; \
 		echo "（完整输出：$$out）"; \
 		exit 1; \
 	fi; \
 	rm -f $$out
+# 三份 profile 的分母相同（同一个 -coverpkg），cover 会把重复的块并起来，
+# 所以接在后面就行；只去掉后两份的 mode 行。
+	@for part in cluster server; do \
+		tail -n +2 $(COVERFILE).$$part >>$(COVERFILE) || exit 1; rm -f $(COVERFILE).$$part; \
+	done
 	@pct=$$($(GO) tool cover -func=$(COVERFILE) | tail -1 | awk '{gsub("%","",$$3); print $$3}'); \
 	echo "整体覆盖率:        $$pct%（门槛 85%）"; \
 	awk -v p=$$pct 'BEGIN { if (p+0 < 85) { print "低于门槛 85%"; exit 1 } }'

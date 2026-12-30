@@ -198,3 +198,22 @@ func TestOnDiskMachineHonoursPersistedIndex(t *testing.T) {
 		t.Fatalf("日志序号不是严格递增的：%v", cold.indexes)
 	}
 }
+
+func TestReplicaPreparationPrecedesAppliedIndex(t *testing.T) {
+	prepared := false
+	expected := errors.New("identity persistence failed")
+	m := &metaMachine{prepare: func() error { return expected }, appliedIndex: func() uint64 { t.Fatal("初始化失败后仍读取旧进度"); return 99 }}
+	if _, err := m.Open(make(chan struct{})); !errors.Is(err, expected) {
+		t.Fatal(err)
+	}
+	m.prepare = func() error { prepared = true; return nil }
+	m.appliedIndex = func() uint64 {
+		if !prepared {
+			t.Fatal("先读取了进度")
+		}
+		return 7
+	}
+	if index, err := m.Open(make(chan struct{})); err != nil || index != 7 {
+		t.Fatal(index, err)
+	}
+}

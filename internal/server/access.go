@@ -231,6 +231,9 @@ func validRole(role string) bool {
 // 说出了有哪些钥匙、各是什么角色、谁还没过期——那是一张攻击面地图。
 // 发钥匙更不用说：发一把 admin 的 access key 等于把整个控制面交出去。
 func permit(p principal, method, path string) bool {
+	if method == "POST" && strings.HasSuffix(path, "/cluster/fences") {
+		return p.Role == roleAdmin
+	}
 	if strings.HasSuffix(path, "/capture") ||
 		strings.Contains(path, "/users") || strings.Contains(path, "/awskeys") {
 		return p.Role == roleAdmin

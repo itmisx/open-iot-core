@@ -14,6 +14,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/lni/dragonboat/v4"
 	dbconfig "github.com/lni/dragonboat/v4/config"
 )
 
@@ -50,6 +51,8 @@ const (
 
 // TLSOptions 是跨进程复制组的装配参数。
 type TLSOptions struct {
+	// ResolveMemberIdentity reads committed host metadata; empty means unknown.
+	ResolveMemberIdentity func(context.Context, uint64) (NodeID, error)
 	// ID 是本节点 ID,须与本节点证书的 CommonName 一致。
 	ID NodeID
 	// Addr 是监听地址，同时是告知对端的地址。
@@ -76,6 +79,8 @@ type TLSOptions struct {
 
 	// Bootstrap 为真时用 Peers 创建新集群。
 	Bootstrap bool
+	// NonVoting 是元数据副本的初始角色；重启须保留原值。
+	NonVoting bool
 	// Output 是库内部日志的出口。
 	Output io.Writer
 
@@ -98,8 +103,9 @@ type TLSOptions struct {
 
 // TLSGroup 是一个通过 TLS 与其它进程复制日志的节点。
 type TLSGroup struct {
-	id  NodeID
-	dir string
+	resolveMemberIdentity func(context.Context, uint64) (NodeID, error)
+	id                    NodeID
+	dir                   string
 	// group 是原子的：hraft.NewRaft 在返回**之前**就起了协程并开始拨号,
 	// 而拨号要反查成员(idOf)。装配协程这边 g.group = group 的赋值与
 	// 那些协程的读取是并发的——-race 当场抓到过这一条。
@@ -114,13 +120,20 @@ type TLSGroup struct {
 	// pool 是 markOwn 连接的池子（CLU-038）。见 peerpool.go。
 	pool peerPool
 	// ownAccepted 是入站的 markOwn 连接计数，见 intake 里的说明。
-	ownAccepted atomic.Int64
-	draining    atomic.Bool
+	ownAccepted   atomic.Int64
+	draining      atomic.Bool
+	nodeControlMu sync.RWMutex
+	nodeQuiesce   func(context.Context) error
 	// ownConns 只跟踪本项目协议的入站长连接，不含 Dragonboat 的 Raft
 	// 连接。进入 drain 时主动关掉它们，让对端正在等待的写立刻解除；
 	// 否则优雅停机会留下整整一个 reqTO 的黑洞窗口。
-	ownMu    sync.Mutex
-	ownConns map[net.Conn]struct{}
+	ownMu     sync.Mutex
+	ownConns  map[net.Conn]struct{}
+	ownReject bool
+	// ownClosed 由 Close 在关掉监听之后置位，此后不再登记任何入站连接。
+	ownClosed bool
+	ownActive int
+	ownDone   chan struct{}
 	// learned 是拨号时学到的"地址到节点 ID"。
 	//
 	// 新加入的节点配置里只有自己（peers 只需写自己，见 Peers 的说明），
@@ -143,7 +156,7 @@ type TLSGroup struct {
 
 	// mesh 消息的处理函数，见 meshnode.go。
 	meshMu sync.RWMutex
-	meshFn func(NodeID, MeshPayload)
+	meshFn func(NodeID, MeshPayload) error
 
 	// Admin 扇出查询的处理函数，见 query.go。
 	queryMu sync.RWMutex
@@ -152,7 +165,7 @@ type TLSGroup struct {
 	// shadow handlers 只接收上层自描述字节，cluster 不依赖 shadow 包。
 	// 读写分成两种 wire kind，因为只有只读请求可在坏连接上安全重试。
 	shadowMu    sync.RWMutex
-	shadowWrite func([]byte) ([]byte, error)
+	shadowWrite func(NodeID, []byte) ([]byte, error)
 	shadowRead  func([]byte) ([]byte, error)
 
 	// shards 是会话分片组。放在 TLSGroup 上是为了让已有的
@@ -162,8 +175,9 @@ type TLSGroup struct {
 	shards      *ShardGroup
 	shardGroups map[uint64]*ShardGroup
 	// ownership 是分片 leader 内存所有权服务（CLU-008/009）。
-	ownershipMu sync.RWMutex
-	ownership   *ShardOwnership
+	ownershipMu      sync.RWMutex
+	ownership        *ShardOwnership
+	ownershipIngress func(NodeID, func()) error
 
 	closeOnce sync.Once
 }
@@ -227,6 +241,9 @@ const (
 	wireShardBarrierKind
 	wireShadowWriteKind
 	wireShadowReadKind
+	wireReplicaControlKind
+	wireNodeQuiesceKind
+	wireMetadataPrepareKind
 )
 
 type wireSessionRead struct {
@@ -299,7 +316,7 @@ func ListenTLS(opt TLSOptions) (*TLSGroup, error) {
 		peers[id] = addr
 	}
 	g := &TLSGroup{
-		id: opt.ID, dir: opt.Dir, ln: ln, tlsCfg: opt.TLS, peers: peers,
+		id: opt.ID, dir: opt.Dir, ln: ln, tlsCfg: opt.TLS, peers: peers, resolveMemberIdentity: opt.ResolveMemberIdentity,
 		dialTO: opt.DialTimeout, applyTO: opt.ApplyTimeout,
 	}
 	if g.dialTO <= 0 {
@@ -322,6 +339,7 @@ func ListenTLS(opt TLSOptions) (*TLSGroup, error) {
 		SnapshotTo: opt.SnapshotTo, RestoreFrom: opt.RestoreFrom,
 		Transport:    g.DragonTransportFactory(),
 		Bootstrap:    opt.Bootstrap,
+		NonVoting:    opt.NonVoting,
 		ApplyTimeout: opt.ApplyTimeout,
 		RTT:          opt.RTT,
 	})
@@ -403,7 +421,20 @@ func (g *TLSGroup) LeaderID() NodeID {
 	if grp == nil {
 		return ""
 	}
-	return grp.LeaderID()
+	if id := grp.LeaderID(); id != "" {
+		return id
+	}
+	if dg, ok := grp.(*dragonGroup); ok {
+		leader, _, valid, err := dg.nh.GetLeaderID(metaShardID)
+		if err == nil && valid {
+			for _, info := range dg.nh.GetNodeHostInfo(dragonboat.NodeHostInfoOption{SkipLogInfo: true}).ShardInfoList {
+				if info.ShardID == metaShardID {
+					return g.idOf(info.Replicas[leader])
+				}
+			}
+		}
+	}
+	return ""
 }
 
 // AppliedIndex 本节点已应用到第几条日志。
@@ -439,6 +470,50 @@ func (g *TLSGroup) Drain() {
 	}
 }
 
+// DrainGracefully 先停止接收新 RPC，再等已接收请求写完应答。等待期间保留
+// Raft 与空闲应用连接，使既有写入得到确定结果，新请求得到明确拒绝。
+// 超时只交回错误，不重放结果不确定的请求；最终 Close 负责强制收尾。
+func (g *TLSGroup) DrainGracefully(ctx context.Context) error {
+	g.ownMu.Lock()
+	g.ownReject = true
+	g.draining.Store(true)
+	active := g.ownActive
+	if active != 0 && g.ownDone == nil {
+		g.ownDone = make(chan struct{})
+	}
+	done := g.ownDone
+	g.ownMu.Unlock()
+	if active == 0 {
+		return nil
+	}
+	select {
+	case <-done:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+// 请求登记与排空关闸共用锁，避免 Wait 与新增在途请求之间出现空窗。
+func (g *TLSGroup) beginOwnRequest() bool {
+	g.ownMu.Lock()
+	defer g.ownMu.Unlock()
+	if g.ownReject {
+		return false
+	}
+	g.ownActive++
+	return true
+}
+
+func (g *TLSGroup) finishOwnRequest() {
+	g.ownMu.Lock()
+	defer g.ownMu.Unlock()
+	g.ownActive--
+	if g.ownActive == 0 && g.ownDone != nil {
+		close(g.ownDone)
+	}
+}
+
 // Close 停掉复制组与监听。
 func (g *TLSGroup) Close() error {
 	var err error
@@ -458,6 +533,13 @@ func (g *TLSGroup) Close() error {
 		}
 		// Drain 与关闭监听之间仍可能接入一条连接。它会明确回复
 		// ErrDraining；监听关闭后再扫一次，避免其空闲读协程残留。
+		//
+		// 只扫不够：还在握手的那条尚未登记，扫不到，随后照样登记进来，由
+		// 这个已关闭的实例一直应答下去（CLU-317）。所以先关登记再扫，
+		// 两者共用一把锁，一条连接要么被扫到，要么登记不上。
+		g.ownMu.Lock()
+		g.ownClosed = true
+		g.ownMu.Unlock()
 		g.Drain()
 	})
 	return err
@@ -504,6 +586,11 @@ func (g *TLSGroup) intake(c net.Conn) {
 		// （CLU-038）在功能上完全看不出来——它只在吞吐上显形，而那正是
 		// 现有三套验收都不看的东西。
 		g.ownMu.Lock()
+		if g.ownClosed {
+			g.ownMu.Unlock()
+			_ = c.Close()
+			return
+		}
 		if g.ownConns == nil {
 			g.ownConns = make(map[net.Conn]struct{})
 		}
@@ -565,12 +652,20 @@ func (g *TLSGroup) handleOwn(c net.Conn, peer string) {
 			_ = enc.Encode(wireResp{Err: "node id"})
 			return
 		}
-		resp := g.dispatch(req)
-		// contract:allow-time-now 应答的写超时，同上。
-		if err := c.SetDeadline(time.Now().Add(g.reqTO)); err != nil {
-			return
-		}
-		if err := enc.Encode(resp); err != nil {
+		err := func() error {
+			accepted := g.beginOwnRequest()
+			resp := wireResp{Err: ErrDraining.Error()}
+			if accepted {
+				defer g.finishOwnRequest()
+				resp = g.dispatch(req)
+			}
+			// contract:allow-time-now 应答的写超时，同上。
+			if err := c.SetDeadline(time.Now().Add(g.reqTO)); err != nil {
+				return err
+			}
+			return enc.Encode(resp)
+		}()
+		if err != nil {
 			return
 		}
 	}
@@ -620,11 +715,22 @@ func (g *TLSGroup) dispatch(req wireMsg) wireResp {
 		if req.Ownership == nil {
 			return wireResp{Err: "empty ownership payload"}
 		}
+		if err := validateOwnershipSource(req.From, *req.Ownership); err != nil {
+			return wireResp{Err: err.Error()}
+		}
 		g.ownershipMu.RLock()
 		ownership := g.ownership
+		ingress := g.ownershipIngress
 		g.ownershipMu.RUnlock()
 		if ownership == nil {
 			return wireResp{Err: ErrNotLeader.Error()}
+		}
+		if ingress != nil {
+			var response wireResp
+			if err := ingress(NodeID(req.From), func() { response = ownership.dispatchWire(*req.Ownership) }); err != nil {
+				return wireResp{Err: err.Error()}
+			}
+			return response
 		}
 		return ownership.dispatchWire(*req.Ownership)
 	case wireSessionReadKind:
@@ -689,20 +795,61 @@ func (g *TLSGroup) dispatch(req wireMsg) wireResp {
 			return wireResp{Err: err.Error()}
 		}
 		return wireResp{OK: true}
+	case wireReplicaControlKind:
+		if g.draining.Load() {
+			return wireResp{Err: ErrDraining.Error()}
+		}
+		shards := g.shardGroup(req.Shard)
+		if shards == nil {
+			return wireResp{Err: ErrNotMember.Error()}
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), g.reqTO)
+		defer cancel()
+		data, err := shards.replicaControlResponse(ctx, req.Shard, req.Data)
+		if err != nil {
+			return wireResp{Err: err.Error()}
+		}
+		return wireResp{OK: true, Data: data}
+	case wireMetadataPrepareKind:
+		ctx, cancel := context.WithTimeout(context.Background(), g.reqTO)
+		defer cancel()
+		if err := g.dispatchMetadataPreparation(ctx, req.Data); err != nil {
+			return wireResp{Err: err.Error()}
+		}
+		return wireResp{OK: true}
+	case wireNodeQuiesceKind:
+		g.nodeControlMu.RLock()
+		fn := g.nodeQuiesce
+		g.nodeControlMu.RUnlock()
+		if fn == nil {
+			return wireResp{Err: "node quiesce handler unavailable"}
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), g.reqTO)
+		defer cancel()
+		if err := fn(ctx); err != nil {
+			return wireResp{Err: err.Error()}
+		}
+		return wireResp{OK: true}
 	case wireShadowWriteKind, wireShadowReadKind:
 		if req.Kind == wireShadowWriteKind && g.draining.Load() {
 			return wireResp{Err: ErrDraining.Error()}
 		}
 		g.shadowMu.RLock()
-		fn := g.shadowWrite
-		if req.Kind == wireShadowReadKind {
-			fn = g.shadowRead
-		}
+		write, read := g.shadowWrite, g.shadowRead
 		g.shadowMu.RUnlock()
-		if fn == nil {
-			return wireResp{Err: "shadow handler unavailable"}
+		var data []byte
+		var err error
+		if req.Kind == wireShadowReadKind {
+			if read == nil {
+				return wireResp{Err: "shadow handler unavailable"}
+			}
+			data, err = read(append([]byte(nil), req.Data...))
+		} else {
+			if write == nil {
+				return wireResp{Err: "shadow handler unavailable"}
+			}
+			data, err = write(NodeID(req.From), append([]byte(nil), req.Data...))
 		}
-		data, err := fn(append([]byte(nil), req.Data...))
 		if err != nil {
 			return wireResp{Err: err.Error()}
 		}
@@ -774,6 +921,15 @@ func (g *TLSGroup) forward(to NodeID, data []byte) error {
 // SetShadowHandlers 注册上层影子 RPC。载荷由 server/shadow 自己编码，
 // cluster 只负责认证连接、路由以及读写不同的重试语义。
 func (g *TLSGroup) SetShadowHandlers(write, read func([]byte) ([]byte, error)) {
+	var withSource func(NodeID, []byte) ([]byte, error)
+	if write != nil {
+		withSource = func(_ NodeID, raw []byte) ([]byte, error) { return write(raw) }
+	}
+	g.SetShadowHandlersWithSource(withSource, read)
+}
+
+// 来源来自已通过 mTLS 校验的 wire From，不读取载荷内自报的来源字段。
+func (g *TLSGroup) SetShadowHandlersWithSource(write func(NodeID, []byte) ([]byte, error), read func([]byte) ([]byte, error)) {
 	g.shadowMu.Lock()
 	g.shadowWrite, g.shadowRead = write, read
 	g.shadowMu.Unlock()
@@ -820,9 +976,13 @@ func (g *TLSGroup) ForwardShadowRead(to NodeID, data []byte) ([]byte, error) {
 // 分片 leader。它不重试：连接断开时无法区分「未送达」与
 // 「已提交但应答丢失」，自动重发会破坏写入语义。
 func (g *TLSGroup) forwardShard(to NodeID, shard uint64, data []byte) (uint64, error) {
-	resp, ok, sent := g.roundTripTracked(to, wireMsg{
+	return g.forwardShardAt(to, g.addrOf(to), shard, data)
+}
+
+func (g *TLSGroup) forwardShardAt(to NodeID, addr string, shard uint64, data []byte) (uint64, error) {
+	resp, ok, sent := g.roundTripAt(to, addr, wireMsg{
 		Kind: wireShardPropose, From: string(g.id), Shard: shard, Data: data,
-	})
+	}, g.reqTO)
 	if !ok {
 		// 拨号前失败能证明请求没有到过旧 leader。把它与“写出后应答
 		// 丢失”的模糊失败分开，上层才可以在换届期间安全地改走本地
@@ -878,8 +1038,25 @@ func (g *TLSGroup) forwardOwnershipLookup(to NodeID, clientID string) (NodeID, E
 }
 
 func (g *TLSGroup) forwardOwnershipEviction(to NodeID, ev Eviction) error {
-	_, err := g.forwardOwnership(to, wireOwnership{Op: wireOwnershipEvict, Eviction: &ev})
-	return err
+	// Claim 已成功，驱逐只是加速旧连接回收。不能为了这个尽力通知
+	// 再等一次元数据共识，尤其旧节点恰好是刚退役的元数据 leader。
+	addr := g.peers[to]
+	if addr == "" {
+		g.learnedMu.RLock()
+		for knownAddr, id := range g.learned {
+			if id == to {
+				addr = knownAddr
+				break
+			}
+		}
+		g.learnedMu.RUnlock()
+	}
+	resp, ok, _ := g.roundTripAt(to, addr, wireMsg{Kind: wireOwnershipKind, From: string(g.id),
+		Ownership: &wireOwnership{Op: wireOwnershipEvict, Eviction: &ev}}, g.reqTO)
+	if !ok {
+		return ErrNoQuorum
+	}
+	return errFromWire(resp)
 }
 
 // addrOf 查一个节点的地址。
@@ -900,6 +1077,11 @@ func (g *TLSGroup) addrOf(id NodeID) string {
 func (g *TLSGroup) members() []Member {
 	if grp := g.g(); grp != nil {
 		if m := grp.Members(); len(m) > 0 {
+			for i := range m {
+				if id := g.idOf(m[i].Addr); id != "" {
+					m[i].ID = id
+				}
+			}
 			return m
 		}
 	}
@@ -925,11 +1107,16 @@ func (g *TLSGroup) peerIDs() []NodeID {
 
 // dialPeer 连一个节点并校验它的身份。
 func (g *TLSGroup) dialPeer(addr string, expect NodeID) (net.Conn, error) {
-	raw, err := (&net.Dialer{Timeout: g.dialTO}).Dial("tcp", addr)
+	return g.dialPeerContext(context.Background(), addr, expect)
+}
+
+func (g *TLSGroup) dialPeerContext(ctx context.Context, addr string, expect NodeID) (net.Conn, error) {
+	raw, err := (&net.Dialer{Timeout: g.dialTO}).DialContext(ctx, "tcp", addr)
 	if err != nil {
 		return nil, err
 	}
 	cfg := g.tlsCfg.Clone()
+	var discovered NodeID
 	// 节点之间按 CommonName 认身份，不按主机名：复制地址可能是 IP，
 	// 也可能在 k8s 里随 Pod 重建而变，而节点 ID 不变（CLU-060、CLU-069）。
 	//
@@ -985,12 +1172,7 @@ func (g *TLSGroup) dialPeer(addr string, expect NodeID) (net.Conn, error) {
 			if cn == "" {
 				return errors.New("cluster: 对端证书没有 CommonName")
 			}
-			g.learnedMu.Lock()
-			if g.learned == nil {
-				g.learned = map[string]NodeID{}
-			}
-			g.learned[addr] = NodeID(cn)
-			g.learnedMu.Unlock()
+			discovered = NodeID(cn)
 			return nil
 		}
 		if cn != string(expect) {
@@ -999,11 +1181,20 @@ func (g *TLSGroup) dialPeer(addr string, expect NodeID) (net.Conn, error) {
 		return nil
 	}
 	conn := tls.Client(raw, cfg)
-	handshakeCtx, cancel := context.WithTimeout(context.Background(), g.dialTO)
+	handshakeCtx, cancel := context.WithTimeout(ctx, g.dialTO)
 	defer cancel()
 	if err := conn.HandshakeContext(handshakeCtx); err != nil {
 		_ = raw.Close()
 		return nil, err
+	}
+	// 只有完整握手成功后才缓存身份，不能把仅通过证书链验证当作建链成功。
+	if discovered != "" {
+		g.learnedMu.Lock()
+		if g.learned == nil {
+			g.learned = map[string]NodeID{}
+		}
+		g.learned[addr] = discovered
+		g.learnedMu.Unlock()
 	}
 	return conn, nil
 }
@@ -1050,20 +1241,20 @@ func (g *TLSGroup) dialRaft(addr string) (net.Conn, error) {
 
 // idOf 按地址反查节点 ID。
 func (g *TLSGroup) idOf(addr string) NodeID {
-	for _, m := range g.members() {
-		if m.Addr == addr {
-			return m.ID
-		}
+	// Raft 拨号不能先等待 Raft 读屏障，否则首次加入与失去多数派时互相等待。
+	// 完整 TLS 握手发现的新身份优先于不可变的启动地址簿；地址可能被新成员复用。
+	g.learnedMu.RLock()
+	id := g.learned[addr]
+	g.learnedMu.RUnlock()
+	if id != "" {
+		return id
 	}
 	for id, a := range g.peers {
 		if a == addr {
 			return id
 		}
 	}
-	g.learnedMu.RLock()
-	id := g.learned[addr]
-	g.learnedMu.RUnlock()
-	return id
+	return ""
 }
 
 // roundTrip 发一次本项目协议的请求并等应答，连接取自池（CLU-038）。
@@ -1099,6 +1290,10 @@ func (g *TLSGroup) roundTripTrackedTimeout(to NodeID, req wireMsg,
 	timeout time.Duration,
 ) (wireResp, bool, bool) {
 	addr := g.addrOf(to)
+	return g.roundTripAt(to, addr, req, timeout)
+}
+
+func (g *TLSGroup) roundTripAt(to NodeID, addr string, req wireMsg, timeout time.Duration) (wireResp, bool, bool) {
 	if addr == "" {
 		return wireResp{}, false, false
 	}
@@ -1211,10 +1406,17 @@ func (g *TLSGroup) forwardSessionReadBatch(to NodeID, shard uint64,
 // 编解码器在这里建好并跟着连接走，不跟着请求走——理由见 peerpool.go 开头
 // 那段的第二条（gob 的类型定义一条流只发一次）。
 func (g *TLSGroup) dialOwn(to NodeID, addr string) (*peerConn, error) {
-	conn, err := g.dialPeer(addr, to)
+	return g.dialOwnContext(context.Background(), to, addr)
+}
+
+func (g *TLSGroup) dialOwnContext(ctx context.Context, to NodeID, addr string) (*peerConn, error) {
+	conn, err := g.dialPeerContext(ctx, addr, to)
 	if err != nil {
 		return nil, err
 	}
+	// 从握手到分流标记写出都属于建链；短探测期限不能在这里失效。
+	stop := context.AfterFunc(ctx, func() { _ = conn.Close() })
+	defer stop()
 	if _, err := conn.Write([]byte{markOwn}); err != nil {
 		_ = conn.Close()
 		return nil, err
@@ -1245,6 +1447,8 @@ func errFromWire(resp wireResp) error {
 		return ErrClosed
 	case ErrNotMember.Error():
 		return ErrNotMember
+	case ErrHandoffPending.Error():
+		return ErrHandoffPending
 	default:
 		return errors.New(resp.Err)
 	}

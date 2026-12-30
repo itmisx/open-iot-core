@@ -225,6 +225,8 @@ func (h Handler) listRetained(w http.ResponseWriter, r *http.Request) {
 
 func shadowException(e *shadow.Error) (string, string) {
 	switch e.Code {
+	case http.StatusServiceUnavailable:
+		return "ServiceUnavailableException", e.Message
 	case http.StatusNotFound:
 		return "ResourceNotFoundException", e.Message
 	case http.StatusConflict:

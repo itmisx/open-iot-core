@@ -73,10 +73,13 @@ func (s *SessionStore) ApplySessionCmd(shard, index uint64, data []byte,
 		// 本节点跳过就是状态机分叉。返回错误让 dragonboat 停掉本节点。
 		return 0, err
 	}
+	unlock := s.lockSourceMutation(shard, cmd.Op == sessionOpSourceFence)
+	defer unlock()
+
 	if cmd.Op == sessionOpBatch {
 		var result uint64
 		err := s.kv.InTx(false, func(tx Tx) error {
-			v, aerr := s.applyBatchCmd(tx, cmd, owns)
+			v, aerr := s.applyBatchCmd(tx, cmd, owns, shard)
 			if aerr != nil {
 				return aerr
 			}
@@ -86,19 +89,17 @@ func (s *SessionStore) ApplySessionCmd(shard, index uint64, data []byte,
 		})
 		return result, err
 	}
-	lane := s.lane(cmd.ClientID)
-	lane.Lock()
-	defer lane.Unlock()
-
-	ops, res, err := s.sessionCmdOps(s.kv, cmd, owns)
-	if err != nil {
-		return 0, err
-	}
-	ops = append(ops, appliedIndexOp(shard, index))
-	if err := s.kv.Batch(ops, false); err != nil {
-		return 0, err
-	}
-	return res, nil
+	var result uint64
+	err = s.kv.InTx(false, func(tx Tx) error {
+		value, err := s.applyOneLocked(tx, cmd, owns, shard)
+		if err != nil {
+			return err
+		}
+		result = value
+		op := appliedIndexOp(shard, index)
+		return tx.Set(op.Key, op.Value)
+	})
+	return result, err
 }
 
 // SessionEntry 是一批已提交会话命令中的一条。
@@ -154,6 +155,13 @@ func (s *SessionStore) ApplySessionBatch(shard uint64, ents []SessionEntry,
 		}
 		cmds[i] = cmd
 	}
+	hasFence := false
+	for _, cmd := range cmds {
+		hasFence = hasFence || cmd.Op == sessionOpSourceFence
+	}
+	unlock := s.lockSourceMutation(shard, hasFence)
+	defer unlock()
+
 	// sync 传 false：允许与别的分片的事务合并，这正是要的效果。持久性
 	// 不受影响——bbolt 的 Batch 仍然在返回前提交并 fsync（见 boltKV.write）。
 	return s.kv.InTx(false, func(tx Tx) error {
@@ -166,7 +174,7 @@ func (s *SessionStore) ApplySessionBatch(shard uint64, ents []SessionEntry,
 			// 批命令走位图那条路径：一条日志可以装超过 64 条，而提案方
 			// 要的是按条的判定（CLU-193）。
 			if cmds[i].Op == sessionOpBatch {
-				bits, err := s.applyBatchCmdBits(tx, cmds[i], owns)
+				bits, err := s.applyBatchCmdBits(tx, cmds[i], owns, shard)
 				if err != nil {
 					return err
 				}
@@ -179,7 +187,7 @@ func (s *SessionStore) ApplySessionBatch(shard uint64, ents []SessionEntry,
 				ents[i].ResultBits = bits
 				continue
 			}
-			res, err := s.applyOneLocked(tx, cmds[i], owns)
+			res, err := s.applyOneLocked(tx, cmds[i], owns, shard)
 			if err != nil {
 				return err
 			}
@@ -197,9 +205,22 @@ func (s *SessionStore) ApplySessionBatch(shard uint64, ents []SessionEntry,
 // clientId 排序，而那只是为了一个这里不需要的性质）。
 func (s *SessionStore) applyOneLocked(tx Tx, cmd *sessionCmd,
 	owns func(string) bool,
+	shard uint64,
 ) (uint64, error) {
 	if cmd.Op == sessionOpBatch {
-		return s.applyBatchCmd(tx, cmd, owns)
+		return s.applyBatchCmd(tx, cmd, owns, shard)
+	}
+	if cmd.Op == sessionOpSourceFence {
+		return sessionResOK, applySessionFence(tx, shard, *cmd.Fence)
+	}
+	if err := checkSessionFence(tx, shard, cmd.Source); err != nil {
+		if !errors.Is(err, errSessionSourceFenced) {
+			return 0, err
+		}
+		if cmd.Op == sessionOpExpire {
+			return 0, nil
+		} // 删除数，不是拒绝位图。
+		return sessionResStale, nil
 	}
 	lane := s.lane(cmd.ClientID)
 	lane.Lock()
@@ -229,6 +250,7 @@ func (s *SessionStore) applyOneLocked(tx Tx, cmd *sessionCmd,
 // 返回位图的第 i 位表示第 i 条被拒绝（epoch、恢复检查点或入队限额）。
 func (s *SessionStore) applyBatchCmdBits(tx Tx, cmd *sessionCmd,
 	owns func(string) bool,
+	shard uint64,
 ) ([]byte, error) {
 	if len(cmd.Batch) == 0 || len(cmd.Batch) > sessionProposalBatchMax {
 		return nil, fmt.Errorf("store: 会话批命令条数 %d 超出范围", len(cmd.Batch))
@@ -239,10 +261,10 @@ func (s *SessionStore) applyBatchCmdBits(tx Tx, cmd *sessionCmd,
 		if err != nil {
 			return nil, err
 		}
-		if sub.Op == sessionOpBatch || sub.Op == sessionOpExpire {
+		if sub.Op == sessionOpBatch || sub.Op == sessionOpExpire || sub.Op == sessionOpSourceFence {
 			return nil, fmt.Errorf("store: 会话批命令不允许子操作 %d", sub.Op)
 		}
-		v, err := s.applyOneLocked(tx, sub, owns)
+		v, err := s.applyOneLocked(tx, sub, owns, shard)
 		if err != nil {
 			return nil, err
 		}
@@ -273,11 +295,12 @@ func resultBitsToUint64(bits []byte, n int) uint64 {
 // 拦”，而那正是契约 01 要拦的覆盖。整批 apply 走 applyBatchCmdBits。
 func (s *SessionStore) applyBatchCmd(tx Tx, cmd *sessionCmd,
 	owns func(string) bool,
+	shard uint64,
 ) (uint64, error) {
 	if len(cmd.Batch) > 64 {
 		return 0, fmt.Errorf("store: 逐条 apply 不支持 %d 条的批命令", len(cmd.Batch))
 	}
-	bits, err := s.applyBatchCmdBits(tx, cmd, owns)
+	bits, err := s.applyBatchCmdBits(tx, cmd, owns, shard)
 	if err != nil {
 		return 0, err
 	}
@@ -383,6 +406,11 @@ func (s *SessionStore) saveOps(r kvReader, cmd *sessionCmd) ([]Op, uint64, error
 	if found && s.staleAtEqualEpoch(cur, st) {
 		return nil, sessionResStale, nil
 	}
+	return s.writeStateOps(r, st)
+}
+
+// writeStateOps 只负责把已经通过围栏判定的状态写下去。
+func (s *SessionStore) writeStateOps(r kvReader, st *session.State) ([]Op, uint64, error) {
 	bare := *st
 	bare.Queued = nil
 	enc, eerr := encodeSession(&bare)
@@ -616,7 +644,14 @@ func (s *SessionStore) SnapshotSessionShard(shard uint64, owns func(string) bool
 			return writeErr
 		}
 	}
-	return nil
+	err := s.kv.Scan(sessionFencePrefix(shard), func(key, value []byte) bool {
+		writeErr = writeKVHeader(w, key, value, &recordHeader)
+		return writeErr == nil
+	})
+	if err != nil {
+		return err
+	}
+	return writeErr
 }
 
 // RestoreSessionShard 用快照替换本分片的记录。
@@ -627,6 +662,13 @@ func (s *SessionStore) SnapshotSessionShard(shard uint64, owns func(string) bool
 func (s *SessionStore) RestoreSessionShard(shard uint64, owns func(string) bool,
 	r io.Reader,
 ) error {
+	lane := &s.sourceLanes[shard%uint64(len(s.sourceLanes))]
+	lane.Lock()
+	defer lane.Unlock()
+
+	if owns == nil {
+		return errors.New("store: 会话快照恢复缺少分片归属")
+	}
 	var head [8]byte
 	if _, err := io.ReadFull(r, head[:]); err != nil {
 		return fmt.Errorf("store: 会话快照缺少头部: %w", err)
@@ -643,6 +685,13 @@ func (s *SessionStore) RestoreSessionShard(shard uint64, owns func(string) bool,
 			return err
 		}
 	}
+	if err := s.kv.Scan(sessionFencePrefix(shard), func(key, _ []byte) bool {
+		ops = append(ops, Op{Kind: OpDelete, Key: append([]byte(nil), key...)})
+		return true
+	}); err != nil {
+		return err
+	}
+	seen := make(map[string]bool)
 	for {
 		key, value, err := readKV(r)
 		if errors.Is(err, io.EOF) {
@@ -651,6 +700,22 @@ func (s *SessionStore) RestoreSessionShard(shard uint64, owns func(string) bool,
 		if err != nil {
 			return err
 		}
+		if bytes.HasPrefix(key, sessionFencePrefix(shard)) {
+			if len(key) == len(sessionFencePrefix(shard)) || len(value) != 8 || binary.BigEndian.Uint64(value) == 0 || seen[string(key)] {
+				return errors.New("store: 会话快照围栏损坏或重复")
+			}
+			seen[string(key)] = true
+			ops = append(ops, Op{Kind: OpSet, Key: key, Value: value})
+			continue
+		}
+		client := sessionSnapshotClient(key)
+		if client == "" || !owns(client) {
+			return fmt.Errorf("store: 会话快照含分片 %d 不拥有的键", shard)
+		}
+		if seen[string(key)] {
+			return errors.New("store: 会话快照含重复键")
+		}
+		seen[string(key)] = true
 		ops = append(ops, Op{Kind: OpSet, Key: key, Value: value})
 	}
 	// applied index 与数据同一个 Batch，同 ApplySessionCmd 的理由。
@@ -658,6 +723,29 @@ func (s *SessionStore) RestoreSessionShard(shard uint64, owns func(string) bool,
 		Kind: OpSet, Key: SessionAppliedKey(shard), Value: head[:],
 	})
 	return s.kv.Batch(ops, true)
+}
+
+// 只允许会话及完整八字节序号的队列键。快照不得夹带元数据、其他分片
+// 的 applied index 或副本身份，也不能凭一个队列前缀猜它是合法记录。
+func sessionSnapshotClient(key []byte) string {
+	if len(key) < 2 {
+		return ""
+	}
+	switch Prefix(key[0]) {
+	case PrefixSession:
+		if bytes.IndexByte(key[1:], KeySep) >= 0 {
+			return ""
+		}
+		return string(key[1:])
+	case PrefixQueued:
+		separator := bytes.IndexByte(key[1:], KeySep)
+		if separator <= 0 || len(key) != 1+separator+1+8 {
+			return ""
+		}
+		return string(key[1 : 1+separator])
+	default:
+		return ""
+	}
 }
 
 // clientOfKey 从一条记录的键里取出 clientId。
@@ -839,6 +927,13 @@ func (s *SessionStore) resumeOps(r kvReader, cmd *sessionCmd) ([]Op, uint64, err
 		}
 		if token != *cmd.Checkpoint {
 			return nil, sessionResStale, nil
+		}
+		// 指纹相符且 epoch 不变，是离线会话换归属（CLU-312），不是两个节点
+		// 撞号：当前记录就是提案方看到的那一份，没有先后可争。走撞号判据会
+		// 把每次移交都计成一次所有权缺陷，并拒掉"已停机节点上仍写着在线的
+		// 会话改记为离线"这一种。
+		if current != nil && current.Epoch == cmd.State.Epoch {
+			return s.writeStateOps(r, cmd.State)
 		}
 	}
 	return s.saveOps(r, cmd)

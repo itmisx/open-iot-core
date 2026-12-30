@@ -47,6 +47,7 @@ func (a *adminServer) handleMetrics(w http.ResponseWriter, _ *http.Request) {
 	a.collectAuthz(e, node)
 	a.collectMeta(e, node)
 	a.collectCluster(e, node)
+	a.collectPlacement(e, node)
 	a.collectPKI(e, node)
 	a.collectQuota(e, node)
 	a.collectEvents(e, node)
@@ -505,8 +506,14 @@ func (a *adminServer) collectShadowShards(e *metrics.Encoder, node metrics.Label
 		"由非副本节点发出的影子写 RPC 数", metrics.TypeCounter)
 	e.CounterUint(metricPrefix+"shadow_remote_writes_total", a.s.shadowRoute.remoteWrites.Load(), node)
 	e.Help(metricPrefix+"shadow_remote_write_errors_total",
-		"影子远程写失败数；写失败不会换副本重试", metrics.TypeCounter)
+		"影子远程写失败数；只有可证明未发送的那种会重新寻址重发，不换副本", metrics.TypeCounter)
 	e.CounterUint(metricPrefix+"shadow_remote_write_errors_total", a.s.shadowRoute.remoteWriteErrors.Load(), node)
+	// 与失败数分开：重新寻址在 leader 均衡窗口里**正常非零**，而它本身
+	// 不是故障。合成一个数就只能在「看起来一直在报错」和「看不出均衡
+	// 窗口在吃写入」之间选一个（同 OBS-177 的那条读法）。
+	e.Help(metricPrefix+"shadow_write_reroutes_total",
+		"影子写因可证明未发送而重新寻址的次数", metrics.TypeCounter)
+	e.CounterUint(metricPrefix+"shadow_write_reroutes_total", a.s.shadowRoute.writeReroutes.Load(), node)
 }
 
 // collectSessionShards 暴露会话分区组的提案侧指标（OBS-148）。

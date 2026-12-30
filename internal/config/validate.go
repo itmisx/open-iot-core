@@ -181,6 +181,14 @@ func (c *Config) validateCluster() error {
 // 只有在配置层面也拦住才守得住（CLU-070）。
 func (c *Config) validateReplication() error {
 	rep := &c.Cluster.Replication
+	if limit := rep.MetadataVoterLimit; limit != 0 {
+		if c.Node.Mode == ModeStandalone || (c.Node.Mode == ModeBootstrap && uint64(len(rep.Peers)) > limit) {
+			return fieldErr("cluster.replication.metadata_voter_limit", "不能小于 bootstrap 投票成员数，也不能用于单机", "join 节点可留零以读取复制策略")
+		}
+	}
+	if rep.MetadataNonVoting && c.Node.Mode != ModeJoin {
+		return fieldErr("cluster.replication.metadata_non_voting", "仅允许 join 节点启用", "非投票元数据节点不能独立创建集群")
+	}
 	standalone := c.Node.Mode == ModeStandalone
 	written := rep.Addr != "" || len(rep.Peers) > 0 ||
 		rep.CertFile != "" || rep.KeyFile != "" || rep.CAFile != "" ||
@@ -241,7 +249,7 @@ func (c *Config) validateReplication() error {
 			return fieldErr("cluster.replication.shadow_replication_factor",
 				"shadow_shards 为 0", "先启用影子分片")
 		}
-		if rf < 3 || rf%2 == 0 || rf > uint64(len(rep.Replicas)) {
+		if rf < 3 || rf%2 == 0 || (c.Node.Mode != ModeJoin && rf > uint64(len(rep.Replicas))) {
 			return fieldErr("cluster.replication.shadow_replication_factor",
 				fmt.Sprintf("%d 不是可用的奇数副本因子", rf),
 				"设为 0 保持 RF=all，或设为不超过投票节点数的奇数（生产建议 3）")
@@ -258,7 +266,7 @@ func (c *Config) validateReplication() error {
 				fmt.Sprintf("%d 为偶数", rf),
 				"Raft 副本因子须为奇数；偶数不增加可容忍故障数，只增加写放大")
 		}
-		if rf > uint64(len(rep.Replicas)) {
+		if c.Node.Mode != ModeJoin && rf > uint64(len(rep.Replicas)) {
 			return fieldErr("cluster.replication.session_replication_factor",
 				fmt.Sprintf("%d 超出副本节点数 %d", rf, len(rep.Replicas)),
 				"副本因子不得大于 cluster.replication.replicas 的节点数")

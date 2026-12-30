@@ -39,6 +39,7 @@ import (
 // 就绪判定的组件名。
 const (
 	compMeta      = "meta"
+	compService   = "service"
 	compView      = "view"
 	compPKI       = "pki"
 	compStore     = "store"
@@ -147,17 +148,48 @@ type Server struct {
 	sessions     *sessionSwitch
 	sessionLocal *store.SessionStore
 	// shards 是会话分区组，只在集群模式下非空。
-	shards       *cluster.ShardGroup
-	shadowShards atomic.Pointer[cluster.ShardGroup]
-	shadowRoute  shadowRouteStats
-	retained     *store.RetainedStore
-	reg2         *registry.Registry
-	shadowSvc    *shadow.Service
-	access       *access
+	shards                   *cluster.ShardGroup
+	shardLayouts             map[string]*cluster.ShardLayout
+	shardStates              map[string]*cluster.PlacementState
+	shadowShards             atomic.Pointer[cluster.ShardGroup]
+	shadowRoute              shadowRouteStats
+	automaticObservation     atomic.Pointer[automaticPlacementObservation]
+	metadataVoterObservation atomic.Pointer[metadataVoterObservation]
+	retained                 *store.RetainedStore
+	reg2                     *registry.Registry
+	shadowSvc                *shadow.Service
+	access                   *access
 
-	listeners []*broker.Listener
-	admin     *adminServer
-	wssKeys   map[string]accessKey
+	listeners    []*broker.Listener
+	retirementMu sync.Mutex
+	fenceGrace   fenceGracePeriod // guarded by retirementMu; never persisted
+	// 本进程亲手移除过的成员，见 finishNodeRetirement；同由 retirementMu 保护。
+	retiredMembers    map[cluster.NodeID]bool
+	dataAccessAllowed atomic.Bool // 仅在多数派读屏障后更新；接入路径不读磁盘。
+	servicePermit     *serviceLease
+	meshFence         *meshSourceFence
+	deviceMu          sync.Mutex
+	deviceStopped     bool
+	deviceDraining    bool // 接入已关、投递仍在（CLU-312）；同样由 deviceMu 保护
+
+	// 退役移交的本地进度（CLU-312），由 handoffMu 保护。只是缓存：丢了重查一遍。
+	handoffMu        sync.Mutex
+	handoffConfirmed map[string]bool
+	handoffStage     int
+	handoffRound     uint64
+	handoffLogged    string
+	// interestRound 是已开始的通告轮次，interestAnnounced 是最近一次送达
+	// **全部**对端的轮次（CLU-313）。
+	interestRound     atomic.Uint64
+	interestAnnounced atomic.Uint64
+	// interestWithdrawn 之后通告空兴趣；peerIdle 数各对端连续几轮报告
+	// "没有给本节点的积压"，由 gossipMu 保护（CLU-316）。
+	interestWithdrawn atomic.Bool
+	peerIdle          map[cluster.NodeID]int
+
+	deviceStopErr error
+	admin         *adminServer
+	wssKeys       map[string]accessKey
 
 	// bgCtx 与 bgStop 控制全部后台协程的生命周期。
 	//
@@ -201,7 +233,7 @@ func New(opt Options) (*Server, error) {
 		mf: opt.Manifest, now: opt.Now,
 		bgCtx: bgCtx, bgStop: bgStop,
 		ready: node.NewReadiness(compMeta, compStore, compRegistry, compView,
-			compPKI, compShadow, compListeners, compShards),
+			compPKI, compShadow, compListeners, compShards, compService),
 		reg: NewRegistry(opt.DataDir.Root()),
 	}
 
@@ -298,12 +330,19 @@ func New(opt Options) (*Server, error) {
 	if s.replStore == nil {
 		// 单机：一副本组，追加即提交，视图永不落后。
 		s.ready.Set(compMeta, true, "")
+		s.ready.Set(compService, true, "单机无需集群服务许可")
 		// 单机没有会话分区组，这一项恒为就绪。不置它会让 /readyz
 		// 永久为假，而单机是默认形态。
 		s.ready.Set(compShards, true, "单机无分区组")
 	} else {
 		// 集群：先追平一次再说就绪。还没追上就放设备进来，等于让它们
 		// 用一份可能漏掉了吊销的视图通过鉴权（CLU-023）。
+		s.meshFence = &meshSourceFence{}
+		s.servicePermit, err = newServiceLease(clusterServiceLeaseTTL, time.Now)
+		if err != nil {
+			return nil, err
+		}
+		s.ready.Set(compService, false, "等待多数派服务许可")
 		s.ready.Set(compMeta, false, "等待追平已提交日志")
 		s.ready.Set(compShards, false, "等待会话分区组选出 leader")
 	}
@@ -351,7 +390,7 @@ func New(opt Options) (*Server, error) {
 		return nil, err
 	}
 	shadowSvc, err := shadow.New(shadow.Options{
-		Store:       shadowStore,
+		Store:       permittedShadowStore{Store: shadowStore, allowed: s.deviceServiceAllowed},
 		Partitioner: cluster.NewLocalPartitioner(cluster.NodeID(s.mf.NodeID), s.cfg.Cluster.ShardCount),
 		Limiter:     s.lim,
 		Now:         s.now,
@@ -404,6 +443,7 @@ func New(opt Options) (*Server, error) {
 		Env:                env,
 		Now:                s.now,
 		MaxViewStalenessMs: s.cfg.Cluster.MaxViewStaleness.D().Milliseconds(),
+		ServiceAllowed:     s.deviceServiceAllowed,
 		Reserved:           shadowAdapter{svc: shadowSvc},
 		// 单机下 s.mesh 为 nil，而 Route 返回的远端集合恒为空，
 		// 转发分支不会进入（契约 02、07）。
@@ -572,25 +612,15 @@ func (s *Server) Prepare(ctx context.Context) error {
 		return err
 	}
 
-	// 清理已过期的会话。放在接受流量之前：带着一批过期会话开始服务，
-	// 会让它们各自的离线队列占住内存直到下一次清理。
-	//
-	// 集群下它是一次**复制写入**，而启动这一刻分片可能还没选出 leader
-	// （CLU-118）。那时不要让启动失败：清理是周期任务，下一轮会补上，
-	// 而为它退出进程会把一次瞬态变成 CrashLoopBackOff。
-	expired, err := s.sessions.Expire(ctx, s.now())
-	if err != nil {
-		// ErrRequestUnsent 与 ErrNotLeader 是同一件事的两种说法：分片
-		// 此刻没有可提交的 leader，而这条命令确定没有进日志（CLU-191）。
-		// 少列一个就等于把一次换届瞬态变成启动失败——而退出会让收敛更难，
-		// 不是更容易（CLU-118）。
-		if !errors.Is(err, cluster.ErrNotLeader) &&
-			!errors.Is(err, cluster.ErrRequestUnsent) {
+	// 单机启动时同步清理；集群清理由 runSessionSweep 在后台立即发起。
+	// 恢复多数派时分片提案可能等待选举，不能因此挡住监听与许可续约。
+	// CONNECT 自身仍检查会话到期时间，不会因延后物理删除恢复过期会话。
+	expired := 0
+	if s.replStore == nil {
+		expired, err = s.sessions.Expire(ctx, s.now())
+		if err != nil {
 			return err
 		}
-		s.log.Warn("启动期的会话过期清理被推迟",
-			"原因", "会话分区组尚未选出 leader", "说明", "周期清理会补上")
-		expired = 0
 	}
 
 	s.log.Info("本地存储已就绪", "目录", s.dd.Path(node.DirMeta),
@@ -648,21 +678,12 @@ func (s *Server) Run(ctx context.Context) error {
 		if err := s.startReplication(ctx); err != nil {
 			return err
 		}
+		if err := s.startDataShards(ctx); err != nil {
+			return err
+		}
 		// join配置通常只写自己，不能等监听设备端口之后才把配额分母从1
 		// 刷成真实成员数；复制组已追平，此时成员表已是权威。
 		s.refreshQuotaMembers()
-		// 显式启用的影子分片必须在 metadata Barrier 之后启动：旧路径里
-		// 可能还有已提交但未应用的影子命令，先起新日志会让新旧两条日志
-		// 对同一文档的顺序不确定。
-		if s.cfg.Cluster.Replication.ShadowShards != 0 {
-			replicas := make(map[cluster.NodeID]uint64, len(s.cfg.Cluster.Replication.Replicas))
-			for id, replica := range s.cfg.Cluster.Replication.Replicas {
-				replicas[cluster.NodeID(id)] = replica
-			}
-			if err := s.startShadowShards(replicas); err != nil {
-				return err
-			}
-		}
 	}
 
 	if err := s.Prepare(ctx); err != nil {
@@ -720,6 +741,18 @@ func (s *Server) Run(ctx context.Context) error {
 			defer s.wg.Done()
 			s.runShardReadiness(s.bgCtx)
 		}()
+		s.wg.Add(1)
+		go func() { defer s.wg.Done(); s.runPlacementReconcile(s.bgCtx) }()
+		s.wg.Add(1)
+		go func() { defer s.wg.Done(); s.runAutomaticPlacement(s.bgCtx) }()
+		s.wg.Add(1)
+		go func() { defer s.wg.Done(); s.runMetadataVoters(s.bgCtx) }()
+		s.wg.Add(1)
+		go func() { defer s.wg.Done(); s.runRetirementReconcile(s.bgCtx) }()
+		if s.shards != nil {
+			s.wg.Add(1)
+			go func() { defer s.wg.Done(); s.runSubscriptionAdoption(s.bgCtx) }()
+		}
 		go func() {
 			defer s.wg.Done()
 			s.runGossip(s.bgCtx)
@@ -765,10 +798,15 @@ func (s *Server) Run(ctx context.Context) error {
 		return err
 	}
 	started = true
-	s.ready.Set(compListeners, true, "")
-	s.log.Info("节点已就绪",
-		"node_id", s.mf.NodeID, "cluster_id", s.mf.ClusterID,
-		"shard_count", s.mf.ShardCount)
+	if s.deviceServingStopped() {
+		s.log.Info("节点退役恢复，设备接入保持关闭", "node_id", s.mf.NodeID)
+	} else if !s.deviceServiceAllowed() {
+		s.log.Info("等待多数派服务许可，设备请求暂不接纳", "node_id", s.mf.NodeID)
+	} else {
+		s.log.Info("节点已就绪",
+			"node_id", s.mf.NodeID, "cluster_id", s.mf.ClusterID,
+			"shard_count", s.mf.ShardCount)
+	}
 
 	<-ctx.Done()
 	return s.shutdown()
@@ -781,6 +819,11 @@ const quotaSweepInterval = 100 * time.Millisecond
 const sessionSweepInterval = time.Minute
 
 func (s *Server) runSessionSweep(ctx context.Context) {
+	if s.replStore != nil {
+		if _, err := s.sessions.Expire(ctx, s.now()); err != nil {
+			s.log.Warn("启动期的会话过期清理被推迟", "错误", err, "说明", "周期清理会补上")
+		}
+	}
 	t := time.NewTicker(sessionSweepInterval)
 	defer t.Stop()
 	for {
@@ -838,6 +881,9 @@ func (s *Server) refreshQuotaMembers() {
 // 等不到就照常监听，由 `/readyz` 把这个 Pod 挡在 Service 之外。CLU-032
 // 要的是"未就绪的节点不接流量"，就绪探针正是执行这件事的地方。
 func (s *Server) startMQTTListeners(ctx context.Context) error {
+	if s.deviceServingStopped() {
+		return nil
+	}
 	if s.shards != nil {
 		deadline := time.Now().Add(replicationStartTimeout)
 		for !s.shardsReady() && time.Now().Before(deadline) {
@@ -855,12 +901,13 @@ func (s *Server) startMQTTListeners(ctx context.Context) error {
 				"说明", "进程留着让 raft 自己收敛；收敛前会话写入会被拒")
 		}
 	}
+	// compService 允许保持监听以等待续约，但 broker 拒绝无许可设备请求。
 	// compShards 不在这条硬判定里：它由上面那段与 runShardReadiness 维护，
 	// 而"没就绪就不监听"在它身上会变成死锁（见本函数开头）。
 	nr := s.ready.NotReady()
 	hard := nr[:0]
 	for _, c := range nr {
-		if c != compListeners && c != compShards {
+		if c != compListeners && c != compShards && c != compService {
 			hard = append(hard, c)
 		}
 	}
@@ -870,6 +917,11 @@ func (s *Server) startMQTTListeners(ctx context.Context) error {
 	type spec struct {
 		name string
 		l    *config.TLSListener
+	}
+	s.deviceMu.Lock()
+	defer s.deviceMu.Unlock()
+	if s.deviceStopped || s.deviceDraining {
+		return nil
 	}
 	for _, sp := range []spec{
 		{"mqtt_tls", &s.cfg.Listeners.MQTTTLS},
@@ -918,6 +970,7 @@ func (s *Server) startMQTTListeners(ctx context.Context) error {
 			s.log.Warn("明文 MQTT 端点已监听（无传输加密）", "地址", ln.Addr().String())
 		}
 	}
+	s.ready.Set(compListeners, true, "")
 	return nil
 }
 
@@ -1038,30 +1091,22 @@ func (s *Server) shutdown() error {
 	s.closeOnce.Do(func() {
 		s.log.Info("开始优雅关闭", "超时", ShutdownTimeout)
 		s.ready.Set(compListeners, false, "正在关闭")
-		// 先让节点间应用协议停止接单并断开在途连接。否则旧 leader 的
-		// handler 会一直卡到 apply timeout，对端既收不到 ErrDraining，
-		// 也无法把后续影子写路由给新 leader，形成约10秒的数据面黑洞。
-		// Drain 不关闭 Raft 传输，共识组仍可在后面的顺序里正常收尾。
+		// 在停止 Raft 前让已接收的 RPC 写完应答；直接断开会把已经提交的
+		// 会话检查点变成结果不确定，进而断开其他节点上的在线设备。
 		if s.repl != nil {
-			s.repl.Drain()
+			drainCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			if err := s.repl.DrainGracefully(drainCtx); err != nil {
+				s.log.Warn("等待在途复制应答超时", "错误", err)
+			}
+			cancel()
 		}
 
 		// 先叫停全部后台协程。它们登记在同一个 WaitGroup 上，
 		// 不先取消就会把第 5 步的等待拖到超时。
 		s.bgStop()
 
-		for _, ln := range s.listeners {
-			if err := ln.StopAccepting(); err != nil && firstErr == nil {
-				firstErr = err
-			}
-		}
-		if err := s.brk.Close(); err != nil && firstErr == nil {
+		if err := s.stopDeviceServing(); err != nil && firstErr == nil {
 			firstErr = err
-		}
-		for _, ln := range s.listeners {
-			if err := ln.Close(); err != nil && firstErr == nil {
-				firstErr = err
-			}
 		}
 		if s.admin != nil {
 			if err := s.admin.stop(); err != nil && firstErr == nil {
@@ -1146,6 +1191,11 @@ func (s *Server) AdminAddr() string {
 
 // MQTTAddrs 返回已监听的设备端口地址。
 func (s *Server) MQTTAddrs() []string {
+	s.deviceMu.Lock()
+	defer s.deviceMu.Unlock()
+	if s.deviceStopped || s.deviceDraining {
+		return nil
+	}
 	out := make([]string, 0, len(s.listeners))
 	for _, ln := range s.listeners {
 		out = append(out, ln.Addr().String())

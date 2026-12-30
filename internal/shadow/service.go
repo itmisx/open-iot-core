@@ -239,6 +239,9 @@ func (s *Service) Get(ctx context.Context, req Request, payload []byte) *Outcome
 	}
 	doc, ok, err := s.get(ctx, req.Thing, req.Shadow)
 	if err != nil {
+		if e, ok := err.(*Error); ok {
+			return s.reject(req, token, e)
+		}
 		return s.reject(req, token, ErrInternal)
 	}
 	if !ok {

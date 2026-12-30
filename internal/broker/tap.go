@@ -60,6 +60,9 @@ type ConsolePublish struct {
 
 // OpenTap 打开一个控制台订阅者。用完要 Close。
 func (b *Broker) OpenTap() (*Tap, error) {
+	if !b.serviceAllowed() {
+		return nil, ErrServiceUnavailable
+	}
 	if b.closed.Load() {
 		return nil, ErrClosed
 	}
@@ -104,6 +107,9 @@ func (t *Tap) Dropped() int64 { return t.dropped.Load() }
 // Subscribe 登记一条过滤器。已有的同名过滤器按新的 QoS 替换。
 // 共享订阅用 $share/组名/过滤器，与设备走同一条路由。
 func (t *Tap) Subscribe(filter string, qos uint8) error {
+	if !t.b.serviceAllowed() {
+		return ErrServiceUnavailable
+	}
 	if qos > 2 {
 		return errors.New("broker: qos 只接受 0、1 或 2")
 	}
@@ -186,6 +192,9 @@ func (t *Tap) Close() {
 }
 
 func (t *Tap) enqueue(m TapMessage) bool {
+	if !t.b.serviceAllowed() {
+		return false
+	}
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	if t.closed {
@@ -226,6 +235,9 @@ func (b *Broker) deliverTap(ref router.SubRef, msg *router.Message) bool {
 // 与数据面 Publish 的差别：这里接受 QoS 2，并带上 MQTT 5 里随消息走的属性。
 // 不查 IoT 策略。操作者是已经过管理面令牌的人，不是一台设备。
 func (b *Broker) PublishConsole(ctx context.Context, in ConsolePublish) error {
+	if !b.serviceAllowed() {
+		return ErrServiceUnavailable
+	}
 	if platformTopic(in.Topic) {
 		return b.denyPlatform(viaConsole)
 	}
