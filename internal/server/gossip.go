@@ -47,7 +47,7 @@ func (s *Server) applyMesh(from cluster.NodeID, p cluster.MeshPayload) {
 		s.gossipMu.Unlock()
 	}
 	if len(p.Frames) > 0 && s.mesh != nil {
-		s.mesh.Deliver(from, p.Frames)
+		s.mesh.Receive(from, p)
 	}
 	// 通告是**全量快照**:丢一次或乱序都不会让兴趣集永久偏离
 	// （增量通告丢一条就永久少一个过滤器，而现象是"偶尔收不到"）。

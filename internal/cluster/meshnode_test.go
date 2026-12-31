@@ -247,6 +247,49 @@ func TestMeshTransportRetriesHeadBatch(t *testing.T) {
 	}
 }
 
+// 对端处理一批的时间超过问答期限时，发送方会重发；这一批仍须只处理一次，并且
+// 最终得到应答，后面的帧才走得动（CLU-331、TST-411）。
+func TestMeshSlowBatchIsProcessedOnce(t *testing.T) {
+	groups, _ := newTLSPair(t)
+	groups["a"].reqTO = 100 * time.Millisecond
+	src, dst := NewMeshTransport(groups["a"]), NewMeshTransport(groups["b"])
+	t.Cleanup(func() { _, _ = src.Close(), dst.Close() })
+	groups["b"].SetMeshHandler(dst.Receive)
+	var mu sync.Mutex
+	var got []string
+	dst.OnReceive(func(_ NodeID, batch []Frame) {
+		for _, f := range batch {
+			if f.Topic == "slow" {
+				time.Sleep(time.Second)
+			}
+			mu.Lock()
+			got = append(got, f.Topic)
+			mu.Unlock()
+		}
+	})
+	send := func(topic string) {
+		t.Helper()
+		if err := src.Forward(context.Background(), []NodeID{"b"}, []Frame{{Version: FrameVersion, Topic: topic}}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	send("slow")
+	time.Sleep(300 * time.Millisecond) // 至少已经重发过一次
+	send("next")                       // 重发期间新到的帧不得混进那一批
+	for deadline := time.Now().Add(10 * time.Second); src.Pending("b") != 0; time.Sleep(10 * time.Millisecond) {
+		if time.Now().After(deadline) {
+			mu.Lock()
+			defer mu.Unlock()
+			t.Fatalf("队列发不完，剩 %d 帧，对端处理了 %v", src.Pending("b"), got)
+		}
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if strings.Join(got, ",") != "slow,next" {
+		t.Fatalf("对端处理了 %v，期望各一次", got)
+	}
+}
+
 // TestMeshTransportDelivery 收到的帧交给回调。
 func TestMeshTransportDelivery(t *testing.T) {
 	groups, _ := newTLSPair(t)

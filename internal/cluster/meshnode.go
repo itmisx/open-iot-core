@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math/rand/v2"
 	"sync"
 	"time"
 )
@@ -22,9 +23,14 @@ import (
 //     丢一次通告或乱序都不会让兴趣集永久偏离）；
 //   - Things 是发送方设备归属的按需全量快照；正常心跳只带 ThingChanges。
 type MeshPayload struct {
-	Frames  []Frame
-	Filters []string
-	Things  []string
+	Frames []Frame
+	// FrameEpoch 与 FrameSeq 标识这一批帧，重发时不变（CLU-331）。接收方逐条
+	// 投递完才应答，一批处理得比问答期限久时，发送方会以为没送达而重发；没有
+	// 编号，接收方只能从头再做一遍，于是越慢越做不完。Epoch 为 0 表示没带编号。
+	FrameEpoch uint64
+	FrameSeq   uint64
+	Filters    []string
+	Things     []string
 	// InterestSnapshot 表示 Filters 与 Shares 是一份完整快照，**为空也算**
 	// （CLU-316）。理由同 ThingSnapshot：gob 不传零长度切片，"一个都没有"
 	// 到了对端就是 nil，与"这次没带"分不开——于是最后一条通配订阅退订之后，
@@ -197,6 +203,10 @@ type MeshTransport struct {
 	mu   sync.RWMutex
 	recv func(NodeID, []Frame)
 
+	epoch   uint64 // 本次进程的批次编号空间，对端重启前后的编号不得混淆
+	inMu    sync.Mutex
+	inbound map[NodeID]*meshInbound
+
 	peersMu sync.Mutex
 	peers   map[NodeID]*meshPeerQueue
 	closed  bool
@@ -208,6 +218,13 @@ type MeshTransport struct {
 	batchFrames int
 	batchBytes  int
 	coalesce    time.Duration
+}
+
+// meshInbound 是某个来源最近一批帧的处理进度。来源对本节点只有一个串行发送
+// worker，前一批得到应答才发后一批，所以每个来源记一批就够。
+type meshInbound struct {
+	epoch, seq uint64
+	done       chan struct{}
 }
 
 type meshPeerQueue struct {
@@ -237,6 +254,8 @@ func newMeshTransport(g *TLSGroup, self NodeID, send func(NodeID, MeshPayload) e
 		group:       g,
 		self:        self,
 		send:        send,
+		epoch:       rand.Uint64() | 1, // 0 留给"没带编号"
+		inbound:     make(map[NodeID]*meshInbound),
 		peers:       make(map[NodeID]*meshPeerQueue),
 		done:        make(chan struct{}),
 		queueFrames: defaultMeshQueueFrames,
@@ -330,6 +349,7 @@ func (t *MeshTransport) enqueue(node NodeID, frames []Frame, bytes int) error {
 func (t *MeshTransport) runPeer(node NodeID, q *meshPeerQueue) {
 	defer t.wg.Done()
 	retry := meshRetryMin
+	var seq uint64
 	for {
 		select {
 		case <-t.done:
@@ -350,7 +370,9 @@ func (t *MeshTransport) runPeer(node NodeID, q *meshPeerQueue) {
 			if len(batch) == 0 {
 				break
 			}
-			if err := t.send(node, MeshPayload{Frames: batch}); err != nil {
+			seq++
+			// 重发的必须是同一批：重取一次会带上期间新到的帧，编号就对不上了。
+			for t.send(node, MeshPayload{Frames: batch, FrameEpoch: t.epoch, FrameSeq: seq}) != nil {
 				timer := time.NewTimer(retry)
 				select {
 				case <-t.done:
@@ -364,7 +386,6 @@ func (t *MeshTransport) runPeer(node NodeID, q *meshPeerQueue) {
 						retry = meshRetryMax
 					}
 				}
-				continue
 			}
 			t.commitBatch(q, len(batch), bytes)
 			retry = meshRetryMin
@@ -423,7 +444,33 @@ func (t *MeshTransport) OnReceive(fn func(from NodeID, batch []Frame)) {
 	t.mu.Unlock()
 }
 
-// Deliver 把收到的帧交给回调。由装配层在 mesh 处理函数里调用。
+// Receive 投递对端发来的一批帧，返回时这一批已经处理完。由装配层在 mesh 处理
+// 函数里调用。
+//
+// 同一批再次到达时不重复投递（CLU-331）：还在处理就等它做完，做完了直接返回。
+// 于是一批无论要做多久，发送方迟早会等到应答。
+func (t *MeshTransport) Receive(from NodeID, p MeshPayload) {
+	if len(p.Frames) == 0 {
+		return
+	}
+	if p.FrameEpoch == 0 {
+		t.Deliver(from, p.Frames)
+		return
+	}
+	t.inMu.Lock()
+	if cur := t.inbound[from]; cur != nil && cur.epoch == p.FrameEpoch && p.FrameSeq <= cur.seq {
+		t.inMu.Unlock()
+		<-cur.done
+		return
+	}
+	cur := &meshInbound{epoch: p.FrameEpoch, seq: p.FrameSeq, done: make(chan struct{})}
+	t.inbound[from] = cur
+	t.inMu.Unlock()
+	defer close(cur.done)
+	t.Deliver(from, p.Frames)
+}
+
+// Deliver 把一批帧交给回调。
 func (t *MeshTransport) Deliver(from NodeID, batch []Frame) {
 	t.mu.RLock()
 	fn := t.recv
