@@ -280,8 +280,28 @@ func TestRevocationWhileWaitingForOwnership(t *testing.T) {
 	<-park.entered
 	r.revoke(fp, "thing-a", ps, "test")
 	release()
-	if ack := c.expect(packet.CONNACK).(*packet.Connack); ack.Code != reason.NotAuthorized {
-		t.Fatalf("证书已吊销仍得到 %s", ack.Code)
+	// 吊销通知是异步的：它若恰好在登记之后、核对之前踢到这条连接，套接字
+	// 直接关闭，设备看不到 CONNACK。两种结果都对，放行或先发 DISCONNECT 不对。
+	if p, err := c.recv(); err == nil {
+		if ack, ok := p.(*packet.Connack); !ok || ack.Code != reason.NotAuthorized {
+			t.Fatalf("证书已吊销，收到 %+v", p)
+		}
+	}
+	r.waitClientGone("client-x")
+}
+
+// CONNACK 必须是服务端发出的第一个报文（MQTT-167）。连接登记之后、CONNACK
+// 之前就可能被踢出或接管，这时不得先发 DISCONNECT。
+func TestEvictBeforeConnackSendsNoDisconnect(t *testing.T) {
+	r := newPolicyRig(t, policyFull, nil)
+	// 这个回调恰好跑在登记之后、CONNACK 之前。
+	r.b.opt.OnTakeover = func(id string) {
+		r.b.lookup(id).evict(reason.SessionTakenOver, cluster.EvictTakenOver)
+	}
+	c := r.dial(ConnInfo{})
+	c.send(&packet.Connect{Version: packet.V5, ClientID: []byte("client-x"), CleanStart: true})
+	if p, err := c.recv(); err == nil {
+		t.Fatalf("CONNACK 之前收到 %s", p.Type())
 	}
 	r.waitClientGone("client-x")
 }

@@ -4417,3 +4417,4 @@ TST-248）。三条的归属要分清，因为它改变了该怎么防下一次�
 - [ ] 模拟的合法拒绝清单缺一种：旧连接的断开落盘恰好夹在新连接读会话与登记之间时，CONNECT 按设计回 `Server unavailable` 让设备重试，`isLegalConnectRefusal` 不认，`make sim` 因此偶发失败（种子 1594110784）。在 CLU-327 之前的代码上固定时序同样出现。直接放行会连带放过真的存储失败，须先区分两者。
 - [x] `internal/server` 的 `freeAddr` 不再重复发同一个端口（`internal/cluster` 早有此处理）。CI 上 `TestPlacementPolicyAPIAndPermissions` 因两个节点拿到同一地址失败过一次。
 - [x] CLU-328 / CLU-329 / TST-404 / TST-405：分片换主期间设备建连等待新 leader（上限 3 秒），非副本节点拨不通首选副本时继续问其余副本；登记之后再核对一次证书。由 CI 上 `TestDataAccessZeroReplicaCoordinatorFailover` 的一次 `Server unavailable` 引出：那次没有留下拒绝原因，本机 67 次未复现，**不能证明是同一条路径**；同类拒绝在真实分片上以固定条件复现，用例先红后绿。该用例失败时现在会打出服务端记下的原因。完整门禁（486 秒，cluster 208/208，server 313/313，整体覆盖率 87.4%）、`make sim`、Device SDK 18/18 与三进程集群验收通过。
+- [x] MQTT-167 / TST-406：CONNACK 发出之前被踢出的连接不再先发 DISCONNECT。由 TST-405 在 CI 上首跑即红引出（本机 20 次未现），固定时序后先红后绿；为原有缺陷。

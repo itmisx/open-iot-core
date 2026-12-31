@@ -746,7 +746,10 @@ func (c *conn) evict(rc reason.Code, why cluster.EvictReason) {
 	//
 	// 超时刻意比 WriteTimeout 短：这一段跑在**别人的**协程上（投递路径、
 	// 管理面踢出），不该让它为一个卡死的对端等满写超时。
-	if c.ver == packet.V5 && rc != reason.NormalDisconnection {
+	//
+	// CONNACK 还没发出时只关套接字（MQTT-167）：它必须是服务端的第一个报文，
+	// 先收到 DISCONNECT 的客户端会按协议错误处理。
+	if c.ver == packet.V5 && rc != reason.NormalDisconnection && c.acked.Load() {
 		st := c.retryState()
 		if !st.disconnectMu.TryLock() {
 			// 另一方正在写这条 DISCONNECT，它写完自己会关套接字。不等它
