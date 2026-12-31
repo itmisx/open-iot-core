@@ -138,14 +138,25 @@ func TestSessionFenceReconcileInstallsAndRestartsWithoutLogChurn(t *testing.T) {
 			t.Fatal(err)
 		}
 		r.s.wg.Wait()
-		indices := []uint64{r.s.sessionLocal.SessionAppliedIndex(uint64(16)), r.s.sessionLocal.SessionAppliedIndex(uint64(16) + 1)}
-		if err := r.s.reconcileSessionSourceFences(context.Background()); err != nil {
-			t.Fatal(err)
-		}
-		for i, old := range indices {
-			if got := r.s.sessionLocal.SessionAppliedIndex(uint64(16) + uint64(i)); got != old {
-				t.Fatal("重复安装写入新日志", old, got)
+		// 停机只是不再等过期清理的结果（CLU-326），已发起的那一条仍可能稍后
+		// 落进测量区间。取消之后不会再发起新的，所以这样的写入至多一条：第一次
+		// 量到增长时再量一次，仍增长就只能是重复安装写的。
+		grew := func() bool {
+			index := func() [2]uint64 {
+				return [2]uint64{r.s.sessionLocal.SessionAppliedIndex(16), r.s.sessionLocal.SessionAppliedIndex(17)}
 			}
+			before := index()
+			if err := r.s.reconcileSessionSourceFences(context.Background()); err != nil {
+				t.Fatal(err)
+			}
+			after := index()
+			if after != before {
+				t.Log("测量期间日志增长", before, after)
+			}
+			return after != before
+		}
+		if grew() && grew() {
+			t.Fatal("重复安装写入新日志")
 		}
 	}
 	assertNoChurn()

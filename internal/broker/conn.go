@@ -55,7 +55,7 @@ type conn struct {
 
 	// queued 是写出池的入队标记，保证同一连接不被重复入队。
 	queued atomic.Bool
-	// acked 表示 CONNACK 已经入队。
+	// acked 记 CONNACK 的进度；Load 为真表示它已经写出。
 	//
 	// 在它为真之前这条连接**不算在线**（见 deliverTo 的 MQTT-136）：
 	// register 把 clientId 索引指向本连接的时刻比 CONNACK 入队早整整一段
@@ -66,7 +66,7 @@ type conn struct {
 	// 位置挨着 queued 是为了用掉 wnext 之前那几个对齐字节：conn 结构体
 	// 正好卡在 480 B 的 size class 上限（TestConnStructBudget），放在尾部
 	// 会让它涨到 488 B，于是每条连接多占一个档。
-	acked atomic.Bool
+	acked connackState
 	// wnext 是写出池就绪队列的后继指针。
 	//
 	// 它放在连接上而不是队列里另分节点，是为了让入队零分配：唤醒发生在
@@ -149,6 +149,21 @@ type connRetryState struct {
 }
 
 const connWriteFailedMask uint32 = 1 << 31
+
+// connackState 是 CONNACK 的进度：未写、正在写、已写出。
+//
+// 「正在写」单列一档，是因为设备看到 CONNACK 早于本连接记下「已写出」。只有
+// 两档时，恰好落在中间的踢出要么抢在 CONNACK 前面发 DISCONNECT，要么把该带的
+// 原因码丢掉（MQTT-167）。大小与原来的 atomic.Bool 相同，见 TestConnStructBudget。
+type connackState struct{ v atomic.Uint32 }
+
+const (
+	connackWriting uint32 = iota + 1
+	connackSent
+)
+
+// Load 报告 CONNACK 是否已经写出，即这条连接算不算在线。
+func (s *connackState) Load() bool { return s.v.Load() == connackSent }
 
 // connClientDisconnMask 记下「客户端发了 DISCONNECT」这件事。
 //
@@ -748,8 +763,13 @@ func (c *conn) evict(rc reason.Code, why cluster.EvictReason) {
 	// 管理面踢出），不该让它为一个卡死的对端等满写超时。
 	//
 	// CONNACK 还没发出时只关套接字（MQTT-167）：它必须是服务端的第一个报文，
-	// 先收到 DISCONNECT 的客户端会按协议错误处理。
-	if c.ver == packet.V5 && rc != reason.NormalDisconnection && c.acked.Load() {
+	// 先收到 DISCONNECT 的客户端会按协议错误处理。正在写的那一刻交给读协程：
+	// 上面已经登记了原因，它写完会看到并补做（见 finishConnack）。
+	ack := c.acked.v.Load()
+	if ack == connackWriting {
+		return
+	}
+	if c.ver == packet.V5 && rc != reason.NormalDisconnection && ack == connackSent {
 		st := c.retryState()
 		if !st.disconnectMu.TryLock() {
 			// 另一方正在写这条 DISCONNECT，它写完自己会关套接字。不等它
@@ -945,6 +965,30 @@ func (c *conn) packetSizeAllowed(size int) bool {
 		return uint32(size) <= s.peerMaxPacket
 	}
 	return true
+}
+
+// finishConnack 写出成功的 CONNACK 并把连接标为在线。
+//
+// 与 evict 的分工靠先后顺序保证，不加锁：evict 先登记原因再读进度，这里先改
+// 进度再读原因，所以两边至少有一边看得到对方，踢出不会漏。
+func (c *conn) finishConnack(ack *packet.Connack) error {
+	c.acked.v.Store(connackWriting)
+	if c.closedRC.Load() != 0 {
+		return errors.New("broker: 连接在 CONNACK 之前已被断开")
+	}
+	if err := c.sendConnack(ack); err != nil {
+		return err
+	}
+	c.acked.v.Store(connackSent)
+	// 写的过程中被踢出：此刻补做，效果与刚应答完就被踢出相同。
+	if v := c.closedRC.Load() & connRCMask; v != 0 {
+		why := cluster.EvictAdministrative
+		if w := c.evictWhy.Load(); w > 0 {
+			why = cluster.EvictReason(w - 1)
+		}
+		c.evict(reason.Code(v-1), why)
+	}
+	return nil
 }
 
 // sendConnack 同步写出 CONNACK。

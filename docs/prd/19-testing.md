@@ -624,4 +624,4 @@ TST-060 至 TST-064 定下了「脚本、硬件规格、原始数据公开入库
 | TST-403 | **补转的去重与边界（CLU-327）。** 旧节点一侧：对方没有这一帧必转、重叠订阅只转一帧；稳态下对方已有的、QoS 0、旧版本的帧与补转来的帧都不转。新节点一侧：离线时入队，漏投的投递，已投过的与不再订阅的不投。入队途中会话换代：留在本节点的重新入队，搬走的补转；`TestOfflineAppendAcrossRecovery` 随之改为不靠重发也必须收到且只收到一次。 | v0.4 |
 | TST-404 | **换主期间的所有权登记（CLU-328）。** 真实分片的判据并入 `TestSelectiveSessionReplicasServeNonMemberAccessNode`：先让三个副本各明确拒绝一次，再停掉 leader，非副本节点与幸存副本的登记都须成功且任期前进。`TestClaimRetryBoundaries` 验反方向：结果不明的错误只问一次，到期返回原错误，旧连接不得顶掉更新的连接，关闭与取消立即叫醒。 | v0.4 |
 | TST-405 | **建连期间吊销证书（CLU-329）。** `TestRevocationWhileWaitingForOwnership`：认证放行后停住，吊销，再放行，须回 `Not authorized` 且不留连接；去掉核对时必红。 | v0.4 |
-| TST-406 | **CONNACK 之前被踢出（MQTT-167）。** `TestEvictBeforeConnackSendsNoDisconnect` 把踢出固定在登记之后、CONNACK 之前，设备不得收到任何报文；修复前收到 DISCONNECT。TST-405 相应接受两种正确结果：回 `Not authorized`，或直接断开。 | v0.4 |
+| TST-406 | **CONNACK 之前被踢出（MQTT-167）。** `TestEvictBeforeConnackSendsNoDisconnect` 把踢出固定在登记之后、CONNACK 之前，设备不得收到任何报文；修复前收到 DISCONNECT。`TestEvictWhileWritingConnackKeepsReason` 固定在 CONNACK 写出的过程中踢出，设备须先后收到 CONNACK 与带原因码的 DISCONNECT。TST-405 相应接受两种正确结果：回 `Not authorized`，或直接断开。 | v0.4 |

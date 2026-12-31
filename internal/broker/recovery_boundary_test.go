@@ -3,6 +3,7 @@ package broker
 import (
 	"context"
 	"errors"
+	"net"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -302,6 +303,41 @@ func TestEvictBeforeConnackSendsNoDisconnect(t *testing.T) {
 	c.send(&packet.Connect{Version: packet.V5, ClientID: []byte("client-x"), CleanStart: true})
 	if p, err := c.recv(); err == nil {
 		t.Fatalf("CONNACK 之前收到 %s", p.Type())
+	}
+	r.waitClientGone("client-x")
+}
+
+// evictOnWrite 在第一次写出完成、Write 尚未返回时执行 evict。
+type evictOnWrite struct {
+	net.Conn
+	once  sync.Once
+	evict func()
+}
+
+func (w *evictOnWrite) Write(p []byte) (int, error) {
+	n, err := w.Conn.Write(p)
+	w.once.Do(w.evict)
+	return n, err
+}
+
+// 设备已经看得到 CONNACK，而本连接还没记下「已应答」时被踢出：DISCONNECT
+// 仍须带着原因码发出，不能被当成 CONNACK 之前的踢出而省掉（MQTT-167）。
+func TestEvictWhileWritingConnackKeepsReason(t *testing.T) {
+	r := newPolicyRig(t, policyFull, nil)
+	r.b.opt.OnTakeover = func(id string) {
+		// 跑在连接自己的读协程上，此后第一次写出就是 CONNACK。
+		c := r.b.lookup(id)
+		c.nc = &evictOnWrite{Conn: c.nc, evict: func() {
+			c.evict(reason.SessionTakenOver, cluster.EvictTakenOver)
+		}}
+	}
+	c := r.dial(ConnInfo{})
+	c.send(&packet.Connect{Version: packet.V5, ClientID: []byte("client-x"), CleanStart: true})
+	if ack := c.expect(packet.CONNACK).(*packet.Connack); ack.Code != reason.Success {
+		t.Fatalf("CONNACK = %s", ack.Code)
+	}
+	if d := c.expect(packet.DISCONNECT).(*packet.Disconnect); d.Code != reason.SessionTakenOver {
+		t.Fatalf("断开原因码 = %s", d.Code)
 	}
 	r.waitClientGone("client-x")
 }

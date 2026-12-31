@@ -475,12 +475,11 @@ func (c *conn) handleConnect(ctx context.Context, cp *packet.Connect) error {
 	if c.ver == packet.V5 {
 		c.fillConnackProps(ack, assigned, clientID)
 	}
-	if err := c.sendConnack(ack); err != nil {
+	if err := c.finishConnack(ack); err != nil {
 		return err
 	}
 	// CONNACK is written before publishing the connection as online. Even an
 	// immediate recovery failure must not send DISCONNECT ahead of CONNACK.
-	c.acked.Store(true)
 	c.emitConn(events.ConnAccepted, reason.Success, "")
 
 	// 持久会话恢复后重放其订阅到路由表，重投未确认的出站消息，再下发离线队列。
