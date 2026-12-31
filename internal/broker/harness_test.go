@@ -332,6 +332,9 @@ type faultySessions struct {
 	// 撑开成确定的（TestConnackPrecedesDelivery 用它停在 CONNECT 的
 	// 会话落盘里）。默认 nil，不影响其他用例。
 	onSave atomic.Pointer[func(clientID string)]
+	// changed 记下哪些 clientId 的恢复因检查点已变而被拒。设备只看得到
+	// Server unavailable，与真的写不进去分不开，模拟靠它区分（TST-413）。
+	changed sync.Map
 }
 
 // errSessionWriteFailed 模拟复制层写不进去。
@@ -393,7 +396,11 @@ func (f *faultySessions) SaveResumed(ctx context.Context, st, expected *session.
 	if f.stale.Load() {
 		return cluster.ErrStaleEpoch
 	}
-	return f.MemStore.SaveResumed(ctx, st, expected, liveEpoch)
+	err := f.MemStore.SaveResumed(ctx, st, expected, liveEpoch)
+	if errors.Is(err, session.ErrCheckpointChanged) {
+		f.changed.Store(st.ClientID, true)
+	}
+	return err
 }
 
 // 下面三个也要包起来。

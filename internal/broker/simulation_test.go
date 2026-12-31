@@ -1,6 +1,7 @@
 package broker
 
 import (
+	"context"
 	"flag"
 	"fmt"
 	"math/rand"
@@ -243,8 +244,35 @@ func (s *sim) advanceClock() {
 
 func (s *sim) opConnect() {
 	name := s.randDevice()
-	clean := s.rnd.Intn(2) == 0
+	if err := s.connect(name, s.rnd.Intn(2) == 0); err != nil {
+		s.t.Error(err)
+	}
+}
+
+// simConnectAttempts 是一次建连里最多试几次。检查点已变只会由上一条连接的收尾
+// 造成，而收尾至多还有一次落盘；多留一次余量，再被拒就是永远连不上。
+const simConnectAttempts = 3
+
+// connect 让设备上线，返回的错误是缺陷。
+func (s *sim) connect(name string, clean bool) error {
+	for attempt := 1; ; attempt++ {
+		retry, err := s.tryConnect(name, clean)
+		if err != nil || !retry {
+			return err
+		}
+		if attempt == simConnectAttempts {
+			return fmt.Errorf("connect %s 连续 %d 次因会话检查点已变化被拒，退避重连也上不了线", name, attempt)
+		}
+		// 真实时间留给旧连接收尾，注入的时钟用来越过连接速率配额。
+		time.Sleep(20 * time.Millisecond)
+		s.r.advance(2 * time.Second)
+	}
+}
+
+// tryConnect 建连一次。retry 为真表示按设计被拒，设备应当退避后重连。
+func (s *sim) tryConnect(name string, clean bool) (retry bool, err error) {
 	prev := s.live[name]
+	s.r.sessFault.changed.Delete(name)
 
 	c := s.r.dial(certInfo(s.certOf[name], name))
 	cp := &packet.Connect{
@@ -256,31 +284,26 @@ func (s *sim) opConnect() {
 	}
 	if err := c.trySend(cp); err != nil {
 		s.logf("connect %s 写出失败 %v", name, err)
-		return
+		return false, nil
 	}
 	p, err := c.recv()
 	if err != nil {
-		s.t.Errorf("connect %s 没有收到 CONNACK: %v", name, err)
-		return
+		return false, fmt.Errorf("connect %s 没有收到 CONNACK: %w", name, err)
 	}
 	ack, ok := p.(*packet.Connack)
 	if !ok {
-		s.t.Errorf("connect %s 收到 %s，期望 CONNACK", name, p.Type())
-		return
+		return false, fmt.Errorf("connect %s 收到 %s，期望 CONNACK", name, p.Type())
 	}
 
+	_, changed := s.r.sessFault.changed.Load(name)
 	switch {
 	case ack.Code == reason.Success:
 		if s.revoked[name] {
-			s.t.Errorf("被吊销的证书竟然连上了（TST-055）：%s", name)
-			return
+			return false, fmt.Errorf("被吊销的证书竟然连上了（TST-055）：%s", name)
 		}
 		s.logf("connect %s clean=%v -> Success", name, clean)
-		// 接管：旧连接必须被服务端关掉，绝不双活（TST-050、TST-043）。
-		if prev != nil {
-			if rc := s.closedWithin(prev, testPatience); rc == nil {
-				s.t.Errorf("%s 被接管后旧连接仍然活着（TST-050）", name)
-			}
+		if err := s.takenOver(name, prev); err != nil {
+			return false, err
 		}
 		s.live[name] = c
 	case s.revoked[name] && ack.Code == reason.NotAuthorized:
@@ -288,8 +311,80 @@ func (s *sim) opConnect() {
 	case isLegalConnectRefusal(ack.Code):
 		// 配额类拒绝是合法结果，不是缺陷：连接速率配额故意收得很紧。
 		s.logf("connect %s -> %s（配额）", name, ack.Code)
+	case ack.Code == reason.ServerUnavailable && changed:
+		// 旧连接的断开落盘恰好夹在本次读会话与登记之间（TST-413）。只认存储层
+		// 确实报了这一条的：真的写不进去也回同一个原因码，那是缺陷。
+		s.logf("connect %s -> %s（会话检查点已变化，退避重连）", name, ack.Code)
+		s.t.Logf("步 %d：%s 撞上会话检查点变化，退避重连", s.curStep, name)
+		// 本次虽被拒，接管已经发生，旧连接同样必须被关掉（CLU-130）。
+		if err := s.takenOver(name, prev); err != nil {
+			return false, err
+		}
+		delete(s.live, name)
+		return true, nil
 	default:
-		s.t.Errorf("connect %s 被拒，原因码 %s 不在允许之列", name, ack.Code)
+		return false, fmt.Errorf("connect %s 被拒，原因码 %s 不在允许之列", name, ack.Code)
+	}
+	return false, nil
+}
+
+// takenOver 核对被接管的旧连接已由服务端关掉，绝不双活（TST-050、TST-043）。
+func (s *sim) takenOver(name string, prev *testClient) error {
+	if prev != nil && s.closedWithin(prev, testPatience) == nil {
+		return fmt.Errorf("%s 被接管后旧连接仍然活着（TST-050）", name)
+	}
+	return nil
+}
+
+// 模拟对「检查点已变」这种拒绝的判定（TST-413）：撞上一次、重连成功的放过；一直
+// 被拒、以及原因码相同但其实是写不进去的，都必须报出来。
+func TestSimulationCheckpointRefusal(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		races int // 有几次恢复恰好撞上旧连接的断开落盘
+		fail  bool
+		want  string
+	}{
+		{"撞上一次", 1, false, ""},
+		{"一直撞上", 1 << 20, false, "退避重连也上不了线"},
+		{"写不进去", 0, true, "不在允许之列"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := newRig(t, CertAuthenticator{}, nil)
+			s := &sim{t: t, r: r, live: map[string]*testClient{}, revoked: map[string]bool{},
+				certOf: map[string]meta.CertFingerprint{"dev-0": fp(1)}}
+			r.addCert(fp(1), "dev-0", r.addPolicy(policySim), meta.CertActive)
+			if err := s.connect("dev-0", false); err != nil {
+				t.Fatal(err)
+			}
+			_ = s.live["dev-0"].nc.Close()
+			delete(s.live, "dev-0")
+			r.waitConns(0)
+			r.advance(2 * time.Second)
+
+			left := tc.races
+			r.sessFault.armSaveHook(func(id string) {
+				st, ok, err := r.sess.Load(context.Background(), id)
+				if err != nil || !ok || left == 0 {
+					return
+				}
+				left--
+				if err := r.sess.MarkDisconnected(id, st.Epoch, st.DisconnectUnixMs+1); err != nil {
+					t.Error(err)
+				}
+			})
+			r.sessFault.armWriteFailure(tc.fail)
+			err := s.connect("dev-0", false)
+			r.sessFault.armSaveHook(nil)
+			r.sessFault.armWriteFailure(false)
+			if tc.want == "" {
+				if err != nil || s.live["dev-0"] == nil || left != 0 {
+					t.Fatalf("err=%v 在线=%v 未触发=%d", err, s.live["dev-0"] != nil, left)
+				}
+			} else if err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("err=%v，期望含 %q", err, tc.want)
+			}
+		})
 	}
 }
 

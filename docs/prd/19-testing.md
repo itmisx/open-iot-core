@@ -631,3 +631,4 @@ TST-060 至 TST-064 定下了「脚本、硬件规格、原始数据公开入库
 | TST-410 | **重发不断开设备（MQTT-168）。** `TestRetransmissionDoesNotEvictSubscriber`：出站队列压到 4 深，20 条未确认，重连重投；再按住写出池让重传定时器连续到点三轮。连接须保持，之后每条都补到且次序不变；修复前收到 DISCONNECT。`TestNodeDrainHandsOffOfflineSubscriptions` 失败时打出服务端的断开原因码。 | v0.4 |
 | TST-411 | **对端处理得慢时转发不重复、不停住（CLU-331）。** `TestMeshSlowBatchIsProcessedOnce`：问答期限压到 100 毫秒，对端处理一批要 1 秒，期间再转发一帧；两帧须各处理一次且队列清空。修复前同一帧被反复处理，10 秒内清不空。 | v0.4 |
 | TST-412 | **失去服务许可期间转来的消息不丢（CLU-332）。** `TestRemoteFramesAreRefusedWithoutPermission`：无许可时一帧不收；第二帧入队途中失去多数派与许可，停在那一帧；恢复后离线队列恰为三条且有序。`TestMeshRefusedBatchResumes`：真实 TLS 上对端中途拒收三次，每帧各处理一次、次序不变。`TestLateMeshBoundAfterGroupStarts` 验证装配处把拒收回给发送方。 | v0.4 |
+| TST-413 | **模拟认得「会话检查点已变化」这种按设计的拒绝，但不放过真的存储失败。** 旧连接的断开落盘夹在新连接读会话与登记之间时，CONNECT 回 `Server unavailable` 让设备重试，写不进去时回的也是它。模拟只在存储层对该设备确实报了检查点已变时才当作合法，并要求旧连接已被关掉、退避重连在三次之内上线；其余一律报错。`TestSimulationCheckpointRefusal` 覆盖撞上一次、一直撞上、写不进去三种。 | v0.4 |
