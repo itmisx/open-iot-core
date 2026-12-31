@@ -200,7 +200,7 @@ func (c *conn) handleConnect(ctx context.Context, cp *packet.Connect) error {
 	c.aux.stages.ownerClaimMS = msSince(claimStart)
 	if err != nil {
 		return c.rejectConnect(events.ConnAuthFailed, reason.ServerUnavailable,
-			"无法取得会话所有权")
+			"无法取得会话所有权："+err.Error())
 	}
 	c.epoch = epoch
 
@@ -451,6 +451,17 @@ func (c *conn) handleConnect(ctx context.Context, cp *packet.Connect) error {
 
 	if prev != nil && prev != c {
 		prev.evict(reason.SessionTakenOver, cluster.EvictTakenOver)
+	}
+	// 证书须按最新视图再核对一次。吊销只踢已登记的连接（kickByCert），
+	// 而认证之后要等所有权，分片换主时可达数秒（CLU-328）；这期间的吊销
+	// 找不到本连接，不核对它就会一直在线。放在登记之后才没有空档：吊销
+	// 要么看得到这条连接，要么已经反映在这里读到的视图里。
+	if c.princ.HasFP {
+		cert, ok := c.b.opt.Meta.View().Cert(c.princ.CertFP)
+		if !ok || !cert.Status.CanConnect() {
+			return c.rejectConnect(events.ConnAuthFailed, reason.NotAuthorized,
+				"证书在建连期间已失效")
+		}
 	}
 	// 通知其他节点：这个 clientId 归本节点了。
 	//

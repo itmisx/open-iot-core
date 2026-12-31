@@ -9,7 +9,9 @@ import (
 	"time"
 
 	"github.com/itmisx/open-iot-core/internal/cluster"
+	"github.com/itmisx/open-iot-core/internal/meta"
 	"github.com/itmisx/open-iot-core/internal/mqtt/packet"
+	"github.com/itmisx/open-iot-core/internal/mqtt/reason"
 	"github.com/itmisx/open-iot-core/internal/quota"
 	"github.com/itmisx/open-iot-core/internal/router"
 	"github.com/itmisx/open-iot-core/internal/session"
@@ -245,4 +247,41 @@ func TestOfflineAdmissionForRemoteOwner(t *testing.T) {
 	if r.b.enqueueOffline(ref, msg, nil) {
 		t.Fatal("过时的本地路由不该往已在别处上线的会话追加")
 	}
+}
+
+// parkAuth 在认证已经放行、尚未返回时停住，等同于 CONNECT 停在后面的等待里。
+type parkAuth struct {
+	Authenticator
+	entered, release chan struct{}
+}
+
+func (a *parkAuth) Authenticate(v *meta.View, info ConnInfo, id string, user, pass []byte) (Principal, reason.Code) {
+	p, rc := a.Authenticator.Authenticate(v, info, id, user, pass)
+	close(a.entered)
+	<-a.release
+	return p, rc
+}
+
+// 等所有权期间证书被吊销：吊销只踢已登记的连接，此刻还没有登记，
+// 所以建连自己必须再核对一次，否则设备会凭已吊销的证书一直在线（CLU-329）。
+func TestRevocationWhileWaitingForOwnership(t *testing.T) {
+	park := &parkAuth{Authenticator: CertAuthenticator{},
+		entered: make(chan struct{}), release: make(chan struct{})}
+	r := newRig(t, park, nil)
+	ps := r.addPolicy(policyFull)
+	fp := meta.CertFingerprint{3, 2, 9}
+	r.addCert(fp, "thing-a", ps, meta.CertActive)
+	var once sync.Once
+	release := func() { once.Do(func() { close(park.release) }) }
+	t.Cleanup(release)
+
+	c := r.dial(ConnInfo{HasCert: true, CertFP: fp})
+	c.send(&packet.Connect{Version: packet.V5, ClientID: []byte("client-x"), Props: durableResumeProps()})
+	<-park.entered
+	r.revoke(fp, "thing-a", ps, "test")
+	release()
+	if ack := c.expect(packet.CONNACK).(*packet.Connack); ack.Code != reason.NotAuthorized {
+		t.Fatalf("证书已吊销仍得到 %s", ack.Code)
+	}
+	r.waitClientGone("client-x")
 }

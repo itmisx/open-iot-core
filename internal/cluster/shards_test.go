@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -809,6 +810,52 @@ func TestSelectiveSessionReplicasServeNonMemberAccessNode(t *testing.T) {
 	epoch, err := owners[access].Claim(context.Background(), clientID, access)
 	if err != nil || !epoch.Valid() {
 		t.Fatalf("非副本 ownership Claim = %d, %v", epoch, err)
+	}
+
+	// 换主空档（CLU-328）。先让三个副本各明确拒绝一次：没有发放过任何
+	// epoch，非副本节点须等一等再问，而不是把设备拒掉。
+	var refused atomic.Int32
+	for _, replica := range members {
+		groups[shards[access].replicaNode[replica]].SetOwnershipIngressGuard(
+			func(_ NodeID, apply func()) error {
+				if refused.Add(1) <= int32(len(members)) {
+					return ErrNotLeader
+				}
+				apply()
+				return nil
+			})
+	}
+	next, err := owners[access].Claim(context.Background(), clientID, access)
+	if err != nil || next <= epoch {
+		t.Fatalf("全部副本暂时都不是 leader 时 Claim = %d, %v", next, err)
+	}
+
+	// 再真的停掉 leader：拨不通它的请求确定没有送达，须继续问其余副本，
+	// 直到新 leader 选出。非副本节点与幸存的副本都要成立。
+	dead := shards[access].replicaNode[target]
+	_ = owners[dead].Close()
+	_ = shards[dead].Close()
+	_ = groups[dead].Close()
+	survivor := shards[access].replicaNode[preferred]
+	results := make(chan error, 2)
+	for _, id := range []NodeID{access, survivor} {
+		// 池里通向死节点的旧连接写出后才失败，属于结果不明，不在此列。
+		groups[id].pool.drop(dead)
+		go func(id NodeID) {
+			ep, err := owners[id].Claim(context.Background(), clientID, id)
+			if err == nil && ep.Term() <= next.Term() {
+				err = fmt.Errorf("换主后任期没有前进: %d -> %d", next.Term(), ep.Term())
+			}
+			if err != nil {
+				err = fmt.Errorf("节点 %s: %w", id, err)
+			}
+			results <- err
+		}(id)
+	}
+	for i := 0; i < cap(results); i++ {
+		if err := <-results; err != nil {
+			t.Errorf("leader 停掉后 Claim 失败: %v", err)
+		}
 	}
 }
 

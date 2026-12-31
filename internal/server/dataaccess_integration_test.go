@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/itmisx/open-iot-core/internal/cluster"
+	"github.com/itmisx/open-iot-core/internal/events"
 	"github.com/itmisx/open-iot-core/internal/mqtt/packet"
 	"github.com/itmisx/open-iot-core/internal/mqtt/reason"
 	"github.com/itmisx/open-iot-core/internal/shadow"
@@ -135,6 +136,11 @@ func testDataAccessZeroReplicaMQTT(t *testing.T, automatic, downgrade bool, faul
 	pubCert := issue("zero-access-publisher")
 	connect := func(present bool) *mqttClient {
 		t.Helper()
+		// CONNACK 只有原因码，几种拒绝都是 Server unavailable；失败时把
+		// 服务端记下的原因一并打出来，否则偶发失败无从归因。
+		rejected, stop := remote.s.bus.Subscribe(events.Filter{
+			Kinds: events.KindConn.Mask(), ClientID: "zero-access-device"}, 8)
+		defer stop()
 		c, err := remote.dial(&cert)
 		if err != nil {
 			t.Fatal(err)
@@ -145,7 +151,13 @@ func testDataAccessZeroReplicaMQTT(t *testing.T, automatic, downgrade bool, faul
 		c.send(&packet.Connect{Version: packet.V5, ClientID: []byte("zero-access-device"), Props: props})
 		ack := c.expect(packet.CONNACK).(*packet.Connack)
 		if ack.Code != reason.Success || ack.SessionPresent != present {
-			t.Fatal("远端持久会话连接失败", ack)
+			why := "没有收到连接事件"
+			select {
+			case ev := <-rejected:
+				why = ev.Conn.ReasonText
+			case <-time.After(time.Second):
+			}
+			t.Fatal("远端持久会话连接失败", ack, why)
 		}
 		return c
 	}

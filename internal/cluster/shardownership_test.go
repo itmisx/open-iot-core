@@ -2,6 +2,7 @@ package cluster
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"strings"
@@ -298,6 +299,7 @@ func TestShardOwnershipCloseUnblocksPendingClaims(t *testing.T) {
 		state:  make(map[uint64]*ownershipShardState),
 		events: make(chan Eviction, 1),
 		batch:  map[uint64]*ownershipClaimLane{shardSessionBase: lane},
+		stop:   make(chan struct{}),
 	}
 	g.ownership = o
 
@@ -323,6 +325,101 @@ func TestShardOwnershipCloseUnblocksPendingClaims(t *testing.T) {
 	if g.ownership != nil {
 		t.Fatal("Close 后 TLSGroup 仍暴露所有权服务")
 	}
+}
+
+// 等新 leader 的重试边界（CLU-328）。重试只在能证明没有发放过 epoch 时
+// 才安全；真实分片与真实换主的判据在
+// TestSelectiveSessionReplicasServeNonMemberAccessNode。
+func TestClaimRetryBoundaries(t *testing.T) {
+	newOwner := func(wait time.Duration) *ShardOwnership {
+		return &ShardOwnership{
+			group: &TLSGroup{}, events: make(chan Eviction, 1),
+			stop: make(chan struct{}), leaderWait: wait, claiming: make(map[string]claimTurn),
+		}
+	}
+	ctx := context.Background()
+
+	t.Run("明确未发放才重试", func(t *testing.T) {
+		for _, c := range []struct {
+			err   error
+			calls int
+		}{
+			{ErrNotLeader, 3}, {ErrRequestUnsent, 3},
+			{ErrNoQuorum, 1}, {ErrClosed, 1}, {errors.New("source fenced"), 1},
+		} {
+			o, calls := newOwner(time.Minute), 0
+			err := o.retryUntilLeader(ctx, "dev", func() error {
+				if calls++; calls < 3 {
+					return c.err
+				}
+				return nil
+			})
+			if calls != c.calls || (err == nil) != (c.calls == 3) {
+				t.Errorf("%v: 调用 %d 次、返回 %v，期望调用 %d 次", c.err, calls, err, c.calls)
+			}
+			if len(o.claiming) != 0 {
+				t.Errorf("%v: 结束后仍留有登记记录", c.err)
+			}
+		}
+	})
+
+	t.Run("到期返回原错误", func(t *testing.T) {
+		err := newOwner(50*time.Millisecond).retryUntilLeader(ctx, "dev",
+			func() error { return ErrNotLeader })
+		if !errors.Is(err, ErrNotLeader) {
+			t.Fatalf("到期返回 %v", err)
+		}
+	})
+
+	// waiting 起一次一直等不到 leader 的 Claim，确认它已经开始才返回。
+	waiting := func(ctx context.Context, o *ShardOwnership) <-chan error {
+		started, done := make(chan struct{}), make(chan error, 1)
+		var once sync.Once
+		go func() {
+			done <- o.retryUntilLeader(ctx, "dev", func() error {
+				once.Do(func() { close(started) })
+				return ErrNotLeader
+			})
+		}()
+		<-started
+		return done
+	}
+	expect := func(t *testing.T, done <-chan error, want error) {
+		t.Helper()
+		select {
+		case err := <-done:
+			if !errors.Is(err, want) {
+				t.Fatalf("返回 %v，期望 %v", err, want)
+			}
+		case <-time.After(10 * time.Second):
+			t.Fatal("等待没有结束")
+		}
+	}
+
+	t.Run("旧连接不得顶掉更新的连接", func(t *testing.T) {
+		o := newOwner(time.Minute)
+		old := waiting(ctx, o)
+		if err := o.retryUntilLeader(ctx, "dev", func() error { return nil }); err != nil {
+			t.Fatal(err)
+		}
+		expect(t, old, errClaimSuperseded)
+		if len(o.claiming) != 0 {
+			t.Fatal("结束后仍留有登记记录")
+		}
+	})
+	t.Run("关闭与取消立即叫醒", func(t *testing.T) {
+		o := newOwner(time.Minute)
+		done := waiting(ctx, o)
+		if err := o.Close(); err != nil {
+			t.Fatal(err)
+		}
+		expect(t, done, ErrClosed)
+
+		cctx, cancel := context.WithCancel(ctx)
+		done = waiting(cctx, newOwner(time.Minute))
+		cancel()
+		expect(t, done, context.Canceled)
+	})
 }
 
 func ownershipTestRequest(id string, queued time.Time) *ownershipClaimRequest {

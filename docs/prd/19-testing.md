@@ -622,3 +622,5 @@ TST-060 至 TST-064 定下了「脚本、硬件规格、原始数据公开入库
 | TST-401 | **关闭不被过期清理拖住（CLU-326）。** `TestReplicatedExpireStopsWaitingOnCancel`：提案停住不返回时取消，清理须立即返回，且不再提交后面的分片。真实判据是 `TestAutomaticMetadataVoterRecoversCommittedPendingIntent` 的收尾，它在并行运行中因此超过 15 秒的退出期限一次。 | v0.4 |
 | TST-402 | **在途消息跨节点重连不丢（CLU-327）。** 真实判据并入 `TestNodeDrainHandsOffOfflineSubscriptions`：把发往旧接入节点的帧拦在收帧入口，设备在另一节点恢复会话后再放行，设备必须收到；新接入节点上另有同主题订阅者（它收到过这一帧）时同样成立。修复前三次运行全部丢失，再次重连也收不到。 | v0.4 |
 | TST-403 | **补转的去重与边界（CLU-327）。** 旧节点一侧：对方没有这一帧必转、重叠订阅只转一帧；稳态下对方已有的、QoS 0、旧版本的帧与补转来的帧都不转。新节点一侧：离线时入队，漏投的投递，已投过的与不再订阅的不投。入队途中会话换代：留在本节点的重新入队，搬走的补转；`TestOfflineAppendAcrossRecovery` 随之改为不靠重发也必须收到且只收到一次。 | v0.4 |
+| TST-404 | **换主期间的所有权登记（CLU-328）。** 真实分片的判据并入 `TestSelectiveSessionReplicasServeNonMemberAccessNode`：先让三个副本各明确拒绝一次，再停掉 leader，非副本节点与幸存副本的登记都须成功且任期前进。`TestClaimRetryBoundaries` 验反方向：结果不明的错误只问一次，到期返回原错误，旧连接不得顶掉更新的连接，关闭与取消立即叫醒。 | v0.4 |
+| TST-405 | **建连期间吊销证书（CLU-329）。** `TestRevocationWhileWaitingForOwnership`：认证放行后停住，吊销，再放行，须回 `Not authorized` 且不留连接；去掉核对时必红。 | v0.4 |

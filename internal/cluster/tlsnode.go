@@ -1010,10 +1010,13 @@ func (g *TLSGroup) forwardShardAt(to NodeID, addr string, shard uint64, data []b
 }
 
 func (g *TLSGroup) forwardOwnership(to NodeID, own wireOwnership) (wireResp, error) {
-	resp, ok := g.roundTrip(to, wireMsg{
+	resp, ok, sent := g.roundTripTracked(to, wireMsg{
 		Kind: wireOwnershipKind, From: string(g.id), Ownership: &own,
 	})
 	if !ok {
+		if !sent {
+			return wireResp{}, ErrRequestUnsent
+		}
 		return wireResp{}, ErrNoQuorum
 	}
 	if err := errFromWire(resp); err != nil {

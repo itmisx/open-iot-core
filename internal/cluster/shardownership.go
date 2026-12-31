@@ -211,11 +211,28 @@ type ShardOwnership struct {
 	// Claim 入队，并把尚未发出的请求全部唤醒；否则关闭恰好撞上 200us
 	// 合批窗口时，CONNECT 协程会永远等在 req.done 上。
 	batchClosed bool
+	// stop 在 Close 时关闭，叫醒正在等新 leader 的 Claim。
+	stop chan struct{}
+	// leaderWait 是等新 leader 的总时长，见 ownershipLeaderWait。
+	leaderWait time.Duration
+	// claiming 只记进行中的 Claim，见 claimTurn。
+	claimingMu sync.Mutex
+	claiming   map[string]claimTurn
 	// 累计值用原子读取，不让管理面抓取干扰 CONNECT 合批锁。
 	remoteClaims       atomic.Uint64
 	remoteBatches      atomic.Uint64
 	remoteErrors       atomic.Uint64
 	remoteBackpressure atomic.Uint64
+}
+
+// claimTurn 记同一 clientId 在本节点上最新一次 Claim 的序号与进行中的次数。
+//
+// 等新 leader 期间设备可能已经放弃这条连接、另建了一条。旧的那次若等完
+// 再登记，会拿到更大的 epoch，反而把设备正在用的新连接顶掉；所以有了
+// 更新的 Claim 之后，旧的不再重试。
+type claimTurn struct {
+	latest uint64
+	active int
 }
 
 type ownershipClaimRequest struct {
@@ -292,7 +309,25 @@ const (
 	ownershipClaimMaxWait         = time.Millisecond
 	ownershipClaimRequestCacheMax = 4096
 	ownershipClaimSliceCacheMax   = 4096
+
+	// 分片没有 leader 时 CONNECT 最多等多久（CLU-328）。选举超时恒为
+	// 1 秒，随机化后 1 至 2 秒，3 秒容得下 leader 宕机后的一轮选举；
+	// 再长就接近设备等 CONNACK 的常见期限，不如早点拒绝让它退避重连。
+	ownershipLeaderWait = 3 * time.Second
+	// 重试间隔逐次加倍。换届通常几十毫秒，先问得密；真要等选举时，
+	// 重连风暴里每条连接都按最短间隔问三个副本会压垮幸存者。
+	ownershipRetryMin = 10 * time.Millisecond
+	ownershipRetryMax = 200 * time.Millisecond
 )
+
+var errClaimSuperseded = errors.New("cluster: 同一 clientId 已有更新的连接在登记")
+
+// claimNotGranted 报告这次失败能否证明没有发放过 epoch：对端明确答
+// “不是 leader”，或请求根本没有写出去。只有这两种可以换目标或稍后重试；
+// 超时与连接中断可能是应答丢失，不在此列。
+func claimNotGranted(err error) bool {
+	return errors.Is(err, ErrNotLeader) || errors.Is(err, ErrRequestUnsent)
+}
 
 func NewShardOwnership(group *TLSGroup, shards *ShardGroup, evictBuf int) (*ShardOwnership, error) {
 	if group == nil || shards == nil {
@@ -305,6 +340,8 @@ func NewShardOwnership(group *TLSGroup, shards *ShardGroup, evictBuf int) (*Shar
 		self: group.id, shards: shards, group: group,
 		state: make(map[uint64]*ownershipShardState), events: make(chan Eviction, evictBuf),
 		batch: make(map[uint64]*ownershipClaimLane),
+		stop:  make(chan struct{}), leaderWait: ownershipLeaderWait,
+		claiming: make(map[string]claimTurn),
 	}
 	group.ownershipMu.Lock()
 	if group.ownership != nil {
@@ -348,18 +385,22 @@ func (o *ShardOwnership) Claim(ctx context.Context, clientID string, node NodeID
 	if clientID == "" || node == "" {
 		return ZeroEpoch, errors.New("cluster: 所有权缺少 clientId 或节点")
 	}
-	shard, leader, local, err := o.route(clientID)
-	if err != nil {
-		return ZeroEpoch, err
-	}
 	var ep Epoch
 	var prev ownerRec
 	var had bool
-	if local {
-		ep, prev, had, err = o.claimLocal(shard, clientID, node)
-	} else {
-		ep, prev, had, err = o.claimRemote(ctx, shard, leader, clientID, node)
-	}
+	err := o.retryUntilLeader(ctx, clientID, func() error {
+		// 每次重新寻址：等待期间 leader 与副本布局都可能已经变化。
+		shard, leader, local, err := o.route(clientID)
+		if err != nil {
+			return err
+		}
+		if local {
+			ep, prev, had, err = o.claimLocal(shard, clientID, node)
+		} else {
+			ep, prev, had, err = o.claimRemote(ctx, shard, leader, clientID, node)
+		}
+		return err
+	})
 	if err != nil {
 		return ZeroEpoch, err
 	}
@@ -367,6 +408,59 @@ func (o *ShardOwnership) Claim(ctx context.Context, clientID string, node NodeID
 		o.evictPrevious(clientID, prev, ep, node)
 	}
 	return ep, nil
+}
+
+// retryUntilLeader 执行一次 Claim；失败且能证明没有发放过 epoch 时，在
+// leaderWait 内重试（CLU-328）。正常路径只多一次小锁，不建定时器。
+func (o *ShardOwnership) retryUntilLeader(ctx context.Context, clientID string, claim func() error) error {
+	o.claimingMu.Lock()
+	turn := o.claiming[clientID]
+	turn.latest++
+	turn.active++
+	mine := turn.latest
+	o.claiming[clientID] = turn
+	o.claimingMu.Unlock()
+	defer func() {
+		o.claimingMu.Lock()
+		turn := o.claiming[clientID]
+		if turn.active--; turn.active == 0 {
+			delete(o.claiming, clientID)
+		} else {
+			o.claiming[clientID] = turn
+		}
+		o.claimingMu.Unlock()
+	}()
+
+	err := claim()
+	if err == nil || !claimNotGranted(err) {
+		return err
+	}
+	deadline := time.NewTimer(o.leaderWait)
+	defer deadline.Stop()
+	for delay := ownershipRetryMin; ; delay = min(delay*2, ownershipRetryMax) {
+		wait := time.NewTimer(delay)
+		select {
+		case <-wait.C:
+		case <-deadline.C:
+			wait.Stop()
+			return err
+		case <-ctx.Done():
+			wait.Stop()
+			return ctx.Err()
+		case <-o.stop:
+			wait.Stop()
+			return ErrClosed
+		}
+		o.claimingMu.Lock()
+		superseded := o.claiming[clientID].latest != mine
+		o.claimingMu.Unlock()
+		if superseded {
+			return errClaimSuperseded
+		}
+		if err = claim(); err == nil || !claimNotGranted(err) {
+			return err
+		}
+	}
 }
 
 func (o *ShardOwnership) claimRemote(ctx context.Context, shard uint64, leader NodeID, clientID string, node NodeID) (Epoch, ownerRec, bool, error) {
@@ -532,7 +626,13 @@ func (o *ShardOwnership) finishClaimBatch(lane *ownershipClaimLane, leader NodeI
 		results, err = o.group.forwardOwnershipClaimBatch(target, batch.claims)
 		o.remoteBatches.Add(1)
 		if err != nil {
-			// 连接失败可能是应答丢失，绝不能换目标重放 Claim。
+			if claimNotGranted(err) {
+				// 拨不通，或对端的所有权服务还没起来（刚重启）。首选
+				// 副本宕机时停在这里，会让经本节点接入、归该分片的设备
+				// 在它恢复之前全部连不上。
+				continue
+			}
+			// 写出之后才失败可能是应答丢失，绝不能换目标重放 Claim。
 			break
 		}
 		if !ownershipBatchNotLeader(results) {
@@ -702,7 +802,7 @@ func (o *ShardOwnership) Release(_ context.Context, clientID string, e Epoch) er
 				return nil
 			}
 			lastErr = err
-			if !errors.Is(err, ErrNotLeader) {
+			if !claimNotGranted(err) {
 				return err
 			}
 		}
@@ -879,6 +979,7 @@ func (o *ShardOwnership) Close() error {
 		return nil
 	}
 	o.closed = true
+	close(o.stop)
 	close(o.events)
 	o.mu.Unlock()
 
