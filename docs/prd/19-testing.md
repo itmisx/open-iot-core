@@ -628,3 +628,4 @@ TST-060 至 TST-064 定下了「脚本、硬件规格、原始数据公开入库
 | TST-407 | **CI 把门禁分到多台机器同时跑，内容与 `make gate` 相同。** server 分四份、cluster 一份、其余检查一台，每台内部仍一条接一条，用例、期限与门槛都不变：几套集群叠在同一块真实磁盘上会随机超时，所以加机器不加并发。分份只依据用例清单的顺序，不依据耗时记录，后者各台机器可能不同。最后一台 `gate` 汇总：各份通过的用例合起来须恰好等于完整清单，漏跑、重复、缺一份或清单不一致都须失败，再合并覆盖率判门槛；前面任何一台失败时它必须是红的，不得是跳过。一份失败不取消其余各份。 | v0.4 |
 | TST-408 | **缩到单副本后新成员仍追得上（CLU-330）。** `TestNonVotingCatchesUpAfterShrinkWithPendingRead` 在真实 Raft 上扣下心跳应答，使删除投票成员时恰有一笔读未确认，且新成员先加入、后启动；修复前 30 秒内追不上。`TestLearnerStallIgnoresUnreachablePeer` 验反方向：对端宕机、刚恢复、心跳正常时都不得判定停住。数据分片的重启并入 `TestSessionShardsAreIndependentLogs`：命令不丢不重，身份不符或已关闭时拒绝。 | v0.4 |
 | TST-409 | **CI 分份失败时留下失败用例的完整日志。** 控制台只打印末尾若干行，查 CLU-330 时缺的正是前面那一段。日志只在失败时上传。 | v0.4 |
+| TST-410 | **重发不断开设备（MQTT-168）。** `TestRetransmissionDoesNotEvictSubscriber`：出站队列压到 4 深，20 条未确认，重连重投；再按住写出池让重传定时器连续到点三轮。连接须保持，之后每条都补到且次序不变；修复前收到 DISCONNECT。`TestNodeDrainHandsOffOfflineSubscriptions` 失败时打出服务端的断开原因码。 | v0.4 |

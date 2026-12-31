@@ -260,6 +260,10 @@ func (c *conn) resumePendingInflight() {
 			c.undoInflight(m.PacketID)
 			continue
 		}
+		if c.outboundBacklogged() {
+			s.pending.Store(true)
+			return
+		}
 		// 占到的额度要与「真的发出去了」一一对应，理由与判据见
 		// redeliverInflight 里同一处的说明。
 		acquired := false
@@ -304,7 +308,25 @@ func (c *conn) queueDrainBlocked() bool {
 	if c.rt.OutboundLen() >= c.b.opt.OutboundBuffer && c.rt.InflightLen() > 0 {
 		return true
 	}
+	// 在途表里还有没补发完的就不推新的，否则新消息会排到旧消息前面。
+	if s := c.retryState(); s.pending.Load() && s.anySent() {
+		return true
+	}
 	return c.sendWindowFull()
+}
+
+// outboundBacklogged 报告重发在途消息时是否应当先停下。
+//
+// 与 queueDrainBlocked 同一个理由，也同样要求**已经发出过**至少一条：停下之后
+// 靠它的确认把剩下的叫起来，一条都没发出去就停等于停死。
+func (c *conn) outboundBacklogged() bool {
+	return c.rt.OutboundLen() >= c.b.opt.OutboundBuffer && c.retryState().anySent()
+}
+
+func (s *connRetryState) anySent() bool {
+	s.flowMu.Lock()
+	defer s.flowMu.Unlock()
+	return len(s.sent) > 0
 }
 
 // sendWindowFull 只管接收窗口与在途额度这两条由确认解开的判据。

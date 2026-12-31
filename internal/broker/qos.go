@@ -176,6 +176,10 @@ func (c *conn) redeliverInflight() {
 		if alreadySent {
 			continue
 		}
+		if c.outboundBacklogged() {
+			retry.pending.Store(true)
+			return
+		}
 		// 占到的那一份额度必须与「真的发出去了」一一对应。
 		//
 		// 下面两处失败都会跳过这一条，而额度是按 clientId 计的：漏还一份
@@ -268,6 +272,13 @@ func (c *conn) retryInflightLocked(id uint16) bool {
 	if m.ExpiryUnixMs != 0 && now >= m.ExpiryUnixMs {
 		c.undoInflight(id)
 		return true
+	}
+	if c.outboundBacklogged() {
+		// 前面的还没写出去，再塞一份既不会更早到达，又会灌满队列而把设备
+		// 当慢订阅者断开（MQTT-168）。这次不算重传，按原间隔再来；真的不收
+		// 数据的连接由写超时断开。
+		c.armRetry(id)
+		return false
 	}
 	m.Dup = true
 	c.resend(m)

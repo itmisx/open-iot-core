@@ -380,6 +380,8 @@ func TestNodeDrainHandsOffOfflineSubscriptions(t *testing.T) {
 			if p, ok := m.(*packet.Publish); ok {
 				got[string(p.Payload)] = true
 				c.send(&packet.Ack{Kind: packet.PUBACK, PacketID: p.PacketID})
+			} else if p, ok := m.(*packet.Disconnect); ok {
+				t.Errorf("%s 在 %s 被服务端断开，原因码 0x%02x", d.id, time.Now().Format("05.000"), byte(p.Code))
 			}
 		}
 		// 趁多数派还在就断开并等检查点落盘（落盘先于关套接字）。留着连接的话，

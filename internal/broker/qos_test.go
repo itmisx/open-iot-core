@@ -2,6 +2,7 @@ package broker
 
 import (
 	"context"
+	"fmt"
 	"testing"
 	"time"
 
@@ -367,4 +368,71 @@ func TestQoS2RetryResendsPubrel(t *testing.T) {
 	waitInflight(t, r, "sub", 0)
 	r.advance(2 * time.Second)
 	sub.expectNothing(300 * time.Millisecond)
+}
+
+// 重传与重连重投都不得把出站队列灌满，再把设备当慢订阅者断开（MQTT-168）。
+//
+// 确认要等会话落盘，磁盘或共识一慢，几十条在途消息的重传定时器会同时到点；重连
+// 时整张在途表也是一次投完。两者都是服务端自己灌的，设备并没有不收。写出池快慢
+// 决定是否撞上，所以重传那一段按住它，让队列只进不出，时序因此固定。
+func TestRetransmissionDoesNotEvictSubscriber(t *testing.T) {
+	const total, depth = 20, 4
+	r := newPolicyRig(t, policyFull, nil)
+	sub := r.dial(ConnInfo{})
+	sub.connect("sub", false)
+	sub.subscribe("t/burst", packet.QoS1)
+	pub := r.dial(ConnInfo{})
+	pub.connect("pub", true)
+	for i := range total {
+		pub.publish("t/burst", fmt.Sprint(i), packet.QoS1, false)
+		recvPublish(sub) // 收下但不确认，全部留在在途表里
+	}
+	assertInflight(t, r, "sub", total)
+
+	// 重连之后每条连接的出站队列只有 depth 深，而要重投 total 条。
+	dropConn(r, sub, 1)
+	r.b.opt.OutboundBuffer = depth
+	r.clk.advance(2 * time.Second)
+	sub = r.dial(ConnInfo{})
+	sub.connect("sub", false)
+	var first []*packet.Publish
+	for range depth {
+		first = append(first, recvPublish(sub))
+	}
+
+	// 已发出的几条同时到点重传，此时队列一条也写不出去。
+	c := r.b.lookup("sub")
+	if c == nil {
+		t.Fatal("重连重投时被断开")
+	}
+	c.queued.Store(true)
+	for range 3 {
+		r.advance(10 * time.Second)
+	}
+	if r.b.lookup("sub") != c || c.closedRC.Load() != 0 {
+		t.Fatal("重传灌满出站队列之后，设备被当成慢订阅者断开")
+	}
+	c.queued.Store(false)
+	r.b.writer.wake(c)
+
+	// 之后照常确认，每一条都要补到，且首次出现的顺序不变。
+	want := 0
+	seen := map[string]bool{}
+	take := func(p *packet.Publish) {
+		if !seen[string(p.Payload)] {
+			if string(p.Payload) != fmt.Sprint(want) {
+				t.Fatalf("第 %d 条收到 %q，次序乱了", want, p.Payload)
+			}
+			seen[string(p.Payload)] = true
+			want++
+		}
+		sub.send(&packet.Ack{Kind: packet.PUBACK, PacketID: p.PacketID})
+	}
+	for _, p := range first {
+		take(p)
+	}
+	for want < total {
+		take(recvPublish(sub))
+	}
+	waitInflight(t, r, "sub", 0)
 }
