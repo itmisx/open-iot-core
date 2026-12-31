@@ -97,6 +97,14 @@ func TestReleaseWorkflowWiring(t *testing.T) {
 			requirePath(t, root, e.Name(), m[1], "它是构建镜像的唯一输入")
 		}
 
+		// 调用的本仓库 workflow 要存在且允许被调用。
+		for _, m := range reLocalWorkflow.FindAllStringSubmatch(wiring, -1) {
+			called, err := os.ReadFile(filepath.Join(root, m[1]))
+			if err != nil || !reWorkflowCall.MatchString(stripYAMLComments(string(called))) {
+				t.Errorf("%s 调用了 %s，而它不存在或没有声明 workflow_call：打 tag 时整个流程起不来", e.Name(), m[1])
+			}
+		}
+
 		// 第 4 条：make 目标与 go 包。
 		for _, m := range reMakeTarget.FindAllStringSubmatch(wiring, -1) {
 			if !targets[m[1]] {
@@ -118,7 +126,57 @@ func TestReleaseWorkflowWiring(t *testing.T) {
 	}
 }
 
+// 发布必须等完整门禁（TST-414）。少一个 needs 没有任何现象：镜像照样推出去，只是
+// 不再有人保证它过了门禁。
+func TestReleaseWaitsForGate(t *testing.T) {
+	root := filepath.Dir(filepath.Dir(prdDir(t)))
+	read := func(name string) map[string]string {
+		b, err := os.ReadFile(filepath.Join(root, ".github", "workflows", name))
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, jobs, ok := strings.Cut(stripYAMLComments(string(b)), "\njobs:\n")
+		if !ok {
+			t.Fatalf("%s 里找不到 jobs", name)
+		}
+		out := map[string]string{}
+		at := reJobName.FindAllStringSubmatchIndex(jobs, -1)
+		for i, m := range at {
+			end := len(jobs)
+			if i+1 < len(at) {
+				end = at[i+1][0]
+			}
+			out[jobs[m[2]:m[3]]] = jobs[m[1]:end]
+		}
+		return out
+	}
+	release := read("release.yml")
+	if !strings.Contains(release["gate"], "\n    uses: ./.github/workflows/ci.yml\n") {
+		t.Error("release.yml 的 gate 没有调用 ci.yml：发布前跑的不再是合并时那份检查")
+	}
+	if len(release) < 3 {
+		t.Fatalf("release.yml 只解析出 %d 个任务", len(release))
+	}
+	for name, body := range release {
+		if name != "gate" && !strings.Contains(body, "\n    needs: gate\n") {
+			t.Errorf("release.yml 的 %s 不等 gate：没过门禁的版本会被发出去", name)
+		}
+		if strings.Contains(body, "\n    if:") {
+			t.Errorf("release.yml 的 %s 带了任务级 if：它会取代「gate 成功才开始」这个默认条件", name)
+		}
+	}
+	ci := read("ci.yml")
+	for _, name := range []string{"checks", "tests", "gate", "vuln"} {
+		if ci[name] == "" {
+			t.Errorf("ci.yml 没有 %s：发布前少了这一项检查", name)
+		}
+	}
+}
+
 var (
+	reJobName       = regexp.MustCompile(`(?m)^  ([a-z][a-z0-9_-]*):[ \t]*$`)
+	reLocalWorkflow = regexp.MustCompile(`(?m)^\s*uses:\s*\./(\S+\.yml)\s*$`)
+	reWorkflowCall  = regexp.MustCompile(`(?m)^  workflow_call:`)
 	// `grep -q "…"` 或 `grep -q '…'`，容忍 -qi 一类的组合短选项。
 	reGrepLiteral = regexp.MustCompile(`grep\s+-[a-zA-Z]*q[a-zA-Z]*\s+(?:"([^"]*)"|'([^']*)')`)
 	// `-v "$PWD/deploy/docker/openiotd.yaml:/etc/…"` 里的宿主路径部分。

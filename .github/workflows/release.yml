@@ -19,18 +19,12 @@ env:
   IMAGE: ghcr.io/${{ github.repository }}
 
 jobs:
+  # 与合并时是同一份检查（含漏洞扫描），分到多台机器同时跑（TST-407、TST-414）。
+  # 任何一台没过，这个任务就是失败，下面两个发布任务都不会开始。
   gate:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-go@v5
-        with:
-          go-version-file: 'go.mod'
-          cache: true
-      - name: 合并门禁
-        run: make gate
-      - name: 发布漏洞检查
-        run: make vuln
+    permissions:
+      contents: read
+    uses: ./.github/workflows/ci.yml
 
   image:
     needs: gate
