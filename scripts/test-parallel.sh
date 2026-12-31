@@ -4,6 +4,7 @@
 #   scripts/test-parallel.sh <server|cluster> <输出的 coverprofile>   门禁：带竞态检测与覆盖率
 #   scripts/test-parallel.sh <server|cluster>                         make test：两样都不带
 #   TEST_QUICK=1 scripts/test-parallel.sh server                      make test-quick：跳过多节点用例
+#   TEST_SHARD=2/4 scripts/test-parallel.sh server <coverprofile>     CI：只跑四份里的第二份
 #
 # 竞态检测与覆盖率在同一遍里做（TST-387）：分成两遍时每条用例跑两次，而第二次
 # 验的是同一份代码、同一组断言。
@@ -26,6 +27,11 @@ case "$pkg" in
 server | cluster) ;;
 *) echo "用法: $0 <server|cluster> [coverprofile]" >&2; exit 2 ;;
 esac
+shard=${TEST_SHARD:-1/1}
+[[ "$shard" =~ ^([1-9][0-9]*)/([1-9][0-9]*)$ ]] && [ "${BASH_REMATCH[1]}" -le "${BASH_REMATCH[2]}" ] ||
+	{ echo "TEST_SHARD 要写成 第几份/共几份，例如 2/4，现在是 $shard" >&2; exit 2; }
+part=${BASH_REMATCH[1]}
+parts=${BASH_REMATCH[2]}
 
 # 独占运行的用例，写成正则，空表示没有。并行时超时、单独跑正常的才加进来。
 #
@@ -155,6 +161,20 @@ if [ -n "${TEST_QUICK:-}" ] && [ "$pkg" = server ]; then
 	cp "$work/light" "$work/all"
 fi
 
+# CI 把用例分到几台机器（TST-407）：按「多节点在前、其余在后」的顺序轮流发，长的
+# 那些因此摊得开。顺序只取自清单本身，各台机器各算各的也必然一致；不用耗时记录，
+# 它不进仓库，各台机器拿到的不一样就会漏跑。漏没漏由 scripts/merge-shards.sh 核对。
+if [ -n "${TEST_SHARD:-}" ]; then
+	sort "$work/all" >"$work/full"
+	cat "$work/exclusive" "$work/cluster" "$work/light" |
+		awk -v n="$parts" -v i="$part" '(NR - 1) % n == i - 1' >"$work/all"
+	for list in exclusive cluster light; do
+		awk 'NR == FNR { mine[$1]; next } $1 in mine' "$work/all" "$work/$list" >"$work/$list.mine"
+		mv "$work/$list.mine" "$work/$list"
+	done
+	pkg_label="$pkg 第 $shard 份"
+fi
+
 # 长的先跑：最后才轮到一条两分钟的用例时，别的位只能陪着等。耗时取自上一次运行
 # 留下的记录，没有记录的排最前（新用例按「可能很长」处理）。记录只影响先后，丢了
 # 或过时了不影响跑哪些用例。
@@ -186,7 +206,7 @@ cd "$root"
 
 want=$(wc -l <"$work/all" | tr -d ' ')
 passed=$(grep -c '^ok ' "$work/result" || true)
-echo "$pkg: $passed/$want 条通过，$jobs 路并行，$(($(date +%s) - begin)) 秒"
+echo "${pkg_label:-$pkg}: $passed/$want 条通过，$jobs 路并行，$(($(date +%s) - begin)) 秒"
 # 判据是「通过数等于清单数」而不是「没有 FAIL」：进程没起来的那条不会留下
 # 任何一行，只数 FAIL 会把漏跑当成全绿。
 if [ "$passed" != "$want" ]; then
@@ -198,6 +218,10 @@ if [ "$passed" != "$want" ]; then
 	echo "（完整输出：$work/log）"
 	exit 1
 fi
-[ -n "${TEST_QUICK:-}" ] || awk '{ print $2, $3 }' "$work/result" >"$durations"
+[ -n "${TEST_QUICK:-}" ] || [ -n "${TEST_SHARD:-}" ] || awk '{ print $2, $3 }' "$work/result" >"$durations"
+if [ -n "${TEST_SHARD:-}" ] && [ -n "$out" ]; then
+	cp "$work/full" "$out.all"
+	awk '{ print $3 }' "$work/result" | sort >"$out.ok"
+fi
 [ -z "$out" ] || $GO tool covdata textfmt -i="$work/cov" -o "$out"
 rm -rf "$work"

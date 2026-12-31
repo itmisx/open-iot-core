@@ -133,6 +133,13 @@ cover:
 # 用例自己打的服务端状态（rig.diag）都被吃掉了，而那正是定位的全部线索。
 # 所以这里连 `_test.go:NN:` 的消息行一起打，上限也从 20 行提到 40 行。
 cover-check: test-cluster test-server
+	@$(MAKE) --no-print-directory cover-rest
+	@$(MAKE) --no-print-directory cover-total
+	@echo "cover: 通过"
+
+# cover-check 拆成两步，是为了让 CI 在不同机器上跑（TST-407）；本机照旧用 cover-check。
+.PHONY: cover-rest
+cover-rest:
 	@for pkg in $(STRICT_PKGS); do \
 		$(GO) test -timeout=$(TEST_PACKAGE_TIMEOUT) -coverprofile=$(COVERFILE).strict -coverpkg=$$pkg $$pkg >/dev/null || exit 1; \
 		pct=$$($(GO) tool cover -func=$(COVERFILE).strict | tail -1 | awk '{gsub("%","",$$3); print $$3}'); \
@@ -147,6 +154,9 @@ cover-check: test-cluster test-server
 		exit 1; \
 	fi; \
 	rm -f $$out
+
+.PHONY: cover-total
+cover-total:
 # 三份 profile 的分母相同（同一个 -coverpkg），cover 会把重复的块并起来，
 # 所以接在后面就行；只去掉后两份的 mode 行。
 	@for part in cluster server; do \
@@ -155,7 +165,18 @@ cover-check: test-cluster test-server
 	@pct=$$($(GO) tool cover -func=$(COVERFILE) | tail -1 | awk '{gsub("%","",$$3); print $$3}'); \
 	echo "整体覆盖率:        $$pct%（门槛 85%）"; \
 	awk -v p=$$pct 'BEGIN { if (p+0 < 85) { print "低于门槛 85%"; exit 1 } }'
-	@echo "cover: 通过"
+
+# CI 上一台机器跑的那一份：make test-shard SHARD_PKG=server SHARD=2/4
+.PHONY: test-shard
+test-shard:
+	@TEST_SHARD=$(SHARD) $(PARALLEL) $(SHARD_PKG) $(COVERFILE).$(SHARD_PKG).$(subst /,of,$(SHARD))
+
+# CI 上最后汇总：核对各份合起来一条不少，再判整体覆盖率。
+.PHONY: ci-merge
+ci-merge:
+	@scripts/merge-shards.sh cluster $(COVERFILE).cluster
+	@scripts/merge-shards.sh server $(COVERFILE).server
+	@$(MAKE) --no-print-directory cover-total
 
 .PHONY: cover-html
 cover-html: cover

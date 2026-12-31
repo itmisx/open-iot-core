@@ -25,8 +25,8 @@
 # 测试产物
 coverage.out
 coverage.out.strict
-coverage.out.server
-coverage.out.cluster
+coverage.out.server*
+coverage.out.cluster*
 .test-durations.*
 coverage.html
 

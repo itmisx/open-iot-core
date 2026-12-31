@@ -13,8 +13,12 @@ permissions:
   contents: read
 
 jobs:
-  # 合并门禁：对应 docs/prd/19-testing.md 的 TST-070 至 TST-076
-  gate:
+  # 合并门禁：对应 docs/prd/19-testing.md 的 TST-070 至 TST-076。
+  #
+  # 内容与本机的 `make gate` 相同，只是分到几台机器上同时跑（TST-407）。server 与
+  # cluster 两个包占了大头，而它们在 4 核机器上只能一条接一条跑：几套集群叠在同一块
+  # 真实磁盘上会随机超时。加机器不加并发，所以每条用例的环境与原来一样。
+  checks:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -28,13 +32,69 @@ jobs:
         run: make vet
       - name: 架构契约检查
         run: make contract
-      # 两个目标写在一条命令里：server 包由它们共用，分成两步会跑两遍（TST-387）。
-      - name: 竞态检测下的测试与覆盖率门槛
-        run: make test-race cover-check
+      - name: 其余包的竞态检测
+        run: make test-race-rest
+      - name: 其余包的覆盖率与严格档门槛
+        run: make cover-rest
       - name: 交叉编译
         run: make cross
       - name: 短时 fuzz
         run: make fuzz-short
+      - uses: actions/upload-artifact@v4
+        with:
+          name: coverage-rest
+          path: coverage.out
+          if-no-files-found: error
+
+  tests:
+    strategy:
+      # 一份红了其余照跑：一次就看全，不必修一条推一次。
+      fail-fast: false
+      matrix:
+        include:
+          - { pkg: cluster, shard: 1/1, name: cluster }
+          - { pkg: server, shard: 1/4, name: server-1 }
+          - { pkg: server, shard: 2/4, name: server-2 }
+          - { pkg: server, shard: 3/4, name: server-3 }
+          - { pkg: server, shard: 4/4, name: server-4 }
+    name: ${{ matrix.name }}
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: 'go.mod'
+          cache: true
+      - name: 竞态检测下的测试
+        run: make test-shard SHARD_PKG=${{ matrix.pkg }} SHARD=${{ matrix.shard }}
+      - uses: actions/upload-artifact@v4
+        with:
+          name: coverage-${{ matrix.name }}
+          path: coverage.out.*
+          if-no-files-found: error
+
+  # 看 CI 是否通过只需看这一个：前面任何一台没过，它就是红的。
+  gate:
+    needs: [checks, tests]
+    # 默认条件下前面失败时它是「跳过」，而跳过在合并检查里算通过。
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-latest
+    steps:
+      - name: 各台机器的结果
+        run: |
+          echo "checks: ${{ needs.checks.result }}，tests: ${{ needs.tests.result }}"
+          [ "${{ needs.checks.result }}" = success ] && [ "${{ needs.tests.result }}" = success ]
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: 'go.mod'
+          cache: true
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: coverage-*
+          merge-multiple: true
+      - name: 用例一条不少，整体覆盖率达标
+        run: make ci-merge
 
   vuln:
     runs-on: ubuntu-latest

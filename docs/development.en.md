@@ -73,6 +73,9 @@ data is placed on a temporary RAM disk that is unmounted afterwards; set `TEST_R
 the regular disk. Do not let the machine sleep or close its lid during a run; tests that span the
 sleep fail with timeouts.
 
+CI runs the same checks split across several machines; the final `gate` job verifies that no test
+was left out and applies the coverage threshold.
+
 ## Suites outside the gate
 
 The gate **depends only on the Go toolchain**. Suites that need Python, a JDK, a browser or

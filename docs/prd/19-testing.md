@@ -625,3 +625,4 @@ TST-060 至 TST-064 定下了「脚本、硬件规格、原始数据公开入库
 | TST-404 | **换主期间的所有权登记（CLU-328）。** 真实分片的判据并入 `TestSelectiveSessionReplicasServeNonMemberAccessNode`：先让三个副本各明确拒绝一次，再停掉 leader，非副本节点与幸存副本的登记都须成功且任期前进。`TestClaimRetryBoundaries` 验反方向：结果不明的错误只问一次，到期返回原错误，旧连接不得顶掉更新的连接，关闭与取消立即叫醒。 | v0.4 |
 | TST-405 | **建连期间吊销证书（CLU-329）。** `TestRevocationWhileWaitingForOwnership`：认证放行后停住，吊销，再放行，须回 `Not authorized` 且不留连接；去掉核对时必红。 | v0.4 |
 | TST-406 | **CONNACK 之前被踢出（MQTT-167）。** `TestEvictBeforeConnackSendsNoDisconnect` 把踢出固定在登记之后、CONNACK 之前，设备不得收到任何报文；修复前收到 DISCONNECT。`TestEvictWhileWritingConnackKeepsReason` 固定在 CONNACK 写出的过程中踢出，设备须先后收到 CONNACK 与带原因码的 DISCONNECT。TST-405 相应接受两种正确结果：回 `Not authorized`，或直接断开。 | v0.4 |
+| TST-407 | **CI 把门禁分到多台机器同时跑，内容与 `make gate` 相同。** server 分四份、cluster 一份、其余检查一台，每台内部仍一条接一条，用例、期限与门槛都不变：几套集群叠在同一块真实磁盘上会随机超时，所以加机器不加并发。分份只依据用例清单的顺序，不依据耗时记录，后者各台机器可能不同。最后一台 `gate` 汇总：各份通过的用例合起来须恰好等于完整清单，漏跑、重复、缺一份或清单不一致都须失败，再合并覆盖率判门槛；前面任何一台失败时它必须是红的，不得是跳过。一份失败不取消其余各份。 | v0.4 |
