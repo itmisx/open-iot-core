@@ -28,15 +28,19 @@ func (s *Server) onMesh(from cluster.NodeID, p cluster.MeshPayload) {
 }
 
 func (s *Server) receiveMesh(from cluster.NodeID, p cluster.MeshPayload) error {
-	apply := func() { s.applyMesh(from, p) }
+	var err error
+	apply := func() { err = s.applyMesh(from, p) }
 	if s.meshFence != nil {
-		return s.meshFence.accept(from, apply)
+		if ferr := s.meshFence.accept(from, apply); ferr != nil {
+			return ferr
+		}
+		return err
 	}
 	apply()
-	return nil
+	return err
 }
 
-func (s *Server) applyMesh(from cluster.NodeID, p cluster.MeshPayload) {
+func (s *Server) applyMesh(from cluster.NodeID, p cluster.MeshPayload) error {
 	// 记下通告过的节点：它被移出成员之后要把它的通告内容忘掉（CLU-101）。
 	if from != "" {
 		s.gossipMu.Lock()
@@ -47,7 +51,10 @@ func (s *Server) applyMesh(from cluster.NodeID, p cluster.MeshPayload) {
 		s.gossipMu.Unlock()
 	}
 	if len(p.Frames) > 0 && s.mesh != nil {
-		s.mesh.Receive(from, p)
+		// 没收完就要让发送方知道（CLU-332）。帧单独成一条消息，不带下面的通告。
+		if err := s.mesh.Receive(from, p); err != nil {
+			return err
+		}
 	}
 	// 通告是**全量快照**:丢一次或乱序都不会让兴趣集永久偏离
 	// （增量通告丢一条就永久少一个过滤器，而现象是"偶尔收不到"）。
@@ -107,6 +114,7 @@ func (s *Server) applyMesh(from cluster.NodeID, p cluster.MeshPayload) {
 			s.log.Info("按接管通知断开本地连接", "clientId", clientID, "接管节点", string(from))
 		}
 	}
+	return nil
 }
 
 // runGossip 周期性把本节点的通配符订阅与设备归属通告给对端。

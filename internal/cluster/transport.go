@@ -99,7 +99,10 @@ type Transport interface {
 	// Forward 把一批消息转发给若干节点。返回错误表示发送侧应当重试或施加背压。
 	Forward(ctx context.Context, to []NodeID, batch []Frame) error
 	// OnReceive 注册接收回调。实现须保证回调不被并发调用于同一 from。
-	OnReceive(fn func(from NodeID, batch []Frame))
+	//
+	// 回调返回处理完的帧数。报错表示从那一帧起没有处理，实现须让发送方保留并
+	// 重发余下的（CLU-332）。
+	OnReceive(fn ReceiveFunc)
 	// Query 执行 Admin 扇出。单个节点失败体现在对应 AdminResult.Err 上，
 	// 整体仍返回 nil error。
 	Query(ctx context.Context, to []NodeID, q AdminQuery) ([]AdminResult, error)
@@ -107,6 +110,9 @@ type Transport interface {
 	Self() NodeID
 	Close() error
 }
+
+// ReceiveFunc 处理一批来自其他节点的帧，见 Transport.OnReceive。
+type ReceiveFunc func(from NodeID, batch []Frame) (int, error)
 
 // LoopbackTransport 是 Transport 的单节点实现。
 //
@@ -117,7 +123,7 @@ type LoopbackTransport struct {
 	self NodeID
 
 	mu      sync.RWMutex
-	recv    func(NodeID, []Frame)
+	recv    ReceiveFunc
 	closed  bool
 	queried func(AdminQuery) ([]any, string, error)
 }
@@ -145,14 +151,16 @@ func (t *LoopbackTransport) Forward(_ context.Context, to []NodeID, batch []Fram
 	}
 	for _, n := range to {
 		if n == t.self {
-			t.recv(t.self, batch)
+			if _, err := t.recv(t.self, batch); err != nil {
+				return err
+			}
 		}
 		// 其余目标在单节点模式下不存在，静默丢弃。
 	}
 	return nil
 }
 
-func (t *LoopbackTransport) OnReceive(fn func(from NodeID, batch []Frame)) {
+func (t *LoopbackTransport) OnReceive(fn ReceiveFunc) {
 	t.mu.Lock()
 	t.recv = fn
 	t.mu.Unlock()

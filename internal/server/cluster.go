@@ -774,7 +774,7 @@ type lateMesh struct {
 	self cluster.NodeID
 	mu   sync.RWMutex
 	impl *cluster.MeshTransport
-	recv func(cluster.NodeID, []cluster.Frame)
+	recv cluster.ReceiveFunc
 }
 
 var _ cluster.Transport = (*lateMesh)(nil)
@@ -815,7 +815,7 @@ func (m *lateMesh) Forward(ctx context.Context, to []cluster.NodeID, batch []clu
 // 记下来而不是丢掉：broker 在装配期就注册它，而那时传输还没绑上——
 // 丢掉的后果是跨节点来的帧永远没人投，现象是"订阅成功但收不到"
 // （与策略漏了 iot:Receive 的现象一模一样，排查方向却完全不同）。
-func (m *lateMesh) OnReceive(fn func(from cluster.NodeID, batch []cluster.Frame)) {
+func (m *lateMesh) OnReceive(fn cluster.ReceiveFunc) {
 	m.mu.Lock()
 	m.recv = fn
 	impl := m.impl

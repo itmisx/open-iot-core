@@ -306,9 +306,9 @@ func TestNodeDrainHandsOffOfflineSubscriptions(t *testing.T) {
 		}
 		arrived, release := make(chan struct{}), make(chan struct{})
 		var once sync.Once
-		rigs["c"].s.mesh.OnReceive(func(from cluster.NodeID, batch []cluster.Frame) {
+		rigs["c"].s.mesh.OnReceive(func(from cluster.NodeID, batch []cluster.Frame) (int, error) {
 			once.Do(func() { close(arrived); <-release })
-			rigs["c"].s.brk.DeliverRemote(from, batch)
+			return rigs["c"].s.brk.DeliverRemote(from, batch)
 		})
 		if rc := pub.publish(topicName, "in-flight", packet.QoS1); rc.IsError() {
 			t.Fatal(rc)

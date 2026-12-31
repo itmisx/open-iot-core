@@ -254,10 +254,10 @@ func TestMeshSlowBatchIsProcessedOnce(t *testing.T) {
 	groups["a"].reqTO = 100 * time.Millisecond
 	src, dst := NewMeshTransport(groups["a"]), NewMeshTransport(groups["b"])
 	t.Cleanup(func() { _, _ = src.Close(), dst.Close() })
-	groups["b"].SetMeshHandler(dst.Receive)
+	groups["b"].SetMeshHandlerWithError(dst.Receive)
 	var mu sync.Mutex
 	var got []string
-	dst.OnReceive(func(_ NodeID, batch []Frame) {
+	dst.OnReceive(func(_ NodeID, batch []Frame) (int, error) {
 		for _, f := range batch {
 			if f.Topic == "slow" {
 				time.Sleep(time.Second)
@@ -266,6 +266,7 @@ func TestMeshSlowBatchIsProcessedOnce(t *testing.T) {
 			got = append(got, f.Topic)
 			mu.Unlock()
 		}
+		return len(batch), nil
 	})
 	send := func(topic string) {
 		t.Helper()
@@ -290,15 +291,53 @@ func TestMeshSlowBatchIsProcessedOnce(t *testing.T) {
 	}
 }
 
+// 对端中途拒收时，发送方保留这一批并重发，对端从停下的那一帧接着做：每帧各处理
+// 一次、次序不变，之后的帧照常（CLU-332、TST-412）。
+func TestMeshRefusedBatchResumes(t *testing.T) {
+	groups, _ := newTLSPair(t)
+	src, dst := NewMeshTransport(groups["a"]), NewMeshTransport(groups["b"])
+	t.Cleanup(func() { _, _ = src.Close(), dst.Close() })
+	groups["b"].SetMeshHandlerWithError(dst.Receive)
+	var got []string // 只在串行的接收回调里写，读在队列清空之后
+	refuse := 3
+	dst.OnReceive(func(_ NodeID, batch []Frame) (int, error) {
+		for i, f := range batch {
+			if f.Topic == "2" && refuse > 0 {
+				refuse--
+				return i, errors.New("暂时不收")
+			}
+			got = append(got, f.Topic)
+		}
+		return len(batch), nil
+	})
+	for _, topics := range [][]string{{"1", "2", "3"}, {"4"}} {
+		var batch []Frame
+		for _, name := range topics {
+			batch = append(batch, Frame{Version: FrameVersion, Topic: name})
+		}
+		if err := src.Forward(context.Background(), []NodeID{"b"}, batch); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for deadline := time.Now().Add(10 * time.Second); src.Pending("b") != 0; time.Sleep(10 * time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatalf("队列发不完，剩 %d 帧", src.Pending("b"))
+		}
+	}
+	dst.inMu.Lock()
+	defer dst.inMu.Unlock()
+	if strings.Join(got, "") != "1234" || refuse != 0 {
+		t.Fatalf("对端处理了 %v，还剩 %d 次拒收", got, refuse)
+	}
+}
+
 // TestMeshTransportDelivery 收到的帧交给回调。
 func TestMeshTransportDelivery(t *testing.T) {
 	groups, _ := newTLSPair(t)
 	tp := NewMeshTransport(groups["b"])
 	got := make(chan []Frame, 1)
-	tp.OnReceive(func(_ NodeID, batch []Frame) { got <- batch })
-	groups["b"].SetMeshHandler(func(from NodeID, p MeshPayload) {
-		tp.Deliver(from, p.Frames)
-	})
+	tp.OnReceive(func(_ NodeID, batch []Frame) (int, error) { got <- batch; return len(batch), nil })
+	groups["b"].SetMeshHandlerWithError(tp.Receive)
 
 	if err := groups["a"].SendMesh("b", MeshPayload{
 		Frames: []Frame{{Version: FrameVersion, Topic: "telemetry/x", Payload: []byte("v")}},

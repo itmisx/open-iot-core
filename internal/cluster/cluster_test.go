@@ -291,7 +291,10 @@ func TestLoopbackTransport(t *testing.T) {
 
 	var got []Frame
 	var from NodeID
-	tr.OnReceive(func(f NodeID, batch []Frame) { from = f; got = append(got, batch...) })
+	tr.OnReceive(func(f NodeID, batch []Frame) (int, error) {
+		from, got = f, append(got, batch...)
+		return len(batch), nil
+	})
 
 	batch := []Frame{{Version: FrameVersion, Origin: "node-1", Seq: 1, Topic: "a/b"}}
 	// 投向本节点应回灌给接收回调，使接收路径同样被覆盖

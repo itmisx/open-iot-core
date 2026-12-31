@@ -7,6 +7,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/itmisx/open-iot-core/internal/cluster"
 	"github.com/itmisx/open-iot-core/internal/mqtt/packet"
 	"github.com/itmisx/open-iot-core/internal/mqtt/reason"
 	"github.com/itmisx/open-iot-core/internal/session"
@@ -130,5 +131,61 @@ func TestServicePermissionStopsConsoleSubscriptionAndEnqueue(t *testing.T) {
 		}
 	default:
 		t.Fatal("恢复后未重放保留消息")
+	}
+}
+
+// lapsingStore 在第 failAt 次入队时等不到多数派，同时许可到期。
+type lapsingStore struct {
+	session.Store
+	permitted *atomic.Bool
+	failAt    int
+}
+
+func (s *lapsingStore) AppendQueuedBounded(id string, m session.QueuedMsg, limit int, epoch cluster.Epoch) error {
+	if s.failAt--; s.failAt == 0 {
+		s.permitted.Store(false)
+		return cluster.ErrNoQuorum
+	}
+	return s.Store.AppendQueuedBounded(id, m, limit, epoch)
+}
+
+// 失去服务许可期间，对端转来的帧不得丢掉却应答「已收」：停在那一帧报错，许可恢复
+// 后从那一帧接着收，离线设备一条不少（CLU-332、TST-412）。
+func TestRemoteFramesAreRefusedWithoutPermission(t *testing.T) {
+	var permitted atomic.Bool
+	r := newPolicyRig(t, policyFull, nil, permitted.Load)
+	st := &session.State{ClientID: "off", Owner: "node-1", Epoch: 3, ExpiryInterval: 3600, DisconnectUnixMs: 1,
+		Subscriptions: []session.Subscription{{Filter: "p/#", QoS: 1}}}
+	if err := r.sess.Save(context.Background(), st); err != nil {
+		t.Fatal(err)
+	}
+	r.b.AdoptOffline(st)
+	r.b.opt.Sessions = &lapsingStore{Store: r.b.opt.Sessions, permitted: &permitted, failAt: 2}
+	var batch []cluster.Frame
+	for _, v := range []string{"1", "2", "3"} {
+		batch = append(batch, cluster.Frame{Version: cluster.FrameVersion, Origin: "pub", Topic: "p/x", QoS: 1, Payload: []byte(v)})
+	}
+	for _, step := range []struct {
+		permit bool
+		done   int
+		err    error
+	}{{false, 0, ErrServiceUnavailable}, {true, 1, ErrServiceUnavailable}, {true, 2, nil}} {
+		permitted.Store(step.permit)
+		n, err := r.b.DeliverRemote("pub", batch)
+		if n != step.done || !errors.Is(err, step.err) {
+			t.Fatalf("许可=%v：收下 %d 帧 %v，期望 %d %v", step.permit, n, err, step.done, step.err)
+		}
+		batch = batch[n:]
+	}
+	got, _, err := r.sess.Load(context.Background(), "off")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var queued string
+	for _, m := range got.Queued {
+		queued += string(m.Payload)
+	}
+	if queued != "123" {
+		t.Fatalf("离线队列 = %q，期望 123", queued)
 	}
 }

@@ -630,3 +630,4 @@ TST-060 至 TST-064 定下了「脚本、硬件规格、原始数据公开入库
 | TST-409 | **CI 分份失败时留下失败用例的完整日志。** 控制台只打印末尾若干行，查 CLU-330 时缺的正是前面那一段。日志只在失败时上传。 | v0.4 |
 | TST-410 | **重发不断开设备（MQTT-168）。** `TestRetransmissionDoesNotEvictSubscriber`：出站队列压到 4 深，20 条未确认，重连重投；再按住写出池让重传定时器连续到点三轮。连接须保持，之后每条都补到且次序不变；修复前收到 DISCONNECT。`TestNodeDrainHandsOffOfflineSubscriptions` 失败时打出服务端的断开原因码。 | v0.4 |
 | TST-411 | **对端处理得慢时转发不重复、不停住（CLU-331）。** `TestMeshSlowBatchIsProcessedOnce`：问答期限压到 100 毫秒，对端处理一批要 1 秒，期间再转发一帧；两帧须各处理一次且队列清空。修复前同一帧被反复处理，10 秒内清不空。 | v0.4 |
+| TST-412 | **失去服务许可期间转来的消息不丢（CLU-332）。** `TestRemoteFramesAreRefusedWithoutPermission`：无许可时一帧不收；第二帧入队途中失去多数派与许可，停在那一帧；恢复后离线队列恰为三条且有序。`TestMeshRefusedBatchResumes`：真实 TLS 上对端中途拒收三次，每帧各处理一次、次序不变。`TestLateMeshBoundAfterGroupStarts` 验证装配处把拒收回给发送方。 | v0.4 |

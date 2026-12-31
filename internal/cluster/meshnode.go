@@ -201,7 +201,7 @@ type MeshTransport struct {
 	send  func(NodeID, MeshPayload) error
 
 	mu   sync.RWMutex
-	recv func(NodeID, []Frame)
+	recv ReceiveFunc
 
 	epoch   uint64 // 本次进程的批次编号空间，对端重启前后的编号不得混淆
 	inMu    sync.Mutex
@@ -224,7 +224,8 @@ type MeshTransport struct {
 // worker，前一批得到应答才发后一批，所以每个来源记一批就够。
 type meshInbound struct {
 	epoch, seq uint64
-	done       chan struct{}
+	next       int           // 下一个要处理的帧
+	running    chan struct{} // 非空表示有一次处理在进行，结束时关闭
 }
 
 type meshPeerQueue struct {
@@ -438,46 +439,66 @@ func (t *MeshTransport) commitBatch(q *meshPeerQueue, n, bytes int) {
 }
 
 // OnReceive 注册帧的接收回调。
-func (t *MeshTransport) OnReceive(fn func(from NodeID, batch []Frame)) {
+func (t *MeshTransport) OnReceive(fn ReceiveFunc) {
 	t.mu.Lock()
 	t.recv = fn
 	t.mu.Unlock()
 }
 
-// Receive 投递对端发来的一批帧，返回时这一批已经处理完。由装配层在 mesh 处理
-// 函数里调用。
+// Receive 投递对端发来的一批帧。由装配层在 mesh 处理函数里调用。
 //
 // 同一批再次到达时不重复投递（CLU-331）：还在处理就等它做完，做完了直接返回。
 // 于是一批无论要做多久，发送方迟早会等到应答。
-func (t *MeshTransport) Receive(from NodeID, p MeshPayload) {
+//
+// 报错表示这一批没有处理完（CLU-332）。对端会重发，届时从停下的那一帧接着做：
+// 从头来的话，许可时断时续时每次都要把前面的重投一遍。
+func (t *MeshTransport) Receive(from NodeID, p MeshPayload) error {
 	if len(p.Frames) == 0 {
-		return
+		return nil
 	}
 	if p.FrameEpoch == 0 {
-		t.Deliver(from, p.Frames)
-		return
+		_, err := t.deliver(from, p.Frames)
+		return err
 	}
 	t.inMu.Lock()
-	if cur := t.inbound[from]; cur != nil && cur.epoch == p.FrameEpoch && p.FrameSeq <= cur.seq {
-		t.inMu.Unlock()
-		<-cur.done
-		return
+	defer t.inMu.Unlock()
+	cur := t.inbound[from]
+	if cur == nil || cur.epoch != p.FrameEpoch || cur.seq < p.FrameSeq {
+		cur = &meshInbound{epoch: p.FrameEpoch, seq: p.FrameSeq}
+		t.inbound[from] = cur
+	} else if cur.seq > p.FrameSeq {
+		return nil // 迟到的重发：后一批都来了，这一批必然已经应答过
 	}
-	cur := &meshInbound{epoch: p.FrameEpoch, seq: p.FrameSeq, done: make(chan struct{})}
-	t.inbound[from] = cur
+	for cur.running != nil {
+		wait := cur.running
+		t.inMu.Unlock()
+		<-wait
+		t.inMu.Lock()
+	}
+	if cur.next >= len(p.Frames) {
+		return nil
+	}
+	running := make(chan struct{})
+	cur.running = running
+	rest := p.Frames[cur.next:]
 	t.inMu.Unlock()
-	defer close(cur.done)
-	t.Deliver(from, p.Frames)
+	n, err := t.deliver(from, rest)
+	t.inMu.Lock()
+	cur.next += n
+	cur.running = nil
+	close(running)
+	return err
 }
 
-// Deliver 把一批帧交给回调。
-func (t *MeshTransport) Deliver(from NodeID, batch []Frame) {
+// deliver 把一批帧交给回调，返回处理完的帧数。
+func (t *MeshTransport) deliver(from NodeID, batch []Frame) (int, error) {
 	t.mu.RLock()
 	fn := t.recv
 	t.mu.RUnlock()
-	if fn != nil && len(batch) > 0 {
-		fn(from, batch)
+	if fn == nil {
+		return len(batch), nil
 	}
+	return fn(from, batch)
 }
 
 func (t *MeshTransport) Self() NodeID { return t.self }

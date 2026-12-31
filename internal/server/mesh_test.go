@@ -34,8 +34,9 @@ import (
 // TestLateBindPointsFailLoudly，按哨兵错误断言。
 func TestLateMeshBeforeBind(t *testing.T) {
 	m := &lateMesh{self: "n1"}
-	m.OnReceive(func(cluster.NodeID, []cluster.Frame) {
+	m.OnReceive(func(cluster.NodeID, []cluster.Frame) (int, error) {
 		t.Error("绑定之前不该有帧到达")
+		return 0, nil
 	})
 	if m.Self() != "n1" {
 		t.Errorf("Self = %q，broker 用它判断这一跳是不是自己", m.Self())
@@ -62,9 +63,17 @@ func TestLateMeshBoundAfterGroupStarts(t *testing.T) {
 	}
 	// 投一帧进去：回调已经转交给真正的传输，这里不该 panic，
 	// 也不该因为没有订阅者而报错。
-	s.mesh.Deliver("n2", []cluster.Frame{{
+	p := cluster.MeshPayload{Frames: []cluster.Frame{{
 		Version: cluster.FrameVersion, Topic: "telemetry/x", Origin: "n2",
-	}})
+	}}}
+	if err := s.receiveMesh("n2", p); err != nil {
+		t.Fatal(err)
+	}
+	// 没收下的帧必须让发送方知道，否则它会当成已送达而删掉（CLU-332、TST-412）。
+	s.mesh.OnReceive(func(cluster.NodeID, []cluster.Frame) (int, error) { return 0, broker.ErrServiceUnavailable })
+	if err := s.receiveMesh("n2", p); !errors.Is(err, broker.ErrServiceUnavailable) {
+		t.Fatalf("拒收没有回给发送方: %v", err)
+	}
 }
 
 // TestOnMeshFeedsRouterAndOwnership 通告收下来要喂给路由器与归属表。

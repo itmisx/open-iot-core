@@ -123,7 +123,7 @@ func (b *Broker) relayMoved(moved []movedSession, f cluster.Frame) int {
 
 // deliverRelayed 投递一帧补转来的消息。它不再往外转：一次补转之后设备又换了节点
 // 的话这一条仍会丢，但不会有帧在节点之间来回弹。
-func (b *Broker) deliverRelayed(f *cluster.Frame, msg *router.Message) {
+func (b *Broker) deliverRelayed(f *cluster.Frame, msg *router.Message, tr *deliveryTrace) {
 	for _, clientID := range f.Targets {
 		// 路由就位之后发布、又发给过本节点的，正常那条路已经投过。
 		if c := b.lookup(clientID); c != nil && frameReached(f, b.opt.Node) {
@@ -134,6 +134,9 @@ func (b *Broker) deliverRelayed(f *cluster.Frame, msg *router.Message) {
 		// 订阅以会话记录为准，不看转发方的：设备可能是清空会话重连的，那时旧接入
 		// 节点上的订阅已经是孤儿。
 		st, ok, err := b.opt.Sessions.Load(context.Background(), clientID)
+		if err != nil && !b.serviceAllowed() {
+			tr.refuse()
+		}
 		if err != nil || !ok {
 			continue
 		}
@@ -141,10 +144,10 @@ func (b *Broker) deliverRelayed(f *cluster.Frame, msg *router.Message) {
 			if sub.Share != "" || !topic.Match([]byte(sub.Filter), []byte(msg.Topic), b.opt.Limits) {
 				continue
 			}
-			b.deliverTo(router.SubRef{
+			b.deliverOrTrack(router.SubRef{
 				ClientID: clientID, ID: sub.ID, QoS: sub.QoS, NoLocal: sub.NoLocal,
 				RetainAsPub: sub.RetainAsPub, RetainHandling: sub.RetainHandling,
-			}, msg)
+			}, msg, tr)
 		}
 	}
 }

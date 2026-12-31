@@ -518,7 +518,7 @@ func (b *Broker) route(from *conn, msg *router.Message, pp *packet.Publish) int 
 	shared := b.opt.Router.RouteShared([]byte(msg.Topic))
 
 	n := 0
-	var moved []movedSession
+	var tr deliveryTrace
 	for _, ref := range local {
 		// No Local：不把消息投回发布者自己（MQTT-3.8.3.1）。
 		//
@@ -528,7 +528,7 @@ func (b *Broker) route(from *conn, msg *router.Message, pp *packet.Publish) int 
 		if from != nil && ref.NoLocal && ref.ClientID == from.clientID() {
 			continue
 		}
-		if b.deliverOrTrack(ref, msg, &moved) {
+		if b.deliverOrTrack(ref, msg, &tr) {
 			n++
 		}
 	}
@@ -552,11 +552,11 @@ func (b *Broker) route(from *conn, msg *router.Message, pp *packet.Publish) int 
 		}
 	}
 	n += b.forward(remote, msg)
-	if len(moved) != 0 {
+	if len(tr.moved) != 0 {
 		// 本节点就是旧接入节点的情形：没有帧，按同样的内容现造一份。
 		f := b.meshFrame(msg)
 		f.SentTo = remote
-		n += b.relayMoved(moved, f)
+		n += b.relayMoved(tr.moved, f)
 	}
 	return n
 }
@@ -646,64 +646,73 @@ func (b *Broker) forward(remote []cluster.NodeID, msg *router.Message) int {
 // 它至多一次，见 relay.go）：帧已经由发布侧算过一次远端集合，
 // 这里再转一次就会在两个互相有兴趣的节点之间无限弹（而 Frame.Origin
 // 的存在正是为了让这类环路可被识别——但最省的办法是这条路径根本不转发）。
-func (b *Broker) DeliverRemote(from cluster.NodeID, batch []cluster.Frame) {
-	if !b.serviceAllowed() {
-		return
-	}
+//
+// 返回处理完的帧数。没有服务许可时停在那一帧并报错，由发送方保留、稍后从那一帧
+// 重发（CLU-332）：发布者早就拿到 PUBACK 了，丢掉却应答「已收」就是静默丢消息。
+// 处理到一半失去许可的那一帧会整帧重来，已投的订阅者多收一份，QoS 1 允许。
+func (b *Broker) DeliverRemote(from cluster.NodeID, batch []cluster.Frame) (int, error) {
 	for i := range batch {
-		f := &batch[i]
-		if f.Version != cluster.FrameVersion {
-			// 版本不认识就丢掉并记一次：尽力解析会让一条字段含义变了的
-			// 帧被当成正常消息投给设备。
-			b.opt.Bus.Emit(&events.Event{
-				Kind: events.KindCluster,
-				Cluster: events.ClusterFields{
-					Member: from, Role: "mesh",
-					Detail: "帧格式版本不认识，已丢弃",
-				},
-			})
-			continue
-		}
-		msg := &router.Message{
-			Topic: f.Topic, Payload: f.Payload, Props: f.Props,
-			QoS: f.QoS, Retain: f.Retain, StoredAtUnixMs: b.opt.Now(),
-			ExpiryUnixMs: f.ExpiryUnixMs,
-		}
-		if f.Share != "" {
-			// 这一帧是投给某个共享订阅组的（MQTT-116）：发布侧已经选定
-			// 本节点，这里只在**本地成员**里选一个，不再走跨节点选取——
-			// 否则它会被又转出去，而共享订阅的语义是组内只投一个。
-			// 普通订阅在这条路径上也不投：那一份由发布侧按兴趣表另发。
-			if tg, ok := b.opt.Router.PickLocalShared(f.Share, f.Filter); ok && tg.ClientID != "" {
-				b.deliverTo(router.SubRef{ClientID: tg.ClientID, QoS: tg.QoS}, msg)
-			}
-			// 发送侧选中本节点之后成员可能已经离线。没有持久的组队列之前
-			// 这一条只能丢，且**不回传给发布者**：发布者在另一个节点上，
-			// 回传的后果是断开它（见 finishPublish 的说明）。
-			continue
-		}
-		if len(f.Targets) != 0 {
-			b.deliverRelayed(f, msg)
-			continue
-		}
-		local, _ := b.opt.Router.Route([]byte(msg.Topic))
-		var moved []movedSession
-		for _, ref := range local {
-			// 远端来的消息没有本地发布者，No Local 不适用
-			b.deliverOrTrack(ref, msg, &moved)
-		}
-		if len(moved) != 0 {
-			b.relayMoved(moved, *f)
-		}
-		for _, tg := range b.opt.Router.RouteShared([]byte(msg.Topic)) {
-			// 远端目标在这条路径上要跳过：帧已经由发布侧算过一次远端
-			// 集合，这里再转一次就是那个无限弹的环路。
-			if tg.Remote || tg.Queue || tg.ClientID == "" {
-				continue
-			}
-			b.deliverTo(router.SubRef{ClientID: tg.ClientID, QoS: tg.QoS}, msg)
+		if !b.serviceAllowed() || !b.deliverFrame(from, &batch[i]) {
+			return i, ErrServiceUnavailable
 		}
 	}
+	return len(batch), nil
+}
+
+// deliverFrame 投递一帧，返回假表示途中失去服务许可，有订阅者没投到。
+func (b *Broker) deliverFrame(from cluster.NodeID, f *cluster.Frame) bool {
+	var tr deliveryTrace
+	if f.Version != cluster.FrameVersion {
+		// 版本不认识就丢掉并记一次：尽力解析会让一条字段含义变了的
+		// 帧被当成正常消息投给设备。
+		b.opt.Bus.Emit(&events.Event{
+			Kind: events.KindCluster,
+			Cluster: events.ClusterFields{
+				Member: from, Role: "mesh",
+				Detail: "帧格式版本不认识，已丢弃",
+			},
+		})
+		return true
+	}
+	msg := &router.Message{
+		Topic: f.Topic, Payload: f.Payload, Props: f.Props,
+		QoS: f.QoS, Retain: f.Retain, StoredAtUnixMs: b.opt.Now(),
+		ExpiryUnixMs: f.ExpiryUnixMs,
+	}
+	if f.Share != "" {
+		// 这一帧是投给某个共享订阅组的（MQTT-116）：发布侧已经选定
+		// 本节点，这里只在**本地成员**里选一个，不再走跨节点选取——
+		// 否则它会被又转出去，而共享订阅的语义是组内只投一个。
+		// 普通订阅在这条路径上也不投：那一份由发布侧按兴趣表另发。
+		if tg, ok := b.opt.Router.PickLocalShared(f.Share, f.Filter); ok && tg.ClientID != "" {
+			b.deliverOrTrack(router.SubRef{ClientID: tg.ClientID, QoS: tg.QoS}, msg, &tr)
+		}
+		// 发送侧选中本节点之后成员可能已经离线。没有持久的组队列之前
+		// 这一条只能丢，且**不回传给发布者**：发布者在另一个节点上，
+		// 回传的后果是断开它（见 finishPublish 的说明）。
+		return !tr.refused
+	}
+	if len(f.Targets) != 0 {
+		b.deliverRelayed(f, msg, &tr)
+		return !tr.refused
+	}
+	local, _ := b.opt.Router.Route([]byte(msg.Topic))
+	for _, ref := range local {
+		// 远端来的消息没有本地发布者，No Local 不适用
+		b.deliverOrTrack(ref, msg, &tr)
+	}
+	if len(tr.moved) != 0 && !tr.refused { // 被拒的帧会重来，那时再转
+		b.relayMoved(tr.moved, *f)
+	}
+	for _, tg := range b.opt.Router.RouteShared([]byte(msg.Topic)) {
+		// 远端目标在这条路径上要跳过：帧已经由发布侧算过一次远端
+		// 集合，这里再转一次就是那个无限弹的环路。
+		if tg.Remote || tg.Queue || tg.ClientID == "" {
+			continue
+		}
+		b.deliverOrTrack(router.SubRef{ClientID: tg.ClientID, QoS: tg.QoS}, msg, &tr)
+	}
+	return !tr.refused
 }
 
 // deliverTo 把消息投给一个本地订阅者。
@@ -715,10 +724,22 @@ func (b *Broker) deliverTo(ref router.SubRef, msg *router.Message) bool {
 	return b.deliverOrTrack(ref, msg, nil)
 }
 
-// deliverOrTrack 同 deliverTo，另把「会话已在别的节点上线」记进 moved，由调用方在
-// 一轮投递之后统一补转（CLU-327）。moved 为 nil 表示这条路不补转。
-func (b *Broker) deliverOrTrack(ref router.SubRef, msg *router.Message, moved *[]movedSession) bool {
+// deliveryTrace 收集一轮投递里要由调用方善后的事。
+type deliveryTrace struct {
+	moved   []movedSession // 会话已在别的节点上线，投完一轮统一补转（CLU-327）
+	refused bool           // 途中失去服务许可，有订阅者没投到（CLU-332）
+}
+
+func (tr *deliveryTrace) refuse() {
+	if tr != nil {
+		tr.refused = true
+	}
+}
+
+// deliverOrTrack 同 deliverTo，另把上面两件事记进 tr；tr 为 nil 表示调用方不处理。
+func (b *Broker) deliverOrTrack(ref router.SubRef, msg *router.Message, tr *deliveryTrace) bool {
 	if !b.serviceAllowed() {
+		tr.refuse()
 		return false
 	}
 	if msg.ExpiryUnixMs != 0 && b.opt.Now() >= msg.ExpiryUnixMs {
@@ -766,7 +787,7 @@ func (b *Broker) deliverOrTrack(ref router.SubRef, msg *router.Message, moved *[
 			return true
 		}
 		// 订阅者当前离线：持久会话应入离线队列。
-		return b.enqueueOffline(ref, msg, moved)
+		return b.enqueueOffline(ref, msg, tr)
 	}
 	// 投递同样受 iot:Receive 鉴权约束——订阅时放行不等于此刻仍放行，
 	// 策略可能已变更（PRD AUTH-023 把 Subscribe 与 Receive 分开判定）。
@@ -781,9 +802,9 @@ func (b *Broker) deliverOrTrack(ref router.SubRef, msg *router.Message, moved *[
 }
 
 // enqueueOffline 把消息放入离线会话的队列。
-func (b *Broker) enqueueOffline(ref router.SubRef, msg *router.Message, moved *[]movedSession) bool {
+func (b *Broker) enqueueOffline(ref router.SubRef, msg *router.Message, tr *deliveryTrace) bool {
 	for range maxEnqueueAttempts {
-		if queued, again := b.tryEnqueue(ref, msg, moved); !again {
+		if queued, again := b.tryEnqueue(ref, msg, tr); !again {
 			return queued
 		}
 	}
@@ -792,9 +813,12 @@ func (b *Broker) enqueueOffline(ref router.SubRef, msg *router.Message, moved *[
 }
 
 // tryEnqueue 按此刻的会话记录入队一次。again 表示会话在途中换了一代，要重判。
-func (b *Broker) tryEnqueue(ref router.SubRef, msg *router.Message, moved *[]movedSession) (ok, again bool) {
+func (b *Broker) tryEnqueue(ref router.SubRef, msg *router.Message, tr *deliveryTrace) (ok, again bool) {
 	ctx := context.Background()
 	st, ok, err := b.opt.Sessions.Load(ctx, ref.ClientID)
+	if err != nil && !b.serviceAllowed() {
+		tr.refuse()
+	}
 	if err != nil || !ok || st.ExpiryInterval == 0 {
 		return false, false
 	}
@@ -808,8 +832,8 @@ func (b *Broker) tryEnqueue(ref router.SubRef, msg *router.Message, moved *[]mov
 	// 负责，发布侧的远端分支通常已经把它转过去了；设备恰好在这一帧途中换的
 	// 节点则没有，所以记下来由调用方判断要不要补转（CLU-327）。
 	if st.Owner != "" && st.Owner != b.opt.Node && st.DisconnectUnixMs == 0 {
-		if moved != nil && minU8(msg.QoS, ref.QoS) != 0 {
-			*moved = append(*moved, movedSession{ref.ClientID, st.Owner, st.Epoch})
+		if tr != nil && minU8(msg.QoS, ref.QoS) != 0 {
+			tr.moved = append(tr.moved, movedSession{ref.ClientID, st.Owner, st.Epoch})
 		}
 		return false, false
 	}
@@ -855,6 +879,11 @@ func (b *Broker) tryEnqueue(ref router.SubRef, msg *router.Message, moved *[]mov
 		if errors.Is(err, session.ErrQueuedFull) &&
 			b.reloadAfterReject(st, limit, queued) {
 			return false, true
+		}
+		if !errors.Is(err, session.ErrQueuedFull) && !b.serviceAllowed() {
+			// 等多数派等到许可也过期了：是本节点失联，不是这台设备的队列有问题。
+			tr.refuse()
+			return false, false
 		}
 		b.emitQueueRejected(ref.ClientID)
 		return false, false
