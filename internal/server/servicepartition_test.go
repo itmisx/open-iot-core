@@ -200,9 +200,19 @@ func TestServicePermissionAsymmetricIngressPartition(t *testing.T) {
 		t.Fatal(code, string(raw))
 	}
 	// 存活多数派仍能形成读屏障并续约，不能用整个集群都停服冒充围栏成功。
+	// a 原来若是 leader，这一刻可能正在换届，读会被立即丢弃而不是等到期限；产品里由
+	// 续约循环再试，这里同样在原来的 5 秒之内重试。
 	for _, r := range rigs[1:] {
-		if err := r.s.renewServicePermission(5 * time.Second); err != nil || !r.s.deviceServiceAllowed() {
-			t.Fatal("存活多数派不能服务", err)
+		deadline = time.Now().Add(5 * time.Second)
+		for {
+			err := r.s.renewServicePermission(max(time.Until(deadline), time.Second))
+			if time.Now().After(deadline) {
+				t.Fatal("存活多数派 5 秒内不能服务", err)
+			}
+			if err == nil && r.s.deviceServiceAllowed() {
+				break
+			}
+			time.Sleep(25 * time.Millisecond)
 		}
 	}
 	shadowPath := "/api/admin/v1/things/partition-device/shadow"

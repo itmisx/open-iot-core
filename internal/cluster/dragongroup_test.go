@@ -748,6 +748,99 @@ func (f *filterTransport) Create(nhc dbconfig.NodeHostConfig, msgs raftio.Messag
 	}, chunks)
 }
 
+// startFilteredGroup 在真实 TCP 上起一个复制组成员，入站消息先过 drop。
+func startFilteredGroup(t *testing.T, opt DragonOptions, addr string, cold *fakeCold,
+	drop func(pb.Message) bool,
+) (*dragonGroup, func()) {
+	t.Helper()
+	ln, err := net.Listen("tcp", addr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var tr atomic.Pointer[dragonTransport]
+	opt.Dir, opt.RTT, opt.ApplyTimeout = filepath.Join(t.TempDir(), "nh"), 50*time.Millisecond, 10*time.Second
+	opt.Apply, opt.AppliedIndex, opt.SnapshotTo, opt.RestoreFrom = cold.apply, cold.index, cold.snapshot, cold.restore
+	opt.Transport = &filterTransport{
+		dragonTransportFactory: dragonTransportFactory{
+			dial:  func(target string) (net.Conn, error) { return net.DialTimeout("tcp", target, time.Second) },
+			bound: func(d *dragonTransport) { tr.Store(d) },
+		},
+		drop: drop,
+	}
+	g, err := newDragonGroup(opt)
+	if err != nil {
+		_ = ln.Close()
+		t.Fatal(err)
+	}
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			if d := tr.Load(); d != nil {
+				d.Incoming(c)
+			} else {
+				_ = c.Close()
+			}
+		}
+	}()
+	stop := sync.OnceFunc(func() { _ = g.Close(); _ = ln.Close() })
+	t.Cleanup(stop)
+	return g, stop
+}
+
+// 只收不到、仍发得出去的节点不得靠反复竞选干扰健康的多数派（CLU-333、TST-415）。
+// 判据取它自己的任期：选不出 leader 只是偶发的后果，任期一直涨才是必然的原因。
+func TestOneWayPartitionDoesNotDisruptMajority(t *testing.T) {
+	peers := map[NodeID]string{"a": freeLocalAddr(t), "b": freeLocalAddr(t), "c": freeLocalAddr(t)}
+	var deaf atomic.Bool
+	groups := map[NodeID]*dragonGroup{}
+	for id, addr := range peers {
+		groups[id], _ = startFilteredGroup(t, DragonOptions{
+			ID: id, Replicas: map[NodeID]uint64{"a": 1, "b": 2, "c": 3}, Peers: peers, Bootstrap: true,
+		}, addr, &fakeCold{}, func(pb.Message) bool { return id == "a" && deaf.Load() })
+	}
+	a, b, c := groups["a"], groups["b"], groups["c"]
+	wait := func(what string, ok func() bool) {
+		t.Helper()
+		for deadline := time.Now().Add(15 * time.Second); !ok(); time.Sleep(50 * time.Millisecond) {
+			if time.Now().After(deadline) {
+				t.Fatalf("%s：15 秒内没有发生", what)
+			}
+		}
+	}
+	wait("a 成为 leader", func() bool {
+		for _, g := range []*dragonGroup{b, c} {
+			if g.IsLeader() {
+				_ = g.nh.RequestLeaderTransfer(metaShardID, 1)
+			}
+		}
+		return a.IsLeader()
+	})
+	term := func() uint64 {
+		t.Helper()
+		_, v, _, err := a.nh.GetLeaderID(metaShardID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return v
+	}
+	if !shardReplicaConfig(a.nh, shardSessionBase, 1, false).PreVote {
+		t.Error("数据分片没有打开预投票")
+	}
+	before := term()
+	deaf.Store(true)
+	wait("a 发现失去多数派", func() bool { return !a.IsLeader() })
+	wait("b、c 选出新 leader", func() bool { return b.IsLeader() || c.IsLeader() })
+	time.Sleep(4 * time.Second) // 选举超时 1 至 2 秒，足够它竞选两次
+	if after := term(); after != before {
+		t.Fatalf("隔离期间任期从 %d 涨到 %d：它在反复竞选", before, after)
+	}
+	deaf.Store(false)
+	wait("恢复后 a 追平", func() bool { return a.Barrier(time.Second) == nil })
+}
+
 // 副本从 2 缩到 1 时恰有一笔线性一致读没有确认，之后加入的非投票成员也必须
 // 追得上（CLU-330）。那笔读会永远留在 leader 的队列里，而库在队列非空时不给
 // 非投票成员发心跳；首条日志又因新成员尚未启动而丢失，于是再没有任何消息。
@@ -758,47 +851,15 @@ func TestNonVotingCatchesUpAfterShrinkWithPendingRead(t *testing.T) {
 	var dropConfirm atomic.Bool
 	start := func(id NodeID, cold *fakeCold) *dragonGroup {
 		t.Helper()
-		ln, err := net.Listen("tcp", peers[id])
-		if err != nil {
-			t.Fatal(err)
-		}
-		var tr atomic.Pointer[dragonTransport]
 		initial := map[NodeID]string{"a": peers["a"], "b": peers["b"]}
 		numbers := map[NodeID]uint64{"a": 1, "b": 2}
 		if id == "c" {
 			initial, numbers = peers, replicas
 		}
-		g, err := newDragonGroup(DragonOptions{
-			ID: id, Dir: filepath.Join(t.TempDir(), "nh"), Replicas: numbers, Peers: initial,
-			Apply: cold.apply, AppliedIndex: cold.index, SnapshotTo: cold.snapshot, RestoreFrom: cold.restore,
-			Transport: &filterTransport{
-				dragonTransportFactory: dragonTransportFactory{
-					dial:  func(target string) (net.Conn, error) { return net.DialTimeout("tcp", target, time.Second) },
-					bound: func(d *dragonTransport) { tr.Store(d) },
-				},
-				drop: func(m pb.Message) bool { return m.Type == pb.HeartbeatResp && dropConfirm.Load() },
-			},
-			Bootstrap: id != "c", NonVoting: id == "c", RTT: 50 * time.Millisecond, ApplyTimeout: 10 * time.Second,
-		})
-		if err != nil {
-			_ = ln.Close()
-			t.Fatal(err)
-		}
-		go func() {
-			for {
-				c, err := ln.Accept()
-				if err != nil {
-					return
-				}
-				if d := tr.Load(); d != nil {
-					d.Incoming(c)
-				} else {
-					_ = c.Close()
-				}
-			}
-		}()
-		stop[id] = sync.OnceFunc(func() { _ = g.Close(); _ = ln.Close() })
-		t.Cleanup(stop[id])
+		g, stopGroup := startFilteredGroup(t, DragonOptions{
+			ID: id, Replicas: numbers, Peers: initial, Bootstrap: id != "c", NonVoting: id == "c",
+		}, peers[id], cold, func(m pb.Message) bool { return m.Type == pb.HeartbeatResp && dropConfirm.Load() })
+		stop[id] = stopGroup
 		return g
 	}
 	wait := func(what string, limit time.Duration, ok func() bool) {

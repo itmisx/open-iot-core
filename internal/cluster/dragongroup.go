@@ -228,7 +228,10 @@ func newDragonGroup(opt DragonOptions) (*dragonGroup, error) {
 	cfg := dbconfig.Config{
 		ReplicaID: replica, ShardID: metaShardID,
 		ElectionRTT: opt.ElectionRTT, HeartbeatRTT: opt.HeartbeatRTT,
-		CheckQuorum:         true,
+		CheckQuorum: true,
+		// 收不到消息却发得出去的节点会反复竞选：每次都抬高任期、骗走一张选票，
+		// 健康的多数派因此迟迟选不出 leader（CLU-333）。先问一轮就竞选不起来。
+		PreVote:             true,
 		IsNonVoting:         opt.NonVoting,
 		OrderedConfigChange: true,
 	}

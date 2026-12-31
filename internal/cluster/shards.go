@@ -1849,6 +1849,7 @@ func shardReplicaConfig(nh *dragonboat.NodeHost, shard, replica uint64, nonVotin
 	return dbconfig.Config{
 		ReplicaID: replica, ShardID: shard,
 		ElectionRTT: election, HeartbeatRTT: heartbeat, CheckQuorum: true,
+		PreVote: true, // 与元数据组同理（CLU-333）
 		// 迁移必须以刚读到的成员版本提交，不能让过期控制器修改新布局。
 		OrderedConfigChange: true, IsNonVoting: nonVoting,
 	}
