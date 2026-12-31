@@ -10,6 +10,7 @@ import (
 
 	"github.com/lni/dragonboat/v4"
 	dbconfig "github.com/lni/dragonboat/v4/config"
+	"github.com/lni/dragonboat/v4/raftio"
 	sm "github.com/lni/dragonboat/v4/statemachine"
 )
 
@@ -52,6 +53,10 @@ type DragonOptions struct {
 	ElectionRTT  uint64
 	HeartbeatRTT uint64
 	ApplyTimeout time.Duration
+
+	// RestartShard 重启本节点上某个数据分片的副本；分片归 ShardGroup 管，
+	// 而心跳是否停住只有这一层看得见（CLU-330）。
+	RestartShard func(ctx context.Context, shard, replica uint64) error
 }
 
 // RTT 的默认值与按它折算出来的两个时长。
@@ -126,6 +131,23 @@ type dragonGroup struct {
 	byReplica map[uint64]NodeID
 
 	appliedIndex func() uint64
+
+	startMeta    func() error
+	restartShard func(context.Context, uint64, uint64) error
+	stopWatch    context.CancelFunc
+	watchWG      sync.WaitGroup
+}
+
+// capturingFactory 留下库在 NewNodeHost 内部建好的传输层。
+type capturingFactory struct {
+	dbconfig.TransportFactory
+	built *dragonTransport
+}
+
+func (f *capturingFactory) Create(nhc dbconfig.NodeHostConfig, msgs raftio.MessageHandler, chunks raftio.ChunkHandler) raftio.ITransport {
+	tr := f.TransportFactory.Create(nhc, msgs, chunks)
+	f.built, _ = tr.(*dragonTransport)
+	return tr
 }
 
 // newDragonGroup 建起复制组。
@@ -143,6 +165,7 @@ func newDragonGroup(opt DragonOptions) (*dragonGroup, error) {
 		byID:         make(map[NodeID]uint64, len(opt.Replicas)),
 		byReplica:    make(map[uint64]NodeID, len(opt.Replicas)),
 		appliedIndex: opt.AppliedIndex,
+		restartShard: opt.RestartShard,
 	}
 	if g.applyTO <= 0 {
 		g.applyTO = 10 * time.Second
@@ -174,7 +197,8 @@ func newDragonGroup(opt DragonOptions) (*dragonGroup, error) {
 		// 数据目录，换了地址再打开会直接报"不是这个目录的主人"。
 		RaftAddress: opt.Peers[opt.ID],
 	}
-	nhc.Expert.TransportFactory = opt.Transport
+	transport := &capturingFactory{TransportFactory: opt.Transport}
+	nhc.Expert.TransportFactory = transport
 	// 默认按 shardID % 16 分配应用线程，使影子2与会话18共用线程。
 	// learner重放会独占整批应用，阻塞另一条日志的在线检查点。配置允许
 	// 最多64个会话分片（16..79），因此用有界80个槽覆盖全部正式分片。
@@ -242,9 +266,20 @@ func newDragonGroup(opt DragonOptions) (*dragonGroup, error) {
 		}
 	}
 	create := func(uint64, uint64) sm.IOnDiskStateMachine { return machine }
-	if err := nh.StartOnDiskReplica(initial, !opt.Bootstrap, create, cfg); err != nil {
+	g.startMeta = func() error { return nh.StartOnDiskReplica(initial, !opt.Bootstrap, create, cfg) }
+	if err := g.startMeta(); err != nil {
 		nh.Close()
 		return nil, fmt.Errorf("cluster: 启动复制组失败: %w", err)
+	}
+	if transport.built != nil {
+		ctx, cancel := context.WithCancel(context.Background())
+		g.stopWatch = cancel
+		every := electionHeartbeatRatio * max(defaultHeartbeatInterval, rtt)
+		g.watchWG.Add(1)
+		go func() {
+			defer g.watchWG.Done()
+			g.watchLearners(ctx, every, transport.built)
+		}()
 	}
 	return g, nil
 }
@@ -439,6 +474,11 @@ func (g *dragonGroup) Snapshot() error {
 
 // Close 停掉复制组。
 func (g *dragonGroup) Close() error {
+	// 先停守护再关 NodeHost：反过来它可能正要启动一个副本。
+	if g.stopWatch != nil {
+		g.stopWatch()
+		g.watchWG.Wait()
+	}
 	g.nh.Close()
 	return nil
 }

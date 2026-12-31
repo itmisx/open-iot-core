@@ -352,6 +352,13 @@ func ListenTLS(opt TLSOptions) (*TLSGroup, error) {
 		NonVoting:    opt.NonVoting,
 		ApplyTimeout: opt.ApplyTimeout,
 		RTT:          opt.RTT,
+		RestartShard: func(ctx context.Context, shard, replica uint64) error {
+			s := g.shardGroup(shard)
+			if s == nil {
+				return ErrNotMember
+			}
+			return s.restartReplica(ctx, shard, replica)
+		},
 	})
 	if derr != nil {
 		_ = ln.Close()

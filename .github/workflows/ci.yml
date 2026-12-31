@@ -67,6 +67,12 @@ jobs:
           cache: true
       - name: 竞态检测下的测试
         run: make test-shard SHARD_PKG=${{ matrix.pkg }} SHARD=${{ matrix.shard }}
+      - name: 失败用例的完整输出
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: test-logs-${{ matrix.name }}
+          path: test-logs
       - uses: actions/upload-artifact@v4
         with:
           name: coverage-${{ matrix.name }}

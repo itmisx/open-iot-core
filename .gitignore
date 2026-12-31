@@ -27,6 +27,7 @@ coverage.out
 coverage.out.strict
 coverage.out.server*
 coverage.out.cluster*
+test-logs/
 .test-durations.*
 coverage.html
 

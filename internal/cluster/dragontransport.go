@@ -70,6 +70,9 @@ type dragonTransport struct {
 	// writeTO 是逐帧的写超时，见 dragonConn.writeTO。
 	writeTO time.Duration
 
+	// trace 供 leader 判断非投票成员是否收得到心跳（CLU-330）。
+	trace heartbeatTrace
+
 	mu    sync.Mutex
 	conns map[net.Conn]struct{}
 	wg    sync.WaitGroup
@@ -135,13 +138,15 @@ func (t *dragonTransport) open(target string, kind byte) (*dragonConn, error) {
 	}
 	c, err := t.dial(target)
 	if err != nil {
+		t.trace.unreachable(target)
 		return nil, err
 	}
 	if _, err := c.Write([]byte{kind}); err != nil {
+		t.trace.unreachable(target)
 		_ = c.Close()
 		return nil, err
 	}
-	return &dragonConn{c: c, writeTO: t.writeTO}, nil
+	return &dragonConn{c: c, writeTO: t.writeTO, target: target, trace: &t.trace}, nil
 }
 
 // Incoming 接管一条已经分流过来的入站连接。
@@ -234,6 +239,9 @@ type dragonConn struct {
 	// 内核缓冲区接下来（不报错），之后要么阻塞要么很久才拿到 RST。
 	// dragonboat 自带的 TCP 传输层正是为此逐帧设写超时。
 	writeTO time.Duration
+
+	target string
+	trace  *heartbeatTrace
 }
 
 var (
@@ -252,7 +260,16 @@ func (d *dragonConn) SendMessageBatch(batch pb.MessageBatch) error {
 	if err != nil {
 		return fmt.Errorf("cluster: 编码 raft 报文批失败: %w", err)
 	}
-	return d.frame(buf)
+	err = d.frame(buf)
+	if d.trace == nil {
+		return err
+	}
+	if err != nil {
+		d.trace.unreachable(d.target)
+		return err
+	}
+	d.trace.wrote(d.target, batch)
+	return nil
 }
 
 func (d *dragonConn) SendChunk(chunk pb.Chunk) error {

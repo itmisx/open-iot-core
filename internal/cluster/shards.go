@@ -16,7 +16,6 @@ import (
 
 	"github.com/lni/dragonboat/v4"
 	dbconfig "github.com/lni/dragonboat/v4/config"
-	sm "github.com/lni/dragonboat/v4/statemachine"
 )
 
 // 分区组（CLU-006）。会话与离线队列按 clientId 哈希分到若干个分片，
@@ -152,6 +151,7 @@ type ShardGroup struct {
 	lifecycleMu       sync.Mutex
 	lifecycleClosed   bool
 	runningReplicas   map[uint64]uint64
+	replicaStarts     map[uint64]func() error
 	replicaOptions    *ShardOptions
 	routing           atomic.Pointer[shardRoutingSnapshot]
 	awaitingPlacement bool
@@ -1572,8 +1572,9 @@ func (s *ShardGroup) Close() error {
 		// 副本号要传本节点真实的那个。传 0 会得到 "shard not found"
 		// ——库不会据此去查，0 就是一个不存在的副本号。那个错误在停机
 		// 路径上无害，但它会盖掉停机过程里真正的那个。
+		// 正在重启的副本此刻恰好没有注册（CLU-330），那不是停机失败。
 		if err := s.nh.StopReplica(shard, replica); err != nil &&
-			firstErr == nil {
+			!errors.Is(err, dragonboat.ErrShardNotFound) && firstErr == nil {
 			firstErr = err
 		}
 	}
@@ -1700,7 +1701,7 @@ func (g *TLSGroup) StartShardGroup(opt ShardOptions) (*ShardGroup, error) {
 	}
 	s := &ShardGroup{
 		awaitingPlacement: !admitted,
-		runningReplicas:   make(map[uint64]uint64), replicaOptions: &opt,
+		runningReplicas:   make(map[uint64]uint64), replicaStarts: make(map[uint64]func() error), replicaOptions: &opt,
 		nh: dg.nh, base: base, count: count, replica: replica, applyTO: opt.ApplyTimeout,
 		applied:             opt.AppliedIndex,
 		placement:           placement,
@@ -1767,8 +1768,6 @@ func (g *TLSGroup) StartShardGroup(opt ShardOptions) (*ShardGroup, error) {
 				}
 				continue
 			}
-			machine := newShardMachine(opt, shard, local.ID, fresh)
-			create := func(uint64, uint64) sm.IOnDiskStateMachine { return machine }
 			// Dragonboat 会校验持久化 bootstrap 信息，既有初始副本必须
 			// 重放原始参数；不能因为布局已升级就把 bootstrap 改成 join。
 			bootstrap := false
@@ -1788,11 +1787,10 @@ func (g *TLSGroup) StartShardGroup(opt ShardOptions) (*ShardGroup, error) {
 			// 动态加入的身份最初都是 learner；即使布局已经完成，也必须
 			// 保持该启动角色，交由历史晋升日志恢复投票权，否则重放会 panic。
 			startedAsLearner := local.ID != opt.Replicas[g.id] || !placement.contains(shard, local.ID)
-			if err := dg.nh.StartOnDiskReplica(initial, !bootstrap, create, shardReplicaConfig(dg.nh, shard, local.ID, fresh || startedAsLearner)); err != nil {
+			if err := s.startReplica(opt, shard, local.ID, initial, !bootstrap, fresh, fresh || startedAsLearner); err != nil {
 				_ = s.Close()
 				return nil, fmt.Errorf("cluster: 恢复分片 %d 身份 %d: %w", shard, local.ID, err)
 			}
-			s.runningReplicas[shard] = local.ID
 			continue
 		}
 		if !placement.contains(shard, replica) {
@@ -1818,14 +1816,10 @@ func (g *TLSGroup) StartShardGroup(opt ShardOptions) (*ShardGroup, error) {
 				initial[member] = addr
 			}
 		}
-		machine := newShardMachine(opt, shard, replica, false)
-		cfg := shardReplicaConfig(dg.nh, shard, replica, false)
-		create := func(uint64, uint64) sm.IOnDiskStateMachine { return machine }
-		if err := dg.nh.StartOnDiskReplica(initial, !bootstrap, create, cfg); err != nil {
+		if err := s.startReplica(opt, shard, replica, initial, !bootstrap, false, false); err != nil {
 			_ = s.Close()
 			return nil, fmt.Errorf("cluster: 启动%s分片 %d 失败: %w", label, shard, err)
 		}
-		s.runningReplicas[shard] = replica
 	}
 	if err := g.registerShardGroup(s); err != nil {
 		_ = s.Close()

@@ -25,6 +25,10 @@ func newShardMachine(opt ShardOptions, shard, replica uint64, fresh bool) *metaM
 	return m
 }
 
+func shardMachineFactory(opt ShardOptions, shard, replica uint64, fresh bool) sm.CreateOnDiskStateMachineFunc {
+	return func(uint64, uint64) sm.IOnDiskStateMachine { return newShardMachine(opt, shard, replica, fresh) }
+}
+
 // ensureTargetReplica 只启动已提交目标中的本地 learner，不改变路由或就绪。
 // 上层须提供来自权威记录的状态；没有物化身份准备回调时宁可拒绝启动。
 // Prepare 在 Open 内运行，此时 Dragonboat 已保证同分片的旧实例卸载。
@@ -65,14 +69,7 @@ func (s *ShardGroup) ensureTargetReplica(ctx context.Context, state PlacementSta
 		return errors.New("cluster: 既有副本须走恢复路径，不能按新 learner 初始化")
 	}
 	opt := *s.replicaOptions
-	err := s.nh.StartOnDiskReplica(nil, true, func(uint64, uint64) sm.IOnDiskStateMachine {
-		return newShardMachine(opt, shard, target.ID, true)
-	}, shardReplicaConfig(s.nh, shard, target.ID, true))
-	if err != nil {
-		return err
-	}
-	s.runningReplicas[shard] = target.ID
-	return nil
+	return s.startReplica(opt, shard, target.ID, nil, true, true, true)
 }
 
 // replicaBarrier 与业务路由分开：learner 尚未发布为可服务副本，也必须能
@@ -142,5 +139,6 @@ func (s *ShardGroup) retireReplica(ctx context.Context, state PlacementState, sh
 		return err
 	}
 	delete(s.runningReplicas, shard)
+	delete(s.replicaStarts, shard)
 	return nil
 }

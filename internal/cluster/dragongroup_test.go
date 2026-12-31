@@ -9,13 +9,17 @@ import (
 	"net"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"sort"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/lni/dragonboat/v4"
 	dbconfig "github.com/lni/dragonboat/v4/config"
+	"github.com/lni/dragonboat/v4/raftio"
+	pb "github.com/lni/dragonboat/v4/raftpb"
 	sm "github.com/lni/dragonboat/v4/statemachine"
 )
 
@@ -727,5 +731,185 @@ func TestApplyIsolationReopensDefaultEngineData(t *testing.T) {
 	}
 	if cold.index() <= before {
 		t.Fatal("原盘恢复后日志未递增")
+	}
+}
+
+// filterTransport 在报文交给 Raft 之前过滤入站消息，用来把「应答还没回来」
+// 这类时序固定下来，而不是靠机器慢去碰。
+type filterTransport struct {
+	dragonTransportFactory
+	drop func(pb.Message) bool
+}
+
+func (f *filterTransport) Create(nhc dbconfig.NodeHostConfig, msgs raftio.MessageHandler, chunks raftio.ChunkHandler) raftio.ITransport {
+	return f.dragonTransportFactory.Create(nhc, func(batch pb.MessageBatch) {
+		batch.Requests = slices.DeleteFunc(batch.Requests, f.drop)
+		msgs(batch)
+	}, chunks)
+}
+
+// 副本从 2 缩到 1 时恰有一笔线性一致读没有确认，之后加入的非投票成员也必须
+// 追得上（CLU-330）。那笔读会永远留在 leader 的队列里，而库在队列非空时不给
+// 非投票成员发心跳；首条日志又因新成员尚未启动而丢失，于是再没有任何消息。
+func TestNonVotingCatchesUpAfterShrinkWithPendingRead(t *testing.T) {
+	peers := map[NodeID]string{"a": freeLocalAddr(t), "b": freeLocalAddr(t), "c": freeLocalAddr(t)}
+	replicas := map[NodeID]uint64{"a": 1, "b": 2, "c": 3}
+	stop := map[NodeID]func(){}
+	var dropConfirm atomic.Bool
+	start := func(id NodeID, cold *fakeCold) *dragonGroup {
+		t.Helper()
+		ln, err := net.Listen("tcp", peers[id])
+		if err != nil {
+			t.Fatal(err)
+		}
+		var tr atomic.Pointer[dragonTransport]
+		initial := map[NodeID]string{"a": peers["a"], "b": peers["b"]}
+		numbers := map[NodeID]uint64{"a": 1, "b": 2}
+		if id == "c" {
+			initial, numbers = peers, replicas
+		}
+		g, err := newDragonGroup(DragonOptions{
+			ID: id, Dir: filepath.Join(t.TempDir(), "nh"), Replicas: numbers, Peers: initial,
+			Apply: cold.apply, AppliedIndex: cold.index, SnapshotTo: cold.snapshot, RestoreFrom: cold.restore,
+			Transport: &filterTransport{
+				dragonTransportFactory: dragonTransportFactory{
+					dial:  func(target string) (net.Conn, error) { return net.DialTimeout("tcp", target, time.Second) },
+					bound: func(d *dragonTransport) { tr.Store(d) },
+				},
+				drop: func(m pb.Message) bool { return m.Type == pb.HeartbeatResp && dropConfirm.Load() },
+			},
+			Bootstrap: id != "c", NonVoting: id == "c", RTT: 50 * time.Millisecond, ApplyTimeout: 10 * time.Second,
+		})
+		if err != nil {
+			_ = ln.Close()
+			t.Fatal(err)
+		}
+		go func() {
+			for {
+				c, err := ln.Accept()
+				if err != nil {
+					return
+				}
+				if d := tr.Load(); d != nil {
+					d.Incoming(c)
+				} else {
+					_ = c.Close()
+				}
+			}
+		}()
+		stop[id] = sync.OnceFunc(func() { _ = g.Close(); _ = ln.Close() })
+		t.Cleanup(stop[id])
+		return g
+	}
+	wait := func(what string, limit time.Duration, ok func() bool) {
+		t.Helper()
+		for deadline := time.Now().Add(limit); !ok(); time.Sleep(20 * time.Millisecond) {
+			if time.Now().After(deadline) {
+				t.Fatalf("%s：%s 内没有发生", what, limit)
+			}
+		}
+	}
+	coldA, coldC := &fakeCold{}, &fakeCold{}
+	a, b := start("a", coldA), start("b", &fakeCold{})
+	wait("选出 leader", 15*time.Second, func() bool { return a.IsLeader() || b.IsLeader() })
+	if b.IsLeader() {
+		// 让 a 当 leader，后面的步骤只写一种。
+		if err := b.nh.RequestLeaderTransfer(metaShardID, 1); err != nil {
+			t.Fatal(err)
+		}
+	}
+	wait("a 成为 leader", 15*time.Second, a.IsLeader)
+	if err := a.Propose([]byte("before")); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+	ms, err := syncMembership(ctx, a.nh, metaShardID)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 心跳应答被扣下，读因此悬着；复制应答照常，所以删除仍能提交。
+	dropConfirm.Store(true)
+	read, err := a.nh.ReadIndex(metaShardID, 5*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer read.Release()
+	time.Sleep(200 * time.Millisecond)
+	select {
+	case <-read.ResultC():
+		t.Fatal("前提不成立：读已经得到确认")
+	default:
+	}
+	if err := a.nh.SyncRequestDeleteReplica(ctx, metaShardID, 2, ms.ConfigChangeID); err != nil {
+		t.Fatal(err)
+	}
+	dropConfirm.Store(false)
+	stop["b"]()
+
+	// 先加入、后启动：首条复制消息必然丢失。
+	if err := a.AddNonVotingMember("c", peers["c"], 3); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.Propose([]byte("lost")); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(200 * time.Millisecond)
+	start("c", coldC)
+	wait("新成员追上", 30*time.Second, func() bool { return slices.Contains(coldC.seen(), "lost") })
+	wait("leader 恢复可写", 10*time.Second, func() bool { return a.Propose([]byte("after")) == nil })
+	wait("后续写入到达新成员", 10*time.Second, func() bool { return slices.Contains(coldC.seen(), "after") })
+	if got := coldA.seen(); !slices.Contains(got, "before") || !slices.Contains(got, "lost") {
+		t.Fatalf("leader 丢了已提交的写入: %v", got)
+	}
+}
+
+// 只有「对端可达却没有心跳」才算停住。对端宕机时心跳同样写不出来，那时重启
+// leader 只会平白停写。
+func TestLearnerStallIgnoresUnreachablePeer(t *testing.T) {
+	const shard, learner, addr = uint64(16), uint64(3), "peer"
+	up := false
+	transport := newDragonTransport(func(string) (net.Conn, error) {
+		if !up {
+			return nil, errors.New("拨不通")
+		}
+		local, remote := net.Pipe()
+		go func() { _, _ = io.Copy(io.Discard, remote) }()
+		return local, nil
+	}, nil, nil)
+	conn := &dragonConn{target: addr, trace: &transport.trace}
+	beat := func() {
+		conn.trace.wrote(addr, pb.MessageBatch{Requests: []pb.Message{{Type: pb.Heartbeat, ShardID: shard, To: learner}}})
+	}
+	w := &learnerWatch{learners: map[uint64]string{learner: addr}}
+	stalled := func(rounds int) bool {
+		got := false
+		for range rounds {
+			got = w.stalled(transport, shard, transport.trace.take())
+		}
+		return got
+	}
+
+	if _, err := transport.open(addr, streamMessages); err == nil {
+		t.Fatal("前提不成立：拨号应当失败")
+	}
+	if stalled(learnerStallTicks * 3) {
+		t.Fatal("对端不可达被当成心跳停住")
+	}
+	// 恢复可达的那一周期只清掉旧判断，之后才开始计数。
+	up = true
+	if stalled(learnerStallTicks) {
+		t.Fatal("对端刚恢复就判定停住")
+	}
+	beat()
+	if stalled(1) || stalled(learnerStallTicks-1) {
+		t.Fatal("收到心跳后没有重新计数")
+	}
+	if !stalled(1) {
+		t.Fatal("可达而持续没有心跳，应判定停住")
+	}
+	if (&learnerWatch{}).stalled(transport, shard, nil) {
+		t.Fatal("没有非投票成员时不应判定停住")
 	}
 }

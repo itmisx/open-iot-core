@@ -169,13 +169,17 @@ func testServerBackgroundResize(t *testing.T, nonVoting bool) {
 		}
 	}
 	updateShadow(a.s, 1)
-	connectPersistent := func(c *mqttClient) *packet.Connack {
+	tryPersistent := func(c *mqttClient) *packet.Connack {
 		t.Helper()
 		var props packet.Properties
 		props.SessionExpiry = 3600
 		props.Set(packet.PropSessionExpiry)
 		c.send(&packet.Connect{Version: packet.V5, ClientID: []byte("resize-device"), Props: props})
-		ack := c.expect(packet.CONNACK).(*packet.Connack)
+		return c.expect(packet.CONNACK).(*packet.Connack)
+	}
+	connectPersistent := func(c *mqttClient) *packet.Connack {
+		t.Helper()
+		ack := tryPersistent(c)
 		if ack.Code != reason.Success {
 			t.Fatalf("持久连接失败: %v", ack.Code)
 		}
@@ -570,7 +574,21 @@ func testServerBackgroundResize(t *testing.T, nonVoting bool) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if ack := connectPersistent(remaining); !ack.SessionPresent {
+	ack := tryPersistent(remaining)
+	if ack.Code == reason.ServerUnavailable {
+		// 幸存节点此刻可能正在接管这条离线会话的订阅，接管会改写会话记录；
+		// 重连恰好夹在中间时按设计拒绝一次，由设备退避重连。接管只有一次，
+		// 所以只重试一次，再被拒就是缺陷。
+		time.Sleep(1100 * time.Millisecond)
+		if remaining, err = a.dial(&cert); err != nil {
+			t.Fatal(err)
+		}
+		ack = tryPersistent(remaining)
+	}
+	if ack.Code != reason.Success {
+		t.Fatalf("退役后持久连接失败: %v", ack.Code)
+	}
+	if !ack.SessionPresent {
 		t.Fatal("退役排空丢失持久会话")
 	}
 	if rc := remaining.publish("resize/messages", "after-retirement", packet.QoS0); rc.IsError() {

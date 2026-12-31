@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -367,6 +368,37 @@ func TestSessionShardsAreIndependentLogs(t *testing.T) {
 	if total >= 40*len(idx) {
 		t.Errorf("各分片的 applied index 之和 = %d，看起来是全局递增的；"+
 			"分片应当各有自己的日志序号", total)
+	}
+
+	// 重启本地副本（CLU-330 的恢复动作）：数据不丢、不重放，之后照常可写；
+	// 身份不符或已经关闭时必须拒绝，否则会把已退役的副本拉起来。
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	shard := shards.ShardOf("dev-0")
+	local, before := shards.runningReplicas[shard], fsm.entries(shard)
+	if err := shards.restartReplica(ctx, shard, local+1); !errors.Is(err, ErrNotMember) {
+		t.Fatalf("身份不符仍重启了: %v", err)
+	}
+	if err := shards.restartReplica(ctx, shard, local); err != nil {
+		t.Fatalf("重启副本: %v", err)
+	}
+	for {
+		if _, err = shards.Propose("dev-0", []byte("after-restart")); err == nil {
+			break
+		}
+		if ctx.Err() != nil {
+			t.Fatalf("重启之后没有恢复可写: %v", err)
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	if got := fsm.entries(shard); len(got) <= len(before) || !slices.Equal(got[:len(before)], before) || got[len(before)] != "after-restart" {
+		t.Fatalf("重启前后命令不连续: %v -> %v", before, got)
+	}
+	if err := shards.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := shards.restartReplica(ctx, shard, local); !errors.Is(err, ErrClosed) {
+		t.Fatalf("关闭之后仍重启了: %v", err)
 	}
 }
 

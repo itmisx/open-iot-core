@@ -216,6 +216,13 @@ if [ "$passed" != "$want" ]; then
 		grep -E '^(panic|FAIL)|--- FAIL|DATA RACE|_test\.go:[0-9]+:' "$work/log/$name" 2>/dev/null | cut -c1-600 | tail -15 || true
 	done
 	echo "（完整输出：$work/log）"
+	# CI 的机器跑完就没了，上面又只摘了几行；失败用例的完整输出另存一份供上传。
+	if [ -n "${TEST_SHARD:-}" ]; then
+		mkdir -p test-logs
+		sort "$work/all" | comm -23 - "$work/okay" | while read -r name; do
+			cp "$work/log/$name" "test-logs/$name.log" 2>/dev/null || true
+		done
+	fi
 	exit 1
 fi
 [ -n "${TEST_QUICK:-}" ] || [ -n "${TEST_SHARD:-}" ] || awk '{ print $2, $3 }' "$work/result" >"$durations"
